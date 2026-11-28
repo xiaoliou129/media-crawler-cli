@@ -1,0 +1,977 @@
+"""CrawlerTool 回归测试 (纯离线, 不联网、不改真实配置)。
+
+用法:
+    python test_crawler.py          # 只报告失败
+    python test_crawler.py -v       # 每个用例都打印
+
+每次改完 CrawlerTool.py 都跑一遍, 新增功能时在对应 TestCase 里补用例。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import CrawlerTool as ct  # noqa: E402
+
+
+# ============================ 测试替身 ============================
+class FakeResponse:
+    def __init__(self, status_code=200, headers=None, url="https://example.com/x", text=""):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.url = url
+        self.text = text
+        self.encoding = "utf-8"
+        self.apparent_encoding = "utf-8"
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def iter_content(self, size=8192):
+        if self.text:
+            yield self.text.encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class FakeSession:
+    """只实现 head/get, 用于 analyze_url / probe_download。"""
+
+    def __init__(self, head=None, get=None, head_exc=None, get_exc=None):
+        self._head = head
+        self._get = get
+        self._head_exc = head_exc
+        self._get_exc = get_exc
+        self.calls: list[tuple[str, str]] = []
+
+    def head(self, url, **kwargs):
+        self.calls.append(("head", url))
+        if self._head_exc:
+            raise self._head_exc
+        return self._head
+
+    def get(self, url, **kwargs):
+        self.calls.append(("get", url))
+        if self._get_exc:
+            raise self._get_exc
+        return self._get
+
+
+class DummyBar:
+    """让 tqdm 不刷屏。"""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def update(self, n=1):
+        pass
+
+    def close(self):
+        pass
+
+
+class LogCapture:
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def __call__(self, msg):
+        self.lines.append(str(msg))
+
+    @property
+    def text(self):
+        return "\n".join(self.lines)
+
+
+# ============================ 基础工具函数 ============================
+class TestHelpers(unittest.TestCase):
+    def test_safe_name(self):
+        self.assertEqual(ct.safe_name("a/b:c*.jpg"), "a_b_c_.jpg")
+        self.assertEqual(ct.safe_name("   "), "download")
+        self.assertEqual(ct.safe_name("%E4%B8%AD.jpg"), "中.jpg")
+
+    def test_name_from_url(self):
+        self.assertEqual(ct.name_from_url("https://x.com/a/b.jpg?x=1"), "b.jpg")
+        self.assertEqual(ct.name_from_url("https://x.com/"), "download")
+
+    def test_human_size(self):
+        self.assertEqual(ct.human_size(0), "0.0 B")
+        self.assertEqual(ct.human_size(1536), "1.5 KB")
+        self.assertEqual(ct.human_size(3 * 1024 ** 2), "3.0 MB")
+
+    def test_parse_rate(self):
+        self.assertEqual(ct.parse_rate(None), 0)
+        self.assertEqual(ct.parse_rate("0"), 0)
+        self.assertEqual(ct.parse_rate("500K"), 500 * 1024)
+        self.assertEqual(ct.parse_rate("2M"), 2 * 1024 ** 2)
+        self.assertEqual(ct.parse_rate("1.5MB"), int(1.5 * 1024 ** 2))
+        with self.assertRaises(argparse.ArgumentTypeError):
+            ct.parse_rate("abc")
+
+    def test_rate_text(self):
+        self.assertEqual(ct._rate_text(0), "0")
+        self.assertEqual(ct._rate_text(500 * 1024), "500K")
+        self.assertEqual(ct._rate_text(2 * 1024 ** 2), "2M")
+        self.assertEqual(ct._rate_text(1536), "1.5K")
+
+    @unittest.skipUnless(os.name == "nt", "Windows 路径格式")
+    def test_local_path_from_url_windows(self):
+        target = Path(tempfile.gettempdir()) / "a b.jpg"
+        self.assertEqual(ct.local_path_from_url(target.resolve().as_uri()), target.resolve())
+
+    def test_choose_chunk_size(self):
+        total = 10 * 1024 ** 2
+        size = ct._choose_chunk_size(total, 8)
+        self.assertGreater(size, 0)
+        self.assertLessEqual(size, total)
+        self.assertEqual(size % 65536, 0)
+
+    def test_chunk_len(self):
+        self.assertEqual(ct._chunk_len(0, 100, 250), 100)
+        self.assertEqual(ct._chunk_len(2, 100, 250), 50)
+
+    def test_state_matches(self):
+        state = {"url": "u", "total": 100, "etag": "e1", "last_modified": "m1"}
+        self.assertTrue(ct._state_matches(state, "u", {"total": 100, "etag": "e1"}))
+        self.assertFalse(ct._state_matches(state, "other", {"total": 100}))
+        self.assertFalse(ct._state_matches(state, "u", {"total": 200}))
+        self.assertFalse(ct._state_matches(state, "u", {"total": 100, "etag": "e2"}))
+        self.assertFalse(ct._state_matches(state, "u", {"last_modified": "m2"}))
+        # 服务器没给 etag/last_modified 时不应误判
+        self.assertTrue(ct._state_matches(state, "u", {}))
+
+
+# ============================ 站点识别 ============================
+class TestSiteDetection(unittest.TestCase):
+    def test_music_sites(self):
+        for url in (
+            "https://music.youtube.com/watch?v=x",
+            "https://soundcloud.com/a/b",
+            "https://artist.bandcamp.com/track/x",
+            "https://music.163.com/song?id=1",
+        ):
+            self.assertTrue(ct._is_music_site(url), url)
+        self.assertFalse(ct._is_music_site("https://example.com/a.mp3"))
+
+    def test_drm_sites(self):
+        for url in (
+            "https://open.spotify.com/track/x",
+            "https://music.apple.com/us/album/x",
+            "https://tidal.com/browse/track/1",
+        ):
+            self.assertTrue(ct._is_drm_music_site(url), url)
+        self.assertFalse(ct._is_drm_music_site("https://soundcloud.com/a/b"))
+
+
+# ============================ 图片: 地址解析 ============================
+class TestExtractImageUrls(unittest.TestCase):
+    EXTS = {"jpg", "jpeg", "png", "gif", "webp", "bmp"}
+
+    def test_relative_and_absolute(self):
+        html = """
+        <img src="a.jpg">
+        <img src="/b.png">
+        <img data-src="lazy.webp">
+        <img srcset="s1.jpg 1x, s2.jpg 2x">
+        <img src="data:image/png;base64,xx">
+        <img src="javascript:void(0)">
+        <img src="skip.txt">
+        """
+        urls = ct.extract_image_urls(html, "https://x.com/dir/page.html", self.EXTS)
+        self.assertIn("https://x.com/dir/a.jpg", urls)
+        self.assertIn("https://x.com/b.png", urls)
+        self.assertIn("https://x.com/dir/lazy.webp", urls)
+        self.assertIn("https://x.com/dir/s2.jpg", urls)
+        self.assertNotIn("https://x.com/dir/skip.txt", urls)
+        self.assertEqual(len(urls), len(set(urls)))
+
+    def test_ext_filter(self):
+        html = '<img src="a.jpg"><img src="b.png">'
+        self.assertEqual(
+            ct.extract_image_urls(html, "https://x.com/", {"png"}),
+            ["https://x.com/b.png"],
+        )
+
+    def test_local_file_urls(self):
+        base = Path(tempfile.gettempdir()).resolve().as_uri() + "/"
+        html = '<img src="img/a.jpg"><img src="/b.png">'
+        local = ct.extract_image_urls(html, base, self.EXTS, allow_file=True)
+        self.assertEqual(len(local), 2)
+        self.assertTrue(all(u.startswith("file://") for u in local))
+        # /b.png 应落到 base 目录, 而不是磁盘根目录
+        self.assertEqual(local[1], base + "b.png")
+        # 默认不允许 file:// (网页不能引用本地文件)
+        self.assertEqual(ct.extract_image_urls(html, base, self.EXTS), [])
+
+
+# ============================ 图片: 并发下载 / 命名 ============================
+class TestDownloadImageList(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.src = self.root / "src"
+        self.src.mkdir()
+        (self.src / "a.jpg").write_bytes(b"a" * 10)
+        (self.src / "b.png").write_bytes(b"b" * 10)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _download(self, urls, **kwargs):
+        opts = ct.DownloadOptions(out_dir=self.root / "out", **kwargs)
+        with mock.patch.object(ct, "tqdm", DummyBar), mock.patch.object(ct, "log"):
+            return ct.download_image_list(urls, opts)
+
+    def test_copy_and_rename(self):
+        a = (self.src / "a.jpg").as_uri()
+        b = (self.src / "b.png").as_uri()
+        res = self._download([a, a, b], workers=4)
+        self.assertEqual((res.succeeded, res.failed), (3, 0))
+        names = sorted(p.name for p in (self.root / "out").iterdir())
+        self.assertEqual(len(names), 3)
+        self.assertEqual(len(set(names)), 3, names)
+        self.assertIn("a.jpg", names)
+
+    def test_concurrent_same_name(self):
+        url = (self.src / "a.jpg").as_uri()
+        res = self._download([url] * 12, workers=8)
+        self.assertEqual((res.succeeded, res.failed), (12, 0))
+        names = [p.name for p in (self.root / "out").iterdir()]
+        self.assertEqual(len(names), 12)
+        self.assertEqual(len(set(names)), 12, names)
+
+    def test_min_kb_skip(self):
+        url = (self.src / "a.jpg").as_uri()
+        res = self._download([url], min_kb=1)
+        self.assertEqual((res.succeeded, res.failed), (0, 1))
+        self.assertEqual(list((self.root / "out").iterdir()), [])
+
+    def test_missing_local_file(self):
+        url = (self.src / "nope.jpg").as_uri()
+        res = self._download([url])
+        self.assertEqual((res.succeeded, res.failed), (0, 1))
+
+
+# ============================ 图片: cmd_images 本地 HTML ============================
+class TestCmdImagesLocalHtml(unittest.TestCase):
+    def test_relative_paths_are_resolved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "img").mkdir()
+            (root / "img" / "a.jpg").write_bytes(b"x")
+            (root / "b.png").write_bytes(b"y")
+            html = root / "index.html"
+            html.write_text(
+                '<img src="img/a.jpg"><img src="/b.png"><img src="c.webp">',
+                encoding="utf-8",
+            )
+            parser = ct.build_parser()
+            args = parser.parse_args(["images", str(html), "-o", str(root / "out")])
+            captured = {}
+
+            def fake_download(urls, opts, **kwargs):
+                captured["urls"] = list(urls)
+                captured["out"] = opts.out_dir
+                return ct.DownloadResult(True)
+
+            with mock.patch.object(ct, "download_image_list", fake_download):
+                ct.cmd_images(args)
+
+            self.assertEqual(len(captured["urls"]), 3)
+            self.assertTrue(all(u.startswith("file://") for u in captured["urls"]))
+            self.assertTrue(any(u.endswith("/img/a.jpg") for u in captured["urls"]))
+            self.assertTrue(any(u.endswith("/b.png") for u in captured["urls"]))
+
+    def test_txt_list_relative_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "p.jpg").write_bytes(b"x")
+            listing = root / "list.txt"
+            listing.write_text("# 注释\np.jpg\nhttps://x.com/q.png\n", encoding="utf-8")
+            parser = ct.build_parser()
+            args = parser.parse_args(["images", str(listing), "-o", str(root / "out")])
+            captured = {}
+
+            def fake_download(urls, opts, **kwargs):
+                captured["urls"] = list(urls)
+                return ct.DownloadResult(True)
+
+            with mock.patch.object(ct, "download_image_list", fake_download):
+                ct.cmd_images(args)
+
+            self.assertEqual(len(captured["urls"]), 2)
+            self.assertTrue(captured["urls"][0].startswith("file://"))
+            self.assertEqual(captured["urls"][1], "https://x.com/q.png")
+
+
+# ============================ 视频下载: 命令与返回值 ============================
+class TestVideoDownloadUrls(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name)
+        self.cmds: list[list[str]] = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, urls, results, **kwargs):
+        def fake_run(cmd, capture=False):
+            self.cmds.append(list(cmd))
+            rc = results[len(self.cmds) - 1] if len(self.cmds) <= len(results) else 0
+            return subprocess.CompletedProcess(cmd, rc)
+
+        with mock.patch.object(ct, "run_command", fake_run), \
+                mock.patch.object(ct, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(ct, "log", lambda msg: None):
+            return ct.video_download_urls(urls, ct.DownloadOptions(out_dir=self.out), **kwargs)
+
+    def test_multi_url_accumulates_failure(self):
+        ok = self._run(
+            ["https://x/good.mp4", "https://x/bad.mp4"],
+            [0, 1],
+            method="ffmpeg",
+        )
+        self.assertFalse(ok)
+
+    def test_multi_url_all_success(self):
+        ok = self._run(["https://x/a.mp4", "https://x/b.mp4"], [0, 0], method="ffmpeg")
+        self.assertTrue(ok)
+
+    def test_ffmpeg_audio_only_command(self):
+        self._run(["https://x/a.m4a"], [0], method="ffmpeg", audio_only=True, audio_format="mp3")
+        cmd = self.cmds[0]
+        self.assertIn("-vn", cmd)
+        self.assertIn("libmp3lame", cmd)
+        self.assertTrue(cmd[-1].endswith("a.mp3"))
+
+    def test_ytdlp_cookie_retry_rebuilds_command(self):
+        with mock.patch.object(ct, "_browser_available", lambda b: True), \
+                mock.patch.object(ct, "_browser_running", lambda b: False):
+            ok = self._run(["https://x/v"], [1, 0], method="yt-dlp")
+        self.assertTrue(ok)
+        self.assertEqual(len(self.cmds), 2)
+        first, second = self.cmds
+        # 重试命令 = 原命令去掉 URL + cookie 参数 + 原 URL, 不靠切片猜位置
+        self.assertEqual(second, first[:-1] + ["--cookies-from-browser", "edge", "https://x/v"])
+
+
+# ============================ 音乐下载 ============================
+class TestMusicDownload(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name)
+        self.cmds: list[list[str]] = []
+        self.log = LogCapture()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, urls=None, results=None, ffprobe=True, **kwargs):
+        urls = urls or ["https://music.163.com/song?id=1"]
+        results = results if results is not None else [0]
+
+        def fake_run(cmd, capture=False):
+            self.cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, results[min(len(self.cmds) - 1, len(results) - 1)])
+
+        def fake_resolve(name, cfg=None):
+            if name == "ffmpeg":
+                return "ffmpeg"
+            if name == "ffprobe":
+                return "ffprobe" if ffprobe else None
+            return None
+
+        with mock.patch.object(ct, "ensure_ytdlp", lambda: True), \
+                mock.patch.object(ct, "resolve_bin", fake_resolve), \
+                mock.patch.object(ct, "run_command", fake_run), \
+                mock.patch.object(ct, "log", self.log):
+            ok = ct.music_download(urls, ct.DownloadOptions(out_dir=self.out), **kwargs)
+        return ok
+
+    def test_default_command(self):
+        self.assertTrue(self._run(ffprobe=False))
+        cmd = self.cmds[0]
+        self.assertIn("--no-playlist", cmd)
+        self.assertEqual(cmd[-1], "https://music.163.com/song?id=1")
+        self.assertIn("--embed-metadata", cmd)
+        self.assertIn("--embed-thumbnail", cmd)
+        self.assertIn("mp3", cmd)
+        outtmpl = cmd[cmd.index("-o") + 1]
+        self.assertIn("%(artist,uploader,channel)s - %(title)s.%(ext)s", outtmpl)
+        self.assertNotIn("--print-to-file", cmd)
+
+    def test_playlist_and_name_templates(self):
+        self.assertTrue(self._run(ffprobe=False, playlist=True))
+        self.assertIn("--yes-playlist", self.cmds[0])
+        self.assertIn("%(playlist_index)02d - %(title)s.%(ext)s", self.cmds[0][self.cmds[0].index("-o") + 1])
+
+        self.cmds.clear()
+        self.assertTrue(self._run(ffprobe=False, name="我的歌"))
+        self.assertTrue(self.cmds[0][self.cmds[0].index("-o") + 1].endswith("我的歌.%(ext)s"))
+
+    def test_flags(self):
+        self.assertTrue(self._run(ffprobe=False, audio_format="wav", embed_metadata=False, embed_thumbnail=True))
+        cmd = self.cmds[0]
+        self.assertNotIn("--embed-metadata", cmd)
+        self.assertNotIn("--embed-thumbnail", cmd)  # wav 不嵌封面
+        self.assertIn("wav", cmd)
+
+    def test_preview_detection(self):
+        target = self.out / "x.mp3"
+        target.write_bytes(b"x")
+
+        def fake_run(cmd, capture=False):
+            self.cmds.append(list(cmd))
+            info = Path(cmd[cmd.index("--print-to-file") + 2])
+            info.write_text(f"187.0\x1f{target}\x1ftitle | pipe\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def fake_resolve(name, cfg=None):
+            return {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe"}.get(name)
+
+        with mock.patch.object(ct, "ensure_ytdlp", lambda: True), \
+                mock.patch.object(ct, "resolve_bin", fake_resolve), \
+                mock.patch.object(ct, "run_command", fake_run), \
+                mock.patch.object(ct, "_probe_duration", lambda p, probe=None: 30.0), \
+                mock.patch.object(ct, "log", self.log):
+            ok = ct.music_download(
+                ["https://music.163.com/song?id=1"], ct.DownloadOptions(out_dir=self.out)
+            )
+
+        self.assertTrue(ok)
+        template = self.cmds[0][self.cmds[0].index("--print-to-file") + 1]
+        self.assertIn("\x1f", template)
+        self.assertIn("试听片段", self.log.text)
+        self.assertIn("title | pipe", self.log.text)
+        info_files = list(Path(tempfile.gettempdir()).glob("crawler_music_*.txt"))
+        self.assertFalse(any("187.0" in p.read_text(encoding="utf-8", errors="ignore") for p in info_files))
+
+    def test_failure_cleans_temp_and_returns_false(self):
+        self.assertFalse(self._run(results=[1], ffprobe=True))
+        self.assertIn("音乐下载失败", self.log.text)
+
+    def test_cookie_retry_keeps_urls_at_end(self):
+        with mock.patch.object(ct, "_browser_available", lambda b: True), \
+                mock.patch.object(ct, "_browser_running", lambda b: False):
+            ok = self._run(urls=["https://x/a", "https://x/b"], results=[1, 0], ffprobe=False)
+        self.assertTrue(ok)
+        self.assertEqual(len(self.cmds), 2)
+        first, second = self.cmds
+        self.assertEqual(
+            second,
+            first[:-2] + ["--cookies-from-browser", "edge", "https://x/a", "https://x/b"],
+        )
+
+
+# ============================ 试听片段提示 ============================
+class TestWarnPreviewClips(unittest.TestCase):
+    def _warn(self, line, duration):
+        log = LogCapture()
+        with tempfile.TemporaryDirectory() as tmp:
+            info = Path(tmp) / "info.txt"
+            info.write_text(line + "\n", encoding="utf-8")
+            with mock.patch.object(ct, "resolve_bin", lambda n, cfg=None: "ffprobe"), \
+                    mock.patch.object(ct, "_probe_duration", lambda p, probe=None: duration), \
+                    mock.patch.object(ct, "log", log):
+                ct._warn_preview_clips(info)
+        return log.text
+
+    def test_short_clip_warned(self):
+        text = self._warn("187.0\x1fC:/m/a.mp3\x1f歌名 | 带竖线", 30.0)
+        self.assertIn("试听片段", text)
+        self.assertIn("实际 30.0s / 完整 187.0s", text)
+        self.assertIn("歌名 | 带竖线", text)
+
+    def test_full_length_silent(self):
+        self.assertEqual(self._warn("187.0\x1fC:/m/a.mp3\x1ft", 187.0), "")
+
+    def test_na_duration_ignored(self):
+        self.assertEqual(self._warn("NA\x1fC:/m/a.mp3\x1ft", 30.0), "")
+
+
+# ============================ Cookie 文件 ============================
+class TestCookieFile(unittest.TestCase):
+    def test_json_to_netscape_stable_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "cookies.json"
+            src.write_text(
+                json.dumps([
+                    {"name": "MUSIC_U", "value": "abc", "domain": ".music.163.com",
+                     "path": "/", "secure": True, "hostOnly": False,
+                     "expirationDate": 1900000000},
+                    {"name": "", "value": "skip", "domain": ".x.com"},
+                ]),
+                encoding="utf-8",
+            )
+            first = ct.normalize_cookie_file(str(src))
+            second = ct.normalize_cookie_file(str(src))
+            self.assertEqual(first, second)
+            text = Path(first).read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("# Netscape HTTP Cookie File"))
+            self.assertIn("MUSIC_U", text)
+            self.assertIn(".music.163.com", text)
+            self.assertNotIn("skip", text)
+            self.assertEqual(len([ln for ln in text.splitlines() if ln and not ln.startswith("#")]), 1)
+
+    def test_netscape_passthrough(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "cookies.txt"
+            src.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            self.assertEqual(ct.normalize_cookie_file(str(src)), str(src))
+
+    def test_missing_file(self):
+        missing = str(Path(tempfile.gettempdir()) / "definitely-not-here-cookies.json")
+        self.assertEqual(ct.normalize_cookie_file(missing), missing)
+
+
+# ============================ 探测函数 ============================
+class TestProbeDownload(unittest.TestCase):
+    def test_range_206(self):
+        resp = FakeResponse(206, {"Content-Range": "bytes 0-0/1000", "ETag": "e"})
+        info = ct.probe_download(FakeSession(get=resp), "https://x/f", 5)
+        self.assertEqual(info["total"], 1000)
+        self.assertTrue(info["range"])
+        self.assertEqual(info["etag"], "e")
+
+    def test_range_416(self):
+        resp = FakeResponse(416, {"Content-Range": "bytes */500"})
+        info = ct.probe_download(FakeSession(get=resp), "https://x/f", 5)
+        self.assertEqual(info["total"], 500)
+        self.assertTrue(info["range"])
+
+    def test_no_range_200(self):
+        resp = FakeResponse(200, {"Content-Length": "1234"})
+        info = ct.probe_download(FakeSession(get=resp), "https://x/f", 5)
+        self.assertEqual(info["total"], 1234)
+        self.assertFalse(info["range"])
+
+    def test_get_fails_falls_back_to_head(self):
+        head = FakeResponse(200, {"Content-Length": "42", "Accept-Ranges": "bytes"})
+        info = ct.probe_download(
+            FakeSession(get_exc=RuntimeError("boom"), head=head), "https://x/f", 5
+        )
+        self.assertEqual(info["total"], 42)
+        self.assertTrue(info["range"])
+
+
+class TestAnalyzeUrl(unittest.TestCase):
+    def _analyze(self, head=None, get=None, head_exc=None):
+        return ct.analyze_url("https://x.com/a", FakeSession(head=head, get=get, head_exc=head_exc), 5)
+
+    def test_image(self):
+        info = self._analyze(head=FakeResponse(200, {"Content-Type": "image/jpeg"}))
+        self.assertEqual(info["kind"], "image")
+
+    def test_video(self):
+        info = self._analyze(head=FakeResponse(200, {"Content-Type": "video/mp4"}))
+        self.assertEqual(info["kind"], "video")
+
+    def test_page(self):
+        info = self._analyze(head=FakeResponse(200, {"Content-Type": "text/html; charset=utf-8"}))
+        self.assertEqual(info["kind"], "page")
+
+    def test_file(self):
+        info = self._analyze(head=FakeResponse(200, {"Content-Type": "application/zip"}))
+        self.assertEqual(info["kind"], "file")
+
+    def test_stream(self):
+        info = self._analyze(
+            head=FakeResponse(200, {"Content-Type": "application/vnd.apple.mpegurl"})
+        )
+        self.assertEqual(info["kind"], "stream")
+
+    def test_head_rejected_falls_back_to_get(self):
+        get = FakeResponse(200, {"Content-Type": "video/mp4"})
+        info = self._analyze(head=FakeResponse(405, {}), get=get)
+        self.assertEqual(info["kind"], "video")
+
+    def test_attachment_html_is_file(self):
+        info = self._analyze(
+            head=FakeResponse(
+                200,
+                {
+                    "Content-Type": "text/html",
+                    "Content-Disposition": 'attachment; filename="page.html"',
+                },
+            )
+        )
+        self.assertEqual(info["kind"], "file")
+        self.assertEqual(info["filename"], "page.html")
+
+
+# ============================ 配置 ============================
+class TestConfig(unittest.TestCase):
+    def test_save_and_autodetect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "cfg.json"
+            parser = ct.build_parser()
+            args = parser.parse_args(["config", "--ffmpeg", "C:/ff/ffmpeg.exe"])
+            with mock.patch.object(ct, "CONFIG_FILE", cfg_file), \
+                    mock.patch.object(ct, "resolve_bin", lambda n, cfg=None: f"C:/ff/{n}.exe"), \
+                    mock.patch.object(ct, "log"):
+                ct.cmd_config(args)
+            self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["ffmpeg"], "C:/ff/ffmpeg.exe")
+
+            args = parser.parse_args(["config", "--autodetect"])
+            with mock.patch.object(ct, "CONFIG_FILE", cfg_file), \
+                    mock.patch.object(ct, "resolve_bin", lambda n, cfg=None: f"C:/auto/{n}.exe"), \
+                    mock.patch.object(ct, "log"):
+                ct.cmd_config(args)
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["ffprobe"], "C:/auto/ffprobe.exe")
+
+
+# ============================ 命令行解析 ============================
+class TestParser(unittest.TestCase):
+    def setUp(self):
+        self.parser = ct.build_parser()
+
+    def test_subcommands_parse(self):
+        cases = [
+            ["auto", "https://x/a.mp4"],
+            ["file", "https://x/a.zip"],
+            ["images", "https://x/album"],
+            ["video", "download", "https://x/a.m3u8"],
+            ["video", "info", "a.mp4"],
+            ["music", "https://x/a"],
+            ["config"],
+            ["deps"],
+        ]
+        for argv in cases:
+            args = self.parser.parse_args(argv)
+            self.assertTrue(callable(args.func), argv)
+
+    def test_music_defaults_and_flags(self):
+        args = self.parser.parse_args(["music", "https://x/a"])
+        self.assertEqual(args.output, "music")
+        self.assertEqual(args.audio_format, "mp3")
+        self.assertEqual(args.quality, "0")
+        self.assertFalse(args.playlist)
+        self.assertFalse(args.no_preview_check)
+
+        args = self.parser.parse_args([
+            "music", "https://x/a", "--playlist", "--quality", "128K",
+            "--audio-format", "flac", "--no-metadata", "--no-cover",
+            "--write-cover", "--no-preview-check", "-o", "D:/m",
+        ])
+        self.assertTrue(args.playlist)
+        self.assertTrue(args.no_preview_check)
+        self.assertEqual(args.audio_format, "flac")
+        self.assertEqual(args.output, "D:/m")
+
+    def test_auto_defaults(self):
+        args = self.parser.parse_args(["auto", "https://x/a"])
+        self.assertEqual(args.method, "auto")
+        self.assertEqual(args.audio_quality, "0")
+        self.assertFalse(args.playlist)
+        self.assertEqual(args.workers, 12)
+
+    def test_common_speed_limit(self):
+        args = self.parser.parse_args(["music", "https://x/a", "--speed-limit", "2M"])
+        self.assertEqual(args.speed_limit, 2 * 1024 ** 2)
+
+
+# ============================ 统一下载接口 ============================
+class TestUnifiedDownload(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name)
+        self.parser = ct.build_parser()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_options_from_args(self):
+        args = self.parser.parse_args([
+            "file", "https://x/a.zip", "-o", str(self.out), "-n", "4",
+            "-H", "Referer: https://x", "--cookie", "a=1", "--proxy", "http://p:1",
+            "--timeout", "9", "--retries", "5", "--ua", "UA/1",
+            "--speed-limit", "2M", "--keep-parts",
+        ])
+        opts = ct.DownloadOptions.from_args(args)
+        self.assertEqual(opts.out_dir, self.out)
+        self.assertEqual(opts.parts, 4)
+        self.assertEqual(opts.headers, {"Referer": "https://x"})
+        self.assertEqual(opts.cookie, "a=1")
+        self.assertEqual(opts.proxy, "http://p:1")
+        self.assertEqual(opts.timeout, 9.0)
+        self.assertEqual(opts.retries, 5)
+        self.assertEqual(opts.ua, "UA/1")
+        self.assertEqual(opts.speed_limit, 2 * 1024 ** 2)
+        self.assertTrue(opts.keep_parts)
+
+    def test_options_defaults_for_music(self):
+        args = self.parser.parse_args(["music", "https://x/a"])
+        opts = ct.DownloadOptions.from_args(args)
+        self.assertEqual(opts.out_dir, Path("music"))
+        self.assertEqual(opts.timeout, 30.0)
+        self.assertEqual(opts.parts, 8)
+        self.assertEqual(opts.workers, 12)
+
+    def test_dispatch_file(self):
+        calls = []
+
+        def fake_one(url, output, opts):
+            calls.append((url, output, opts))
+            return "bad" not in url
+
+        with mock.patch.object(ct, "download_one", fake_one), \
+                mock.patch.object(ct, "log", lambda msg: None):
+            res = ct.download("file", ["https://x/a.bin", "https://x/bad.bin"], ct.DownloadOptions(out_dir=self.out))
+            self.assertFalse(res)
+            self.assertEqual((res.succeeded, res.failed), (1, 1))
+            self.assertEqual([c[1].name for c in calls], ["a.bin", "bad.bin"])
+
+            calls.clear()
+            res = ct.download("file", ["https://x/a.bin"], ct.DownloadOptions(out_dir=self.out / "one.bin"))
+            self.assertTrue(res)
+            self.assertEqual(calls[0][1], self.out / "one.bin")
+
+    def test_dispatch_others(self):
+        opts = ct.DownloadOptions(out_dir=self.out)
+        for kind, name in (("images", "download_image_list"),
+                           ("media", "video_download_urls"),
+                           ("music", "music_download")):
+            fake = mock.MagicMock(return_value=ct.DownloadResult(True))
+            with mock.patch.object(ct, name, fake):
+                res = ct.download(kind, ["https://x/a"], opts)
+            self.assertTrue(res, kind)
+            fake.assert_called_once()
+            self.assertIs(fake.call_args[0][1], opts)
+
+    def test_unknown_kind(self):
+        with self.assertRaises(ValueError):
+            ct.download("nope", ["https://x/a"], ct.DownloadOptions())
+
+    def test_video_forwards_network_options(self):
+        cmds = []
+
+        def fake_run(cmd, capture=False):
+            cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        opts = ct.DownloadOptions(
+            out_dir=self.out, proxy="http://p:1", timeout=7, retries=2,
+            ua="UA/9", speed_limit=1024 * 1024, cookie="c=1",
+            headers={"Referer": "https://r"},
+        )
+        with mock.patch.object(ct, "run_command", fake_run), \
+                mock.patch.object(ct, "resolve_bin", lambda n, cfg=None: "ffmpeg"), \
+                mock.patch.object(ct, "log", lambda msg: None):
+            res = ct.video_download_urls(["https://x/v"], opts, method="yt-dlp")
+        self.assertTrue(res)
+        cmd = cmds[0]
+        for flag, value in (
+            ("--proxy", "http://p:1"),
+            ("--socket-timeout", "7"),
+            ("--retries", "2"),
+            ("--fragment-retries", "2"),
+            ("--user-agent", "UA/9"),
+            ("--limit-rate", "1M"),
+        ):
+            self.assertIn(flag, cmd, flag)
+            self.assertEqual(cmd[cmd.index(flag) + 1], value)
+        hdr = cmd[cmd.index("--add-headers") + 1]
+        self.assertIn("Referer: https://r", hdr)
+        self.assertIn("Cookie: c=1", hdr)
+
+
+class TestCookieStore(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        patches = [
+            mock.patch.object(ct, "COOKIE_DIR", self.root / "cookies"),
+            mock.patch.object(ct, "COOKIE_TOKEN_FILE", self.root / "cookies" / ".token"),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_netscape_format(self):
+        text = ct.cookies_to_netscape([
+            {
+                "name": "MUSIC_U", "value": "abc", "domain": ".music.163.com",
+                "path": "/", "secure": True, "httpOnly": True, "hostOnly": False,
+                "expirationDate": 1800000000.7,
+            },
+            {
+                "name": "sess", "value": "x\ty", "domain": "example.com",
+                "path": "/a", "secure": False, "httpOnly": False, "hostOnly": True,
+            },
+            {"name": "", "value": "skip", "domain": "example.com"},
+            "not-a-dict",
+        ])
+        lines = [l for l in text.splitlines() if l and not l.startswith("# ")]
+        self.assertEqual(len(lines), 2)
+        first = lines[0].split("\t")
+        self.assertEqual(first[0], "#HttpOnly_.music.163.com")
+        self.assertEqual(first[1], "TRUE")
+        self.assertEqual(first[3], "TRUE")
+        self.assertEqual(first[4], "1800000000")
+        self.assertEqual(first[5], "MUSIC_U")
+        self.assertEqual(first[6], "abc")
+        second = lines[1].split("\t")
+        self.assertEqual(second[1], "FALSE")
+        self.assertEqual(second[6], "x y")
+
+    def test_write_and_find(self):
+        path = ct.write_cookie_store(
+            "music.163.com",
+            [{"name": "MUSIC_U", "value": "v", "domain": ".music.163.com", "path": "/"}],
+        )
+        self.assertIsNotNone(path)
+        self.assertEqual(path.name, "music.163.com.txt")
+        self.assertIn("MUSIC_U", path.read_text(encoding="utf-8"))
+
+        self.assertEqual(ct.find_cookie_file("https://music.163.com/song?id=1"), str(path))
+        self.assertIsNone(ct.find_cookie_file("https://www.douyin.com/video/1"))
+
+        parent = ct.write_cookie_store(
+            "163.com", [{"name": "a", "value": "b", "domain": ".163.com", "path": "/"}]
+        )
+        self.assertEqual(ct.find_cookie_file("https://other.163.com/x"), str(parent))
+
+    def test_find_cookie_file_merges_parent_and_host(self):
+        ct.write_cookie_store(
+            "douyin.com", [{"name": "ttwid", "value": "p", "domain": ".douyin.com", "path": "/"}]
+        )
+        ct.write_cookie_store(
+            "www.douyin.com",
+            [{"name": "sid", "value": "h", "domain": "www.douyin.com", "path": "/"}],
+        )
+        found = ct.find_cookie_file("https://www.douyin.com/video/1")
+        self.assertIsNotNone(found)
+        text = Path(found).read_text(encoding="utf-8")
+        self.assertIn("ttwid", text)
+        self.assertIn("sid", text)
+        Path(found).unlink()
+
+    def test_empty_cookie_store(self):
+        self.assertIsNone(ct.write_cookie_store("example.com", []))
+        self.assertEqual(ct.list_cookie_store(), [])
+
+    def test_token_stable_and_override(self):
+        token = ct.cookie_token()
+        self.assertTrue(token)
+        self.assertEqual(ct.cookie_token(), token)
+        self.assertEqual(ct.cookie_token("fixed"), "fixed")
+
+    def test_apply_auto_cookie(self):
+        ct.write_cookie_store(
+            "music.163.com", [{"name": "MUSIC_U", "value": "v", "domain": ".music.163.com"}]
+        )
+        args = argparse.Namespace(cookies_auto=True, cookie_file=None)
+        with mock.patch.object(ct, "log", lambda msg: None):
+            ct.apply_auto_cookie(args, ["https://music.163.com/song?id=1"])
+        self.assertTrue(args.cookie_file and args.cookie_file.endswith("music.163.com.txt"))
+
+        # 仓库有匹配时优先用仓库(比旧的 --cookies-file 新)
+        args = argparse.Namespace(cookies_auto=True, cookie_file="mine.txt")
+        with mock.patch.object(ct, "log", lambda msg: None):
+            ct.apply_auto_cookie(args, ["https://music.163.com/song?id=1"])
+        self.assertTrue(args.cookie_file.endswith("music.163.com.txt"))
+
+        # 仓库无匹配时保留原 Cookie 文件
+        args = argparse.Namespace(cookies_auto=True, cookie_file="mine.txt")
+        with mock.patch.object(ct, "log", lambda msg: None):
+            ct.apply_auto_cookie(args, ["https://unknown.example/song"])
+        self.assertEqual(args.cookie_file, "mine.txt")
+
+        args = argparse.Namespace(cookies_auto=False, cookie_file=None)
+        ct.apply_auto_cookie(args, ["https://music.163.com/song?id=1"])
+        self.assertIsNone(args.cookie_file)
+
+
+class TestCookieServer(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        for target, value in (
+            ("COOKIE_DIR", self.root / "cookies"),
+            ("COOKIE_TOKEN_FILE", self.root / "cookies" / ".token"),
+        ):
+            p = mock.patch.object(ct, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.server = ct.make_cookie_server(0, "tok-123")
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _post(self, payload, token="tok-123"):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/cookies",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Crawler-Token": token},
+            method="POST",
+        )
+        return urllib.request.urlopen(req, timeout=5)
+
+    def test_ping(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/ping", timeout=5) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["app"], "CrawlerTool")
+
+    def test_post_cookies(self):
+        with mock.patch.object(ct, "log", lambda msg: None):
+            with self._post({
+                "domain": "music.163.com",
+                "cookies": [
+                    {"name": "MUSIC_U", "value": "abc", "domain": ".music.163.com", "path": "/"},
+                    {"name": "os", "value": "pc", "domain": ".music.163.com", "path": "/"},
+                ],
+            }) as res:
+                data = json.loads(res.read().decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["count"], 2)
+        saved = Path(data["path"])
+        self.assertTrue(saved.is_file())
+        self.assertEqual(saved, self.root / "cookies" / "music.163.com.txt")
+
+    def test_bad_token(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._post({"domain": "x.com", "cookies": [{"name": "a", "value": "b"}]}, token="nope")
+        self.assertEqual(ctx.exception.code, 403)
+        ctx.exception.close()
+
+    def test_empty_payload(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._post({"domain": "x.com", "cookies": []})
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
