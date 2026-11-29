@@ -15,10 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -802,175 +799,121 @@ class TestUnifiedDownload(unittest.TestCase):
         self.assertIn("Cookie: c=1", hdr)
 
 
-class TestCookieStore(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        patches = [
-            mock.patch.object(ct, "COOKIE_DIR", self.root / "cookies"),
-            mock.patch.object(ct, "COOKIE_TOKEN_FILE", self.root / "cookies" / ".token"),
-        ]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
 
-    def test_netscape_format(self):
-        text = ct.cookies_to_netscape([
-            {
-                "name": "MUSIC_U", "value": "abc", "domain": ".music.163.com",
-                "path": "/", "secure": True, "httpOnly": True, "hostOnly": False,
-                "expirationDate": 1800000000.7,
-            },
-            {
-                "name": "sess", "value": "x\ty", "domain": "example.com",
-                "path": "/a", "secure": False, "httpOnly": False, "hostOnly": True,
-            },
-            {"name": "", "value": "skip", "domain": "example.com"},
-            "not-a-dict",
-        ])
-        lines = [l for l in text.splitlines() if l and not l.startswith("# ")]
-        self.assertEqual(len(lines), 2)
-        first = lines[0].split("\t")
-        self.assertEqual(first[0], "#HttpOnly_.music.163.com")
-        self.assertEqual(first[1], "TRUE")
-        self.assertEqual(first[3], "TRUE")
-        self.assertEqual(first[4], "1800000000")
-        self.assertEqual(first[5], "MUSIC_U")
-        self.assertEqual(first[6], "abc")
-        second = lines[1].split("\t")
-        self.assertEqual(second[1], "FALSE")
-        self.assertEqual(second[6], "x y")
+class _JsonResp:
+    def __init__(self, data):
+        self._data = data
 
-    def test_write_and_find(self):
-        path = ct.write_cookie_store(
-            "music.163.com",
-            [{"name": "MUSIC_U", "value": "v", "domain": ".music.163.com", "path": "/"}],
+    def json(self):
+        return self._data
+
+
+class _SeqSession:
+    """按顺序返回预设响应(或抛异常), 记录调用参数。"""
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return _JsonResp(item)
+
+
+class TestDouyinProfile(unittest.TestCase):
+    SEC = "MS4wLjABAAAAW_test-sec_uid"
+
+    def test_sec_uid_from_user_url(self):
+        self.assertEqual(
+            ct.douyin_sec_uid(f"https://www.douyin.com/user/{self.SEC}?from_tab_name=main"),
+            self.SEC,
         )
-        self.assertIsNotNone(path)
-        self.assertEqual(path.name, "music.163.com.txt")
-        self.assertIn("MUSIC_U", path.read_text(encoding="utf-8"))
+        self.assertEqual(ct.douyin_sec_uid("https://www.douyin.com/video/123456789"), "")
 
-        self.assertEqual(ct.find_cookie_file("https://music.163.com/song?id=1"), str(path))
-        self.assertIsNone(ct.find_cookie_file("https://www.douyin.com/video/1"))
-
-        parent = ct.write_cookie_store(
-            "163.com", [{"name": "a", "value": "b", "domain": ".163.com", "path": "/"}]
-        )
-        self.assertEqual(ct.find_cookie_file("https://other.163.com/x"), str(parent))
-
-    def test_find_cookie_file_merges_parent_and_host(self):
-        ct.write_cookie_store(
-            "douyin.com", [{"name": "ttwid", "value": "p", "domain": ".douyin.com", "path": "/"}]
-        )
-        ct.write_cookie_store(
-            "www.douyin.com",
-            [{"name": "sid", "value": "h", "domain": "www.douyin.com", "path": "/"}],
-        )
-        found = ct.find_cookie_file("https://www.douyin.com/video/1")
-        self.assertIsNotNone(found)
-        text = Path(found).read_text(encoding="utf-8")
-        self.assertIn("ttwid", text)
-        self.assertIn("sid", text)
-        Path(found).unlink()
-
-    def test_empty_cookie_store(self):
-        self.assertIsNone(ct.write_cookie_store("example.com", []))
-        self.assertEqual(ct.list_cookie_store(), [])
-
-    def test_token_stable_and_override(self):
-        token = ct.cookie_token()
-        self.assertTrue(token)
-        self.assertEqual(ct.cookie_token(), token)
-        self.assertEqual(ct.cookie_token("fixed"), "fixed")
-
-    def test_apply_auto_cookie(self):
-        ct.write_cookie_store(
-            "music.163.com", [{"name": "MUSIC_U", "value": "v", "domain": ".music.163.com"}]
-        )
-        args = argparse.Namespace(cookies_auto=True, cookie_file=None)
+    def test_limit_truncates(self):
+        page = {
+            "status_code": 0,
+            "has_more": 1,
+            "max_cursor": 99,
+            "aweme_list": [
+                {"aweme_id": "1", "desc": "a"},
+                {"aweme_id": "2", "desc": "b"},
+                {"aweme_id": "3", "desc": "c"},
+            ],
+        }
+        session = _SeqSession([page])
         with mock.patch.object(ct, "log", lambda msg: None):
-            ct.apply_auto_cookie(args, ["https://music.163.com/song?id=1"])
-        self.assertTrue(args.cookie_file and args.cookie_file.endswith("music.163.com.txt"))
+            videos = ct.douyin_user_videos(self.SEC, session, limit=2)
+        self.assertEqual([v["aweme_id"] for v in videos], ["1", "2"])
+        self.assertEqual(len(session.calls), 1)
 
-        # 仓库有匹配时优先用仓库(比旧的 --cookies-file 新)
-        args = argparse.Namespace(cookies_auto=True, cookie_file="mine.txt")
+    def test_pagination_and_dedupe(self):
+        first = {
+            "status_code": 0,
+            "has_more": 1,
+            "max_cursor": 100,
+            "aweme_list": [{"aweme_id": "1", "desc": "a"}, {"aweme_id": "2", "desc": "b"}],
+        }
+        second = {
+            "status_code": 0,
+            "has_more": 0,
+            "max_cursor": 200,
+            "aweme_list": [{"aweme_id": "2", "desc": "b"}, {"aweme_id": "3", "desc": "c"}],
+        }
+        session = _SeqSession([first, second])
         with mock.patch.object(ct, "log", lambda msg: None):
-            ct.apply_auto_cookie(args, ["https://music.163.com/song?id=1"])
-        self.assertTrue(args.cookie_file.endswith("music.163.com.txt"))
+            videos = ct.douyin_user_videos(self.SEC, session)
+        self.assertEqual([v["aweme_id"] for v in videos], ["1", "2", "3"])
+        self.assertEqual(session.calls[1][1]["params"]["max_cursor"], 100)
 
-        # 仓库无匹配时保留原 Cookie 文件
-        args = argparse.Namespace(cookies_auto=True, cookie_file="mine.txt")
+    def test_signature_blocked_returns_empty(self):
+        session = _SeqSession([{"status_code": 11110, "status_msg": "shark_fail_1"}])
         with mock.patch.object(ct, "log", lambda msg: None):
-            ct.apply_auto_cookie(args, ["https://unknown.example/song"])
-        self.assertEqual(args.cookie_file, "mine.txt")
+            self.assertEqual(ct.douyin_user_videos(self.SEC, session), [])
 
-        args = argparse.Namespace(cookies_auto=False, cookie_file=None)
-        ct.apply_auto_cookie(args, ["https://music.163.com/song?id=1"])
-        self.assertIsNone(args.cookie_file)
-
-
-class TestCookieServer(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        for target, value in (
-            ("COOKIE_DIR", self.root / "cookies"),
-            ("COOKIE_TOKEN_FILE", self.root / "cookies" / ".token"),
-        ):
-            p = mock.patch.object(ct, target, value)
-            p.start()
-            self.addCleanup(p.stop)
-        self.server = ct.make_cookie_server(0, "tok-123")
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-
-    def _post(self, payload, token="tok-123"):
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}/cookies",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-Crawler-Token": token},
-            method="POST",
-        )
-        return urllib.request.urlopen(req, timeout=5)
-
-    def test_ping(self):
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/ping", timeout=5) as res:
-            data = json.loads(res.read().decode("utf-8"))
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["app"], "CrawlerTool")
-
-    def test_post_cookies(self):
+    def test_request_error_returns_empty(self):
+        session = _SeqSession([RuntimeError("boom")])
         with mock.patch.object(ct, "log", lambda msg: None):
-            with self._post({
-                "domain": "music.163.com",
-                "cookies": [
-                    {"name": "MUSIC_U", "value": "abc", "domain": ".music.163.com", "path": "/"},
-                    {"name": "os", "value": "pc", "domain": ".music.163.com", "path": "/"},
-                ],
-            }) as res:
-                data = json.loads(res.read().decode("utf-8"))
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["count"], 2)
-        saved = Path(data["path"])
-        self.assertTrue(saved.is_file())
-        self.assertEqual(saved, self.root / "cookies" / "music.163.com.txt")
+            self.assertEqual(ct.douyin_user_videos(self.SEC, session), [])
 
-    def test_bad_token(self):
-        with self.assertRaises(urllib.error.HTTPError) as ctx:
-            self._post({"domain": "x.com", "cookies": [{"name": "a", "value": "b"}]}, token="nope")
-        self.assertEqual(ctx.exception.code, 403)
-        ctx.exception.close()
+    def test_headless_extracts_dedupes_and_limits(self):
+        dom = (
+            "<html><body>"
+            '<a href="/video/111111">A</a>'
+            '<a href="/video/222222">B</a>'
+            '<a href="/video/111111">A again</a>'
+            '<a href="/user/xyz">profile</a>'
+            "</body></html>"
+        ) * 40
+        fake = mock.Mock(stdout=dom)
+        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
+                mock.patch.object(ct, "subprocess") as sp, \
+                mock.patch.object(ct, "log", lambda msg: None):
+            sp.run.return_value = fake
+            videos = ct.douyin_user_videos_headless("SEC")
+        self.assertEqual([v["aweme_id"] for v in videos], ["111111", "222222"])
+        self.assertEqual(videos[0]["title"], "A")
 
-    def test_empty_payload(self):
-        with self.assertRaises(urllib.error.HTTPError) as ctx:
-            self._post({"domain": "x.com", "cookies": []})
-        self.assertEqual(ctx.exception.code, 400)
-        ctx.exception.close()
+        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
+                mock.patch.object(ct, "subprocess") as sp, \
+                mock.patch.object(ct, "log", lambda msg: None):
+            sp.run.return_value = fake
+            limited = ct.douyin_user_videos_headless("SEC", limit=1)
+        self.assertEqual([v["aweme_id"] for v in limited], ["111111"])
+
+    def test_headless_without_browser_or_short_html(self):
+        with mock.patch.object(ct, "edge_binary", lambda: None), \
+                mock.patch.object(ct, "log", lambda msg: None):
+            self.assertEqual(ct.douyin_user_videos_headless("SEC"), [])
+
+        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
+                mock.patch.object(ct, "subprocess") as sp, \
+                mock.patch.object(ct, "log", lambda msg: None):
+            sp.run.return_value = mock.Mock(stdout="<html></html>")
+            self.assertEqual(ct.douyin_user_videos_headless("SEC"), [])
 
 
 if __name__ == "__main__":

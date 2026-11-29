@@ -1,58 +1,12 @@
-# Python
-__pycache__/
-*.py[cod]
-*.pyo
-.venv/
-venv/
-env/
+# 1. 先忽略所有文件和目录
+*
 
-# 本地配置 / 密钥
-crawler_tool_config.json
-.env
-*.log
+# 2. 放行所有子目录（否则 Git 不会进去找文件）
+!*/
 
-# 浏览器导出的 Cookie（敏感，禁止提交）
-www.*.json
-cookies.txt
-*cookies*.txt
-*cookie*.json
-cookies/
-.token
-
-# 下载与测试输出
-downloads/
-music/
-images/
-videos/
-*.mp4
-*.mp3
-*.m4a
-*.aac
-*.flac
-*.wav
-*.ogg
-*.opus
-*.webm
-*.mkv
-*.avi
-*.mov
-*.flv
-*.ts
-*.m3u8
-*.mpd
-*.crawler.json
-*.part
-*.part*
-
-# FFmpeg 便携包（体积大，不入库）
-ffmpeg-*-essentials_build/
-ffmpeg/
-ffprobe.exe
-ffplay.exe
-
-# 系统 / 编辑器
-.DS_Store
-Thumbs.db
-desktop.ini
-.idea/
-.vscode/
+# 3. 放行你真正想提交的文件
+!.gitignore
+!CrawlerTool.py
+!test_crawler.py
+!启动.py
+!测试.bat

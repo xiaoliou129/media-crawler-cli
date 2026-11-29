@@ -5,7 +5,8 @@ CrawlerTool - 通用下载 / 爬虫 CLI 工具 (Windows + Python 3.14)
 -------------------------------------------------------------
 功能:
   1. auto    自动分析网址: 判断是文件下载、视频/音频、图片还是网页媒体爬取, 自动选择策略
-             (也可直接 python CrawlerTool.py <网址> 使用)
+             (也可直接 python CrawlerTool.py <网址> 使用; 抖音主页可配合 --douyin-limit 批量下载,
+              列表接口需签名, 会自动用无头 Edge 渲染, 不弹窗不占鼠标)
   2. file    通用文件下载器: 动态分块、校验续传、直接落盘、限速、进度条、自定义 Header/Cookie/代理
   3. images  图片批量下载: 解析网页中的图片链接并并发下载, 支持尺寸/扩展名过滤
   4. video   视频/音频下载与处理: 直链/m3u8 用桌面 ffmpeg 下载合并转码, 也可调用 yt-dlp
@@ -1988,6 +1989,163 @@ def douyin_extract(
     }
 
 
+def douyin_sec_uid(url: str) -> str:
+    """从抖音主页网址提取 sec_uid。"""
+    match = re.search(r"/user/([A-Za-z0-9_\-]+)", url)
+    return match.group(1) if match else ""
+
+
+def douyin_user_videos(
+    sec_uid: str,
+    session,
+    *,
+    cookie_file: str | None = None,
+    cookie: str | None = None,
+    timeout: float = 30.0,
+    limit: int = 0,
+) -> list[dict[str, str]]:
+    """尝试列出抖音主页作品, 返回 [{"aweme_id", "title"}]。
+
+    limit > 0 时最多返回 limit 条; 0 表示全部。
+    抖音主页列表接口需要 _signature / a_bogus 签名, 未带签名时通常返回
+    status_code=11110 (shark_fail_1), 此时返回已拿到的部分并给出提示。
+    """
+    cookies = load_cookie_dict(cookie_file, domains=("douyin", "snssdk", "bytedance"))
+    cookies.update(_parse_cookie_string(cookie))
+    headers = {
+        "User-Agent": _MOBILE_UA,
+        "Referer": f"https://www.iesdouyin.com/share/user/{sec_uid}",
+    }
+    videos: list[dict[str, str]] = []
+    seen: set[str] = set()
+    cursor = 0
+    while True:
+        params = {
+            "sec_uid": sec_uid,
+            "count": 21,
+            "max_cursor": cursor,
+            "aid": 1128,
+        }
+        try:
+            response = session.get(
+                "https://www.iesdouyin.com/web/api/v2/aweme/post/",
+                params=params,
+                headers=headers,
+                cookies=cookies or None,
+                timeout=timeout,
+            )
+            data = response.json()
+        except Exception as exc:  # noqa: BLE001
+            log(f"[抖音] 主页列表请求失败: {exc}")
+            return videos
+
+        code = data.get("status_code")
+        if code not in (0, None):
+            log(f"[抖音] 主页列表接口被限制 (status_code={code}, {data.get('status_msg') or ''})。")
+            return videos
+
+        items = data.get("aweme_list") or []
+        for item in items:
+            aweme_id = str(item.get("aweme_id") or "")
+            if not aweme_id or aweme_id in seen:
+                continue
+            seen.add(aweme_id)
+            videos.append({
+                "aweme_id": aweme_id,
+                "title": (item.get("desc") or f"douyin_{aweme_id}").strip(),
+            })
+            if limit and len(videos) >= limit:
+                return videos
+
+        if not items or not data.get("has_more"):
+            return videos
+        next_cursor = data.get("max_cursor") or 0
+        if not next_cursor or next_cursor == cursor:
+            return videos
+        cursor = next_cursor
+
+
+def edge_binary() -> str | None:
+    """查找本机 Edge/Chrome 可执行文件 (无头渲染抖音主页用)。"""
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Edge/Application/msedge.exe",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("msedge") or shutil.which("chrome")
+
+
+def douyin_user_videos_headless(
+    sec_uid: str,
+    *,
+    limit: int = 0,
+    wait: float = 20.0,
+) -> list[dict[str, str]]:
+    """用无头 Edge 渲染抖音主页, 从 DOM 里提取作品链接。
+
+    不弹窗口、不占用鼠标, 由浏览器自己计算签名; 返回 [{"aweme_id", "title"}]。
+    """
+    browser = edge_binary()
+    if not browser:
+        log("[抖音] 未找到 Edge/Chrome, 无法用无头浏览器枚举主页。")
+        return []
+    profile = Path(tempfile.mkdtemp(prefix="crawler_edge_"))
+    url = f"https://www.douyin.com/user/{sec_uid}"
+    cmd = [
+        browser,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        f"--user-data-dir={profile}",
+        f"--virtual-time-budget={int(wait * 1000)}",
+        "--dump-dom",
+        url,
+    ]
+    log(f"[抖音] 正在用无头 Edge 渲染主页 (约 {int(wait)} 秒, 不占用鼠标) ...")
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=wait + 60,
+        )
+        html = result.stdout or ""
+    except Exception as exc:  # noqa: BLE001
+        log(f"[抖音] 无头浏览器启动失败: {exc}")
+        return []
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+
+    if len(html) < 5000:
+        log("[抖音] 无头浏览器没有返回页面内容 (可能被风控)。")
+        return []
+
+    soup = BeautifulSoup(html, "html.parser")
+    videos: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        match = re.search(r"/video/(\d{6,})", anchor["href"])
+        if not match:
+            continue
+        aweme_id = match.group(1)
+        if aweme_id in seen:
+            continue
+        seen.add(aweme_id)
+        title = anchor.get_text(" ", strip=True) or f"douyin_{aweme_id}"
+        videos.append({"aweme_id": aweme_id, "title": title})
+        if limit and len(videos) >= limit:
+            break
+    return videos
+
+
 def _browser_available(browser: str) -> bool:
     """检查本机是否安装了对应浏览器 (有配置目录)。"""
     if os.name != "nt":
@@ -2188,6 +2346,79 @@ def cmd_auto(args: argparse.Namespace) -> None:
         if music_site and not args.images_only:
             log("       [音乐] 检测到音乐站点, 将按音频下载 (含标签/封面)")
 
+        # 抖音主页: 批量下载该用户的作品
+        if _is_douyin(info["final_url"]) and not args.images_only:
+            sec_uid = douyin_sec_uid(info["final_url"])
+            if sec_uid:
+                if not url_opts.cookie_file and not url_opts.cookie:
+                    log("[提示] 抖音需要 Cookie, 当前没有任何可用 Cookie。")
+                    log("       请加 --cookies-file <浏览器导出的 JSON 或 cookies.txt>, 或 --cookie '...'")
+                    continue
+                limit = max(0, int(getattr(args, "douyin_limit", 0) or 0))
+                log(f"       [抖音] 主页批量下载 (数量: {'全部' if not limit else limit})")
+                videos = douyin_user_videos(
+                    sec_uid,
+                    session,
+                    cookie_file=url_opts.cookie_file,
+                    cookie=url_opts.cookie,
+                    timeout=args.timeout,
+                    limit=limit,
+                )
+                if not videos:
+                    log("[抖音] 接口被限制, 改用无头 Edge 渲染主页 ...")
+                    videos = douyin_user_videos_headless(sec_uid, limit=limit)
+                if not videos:
+                    log("[提示] 未取到主页作品列表: 抖音该接口需要签名, 无头浏览器也未拿到。")
+                    log("       可把主页里要下载的视频链接一起粘贴给 auto (支持一次多个网址)。")
+                    continue
+                log(f"[抖音] 共 {len(videos)} 个视频")
+                if args.dry_run:
+                    for idx, item in enumerate(videos, 1):
+                        log(f"       {idx:03d}. {item['title']}  ({item['aweme_id']})")
+                    log("       [dry-run] 仅分析, 不下载。")
+                    continue
+                referer_opts = replace(
+                    url_opts,
+                    headers={**url_opts.headers, "Referer": "https://www.douyin.com/"},
+                )
+                done = 0
+                for idx, item in enumerate(videos, 1):
+                    detail = douyin_extract(
+                        f"https://www.douyin.com/video/{item['aweme_id']}",
+                        session,
+                        cookie_file=url_opts.cookie_file,
+                        cookie=url_opts.cookie,
+                        timeout=args.timeout,
+                    )
+                    if not detail:
+                        log(f"[跳过] {idx:03d}/{len(videos)} 解析失败: {item['title']}")
+                        continue
+                    log(f"[下载 {idx:03d}/{len(videos)}] {detail['title']}")
+                    name = safe_name(
+                        f"{idx:03d} - {detail['title']}", f"douyin_{item['aweme_id']}"
+                    )
+                    for play_url in (
+                        detail["play_url"],
+                        detail["play_720_url"],
+                        detail["playwm_url"],
+                    ):
+                        if not play_url:
+                            continue
+                        if video_download_urls(
+                            [play_url],
+                            referer_opts,
+                            method="ffmpeg",
+                            name=name,
+                            audio_only=args.audio_only,
+                            audio_format=args.audio_format,
+                        ):
+                            done += 1
+                            break
+                    else:
+                        log(f"[失败] {idx:03d} 所有播放地址都失败: {detail['title']}")
+                log(f"[抖音] 主页下载完成: 成功 {done}/{len(videos)}")
+                continue
+
         # 抖音网页接口需要 a_bogus / x-secsdk 签名, 优先用移动端分享页解析
         douyin_info = None
         if _is_douyin(info["final_url"]) and kind in ("page", "video") and not args.images_only:
@@ -2346,9 +2577,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python CrawlerTool.py music \"https://music.youtube.com/playlist?list=xxx\" --playlist -o D:\\music\n"
             "  python CrawlerTool.py https://music.youtube.com/watch?v=xxx  # auto 自动按音乐下载\n"
             "  python CrawlerTool.py \"https://www.douyin.com/video/xxx\" -o D:\\v --cookies-file douyin.json\n"
-            "  python CrawlerTool.py cookies serve            # 常驻接收浏览器 Cookie (下载时也会自动启动)\n"
-            "  python CrawlerTool.py cookies import douyin.json  # 把浏览器导出的 Cookie 导入 cookies/ 仓库\n"
-            "  python CrawlerTool.py music URL                # 默认自动用 cookies/ 里匹配站点的 Cookie\n"
+            "  python CrawlerTool.py \"https://www.douyin.com/user/MS4w...\" --cookies-file douyin.json --douyin-limit 20\n"
             "  # 抖音网页需要 Cookie: 用浏览器扩展导出 JSON 或 cookies.txt 传给 --cookies-file\n"
             "  # Spotify/Apple Music/Tidal 等有 DRM, 请用 YouTube Music/SoundCloud/Bandcamp 等来源\n"
             "  python CrawlerTool.py video merge a.mp4 b.mp4 -o D:\\v\\out.mp4 --reencode\n"
@@ -2380,6 +2609,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--audio-format", choices=["mp3", "m4a", "wav", "flac"], default="mp3", help="音频格式")
     p_auto.add_argument("--audio-quality", default="0", help="音乐质量: 0 最好, 或 320K/192K (默认 0)")
     p_auto.add_argument("--playlist", action="store_true", help="音乐站点下载整个播放列表/专辑")
+    p_auto.add_argument(
+        "--douyin-limit", type=int, default=0,
+        help="抖音主页批量下载数量 (0 或留空 = 全部; 无头浏览器通常能加载 20-30 个)",
+    )
     p_auto.add_argument("--images-only", action="store_true", help="网页中只处理图片")
     p_auto.add_argument("--videos-only", action="store_true", help="网页中只处理视频/音频")
     p_auto.add_argument("--dry-run", action="store_true", help="只分析类型, 不下载")
