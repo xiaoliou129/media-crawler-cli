@@ -879,7 +879,7 @@ class TestDouyinProfile(unittest.TestCase):
         with mock.patch.object(ct, "log", lambda msg: None):
             self.assertEqual(ct.douyin_user_videos(self.SEC, session), [])
 
-    def test_headless_extracts_dedupes_and_limits(self):
+    def test_links_from_html_dedupes_and_limits(self):
         dom = (
             "<html><body>"
             '<a href="/video/111111">A</a>'
@@ -887,33 +887,167 @@ class TestDouyinProfile(unittest.TestCase):
             '<a href="/video/111111">A again</a>'
             '<a href="/user/xyz">profile</a>'
             "</body></html>"
-        ) * 40
-        fake = mock.Mock(stdout=dom)
-        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
-                mock.patch.object(ct, "subprocess") as sp, \
-                mock.patch.object(ct, "log", lambda msg: None):
-            sp.run.return_value = fake
-            videos = ct.douyin_user_videos_headless("SEC")
+        )
+        videos = ct._douyin_links_from_html(dom)
         self.assertEqual([v["aweme_id"] for v in videos], ["111111", "222222"])
         self.assertEqual(videos[0]["title"], "A")
 
-        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
-                mock.patch.object(ct, "subprocess") as sp, \
-                mock.patch.object(ct, "log", lambda msg: None):
-            sp.run.return_value = fake
-            limited = ct.douyin_user_videos_headless("SEC", limit=1)
+        limited = ct._douyin_links_from_html(dom, 1)
         self.assertEqual([v["aweme_id"] for v in limited], ["111111"])
+        self.assertEqual(ct._douyin_links_from_html("<html></html>"), [])
 
-    def test_headless_without_browser_or_short_html(self):
+    def test_headless_without_browser(self):
         with mock.patch.object(ct, "edge_binary", lambda: None), \
                 mock.patch.object(ct, "log", lambda msg: None):
             self.assertEqual(ct.douyin_user_videos_headless("SEC"), [])
 
+    def test_headless_scrolls_until_limit(self):
+        state = {
+            "html": '<html><body><!--' + "x" * 6000 + '--><a href="/video/111111">A</a>',
+            "n": 0,
+        }
+
+        class _FakeCdp:
+            def __init__(self, ws_url, timeout=20.0):
+                self.calls = []
+
+            def call(self, method, **params):
+                self.calls.append(method)
+                return {}
+
+            def evaluate(self, expression):
+                if "outerHTML" in expression:
+                    return state["html"]
+                state["n"] += 1
+                state["html"] += f'<a href="/video/{700000 + state["n"]}">X</a>'
+                return None
+
+            def close(self):
+                return None
+
+        fake_proc = mock.Mock()
         with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
-                mock.patch.object(ct, "subprocess") as sp, \
+                mock.patch.object(ct.subprocess, "Popen", lambda *a, **kw: fake_proc), \
+                mock.patch.object(ct, "_wait_debug_target", lambda *a, **kw: "ws://x"), \
+                mock.patch.object(ct, "_Cdp", _FakeCdp), \
+                mock.patch.object(ct.tempfile, "mkdtemp", lambda *a, **kw: "T"), \
+                mock.patch.object(ct.shutil, "rmtree", lambda *a, **kw: None), \
+                mock.patch.object(ct.time, "sleep", lambda *a, **kw: None), \
                 mock.patch.object(ct, "log", lambda msg: None):
-            sp.run.return_value = mock.Mock(stdout="<html></html>")
-            self.assertEqual(ct.douyin_user_videos_headless("SEC"), [])
+            videos = ct.douyin_user_videos_headless("SEC", limit=2)
+        self.assertEqual([v["aweme_id"] for v in videos], ["111111", "700001"])
+        fake_proc.terminate.assert_called_once()
+
+    def test_headless_reports_short_html(self):
+        class _FakeCdp:
+            def __init__(self, ws_url, timeout=20.0):
+                pass
+
+            def call(self, method, **params):
+                return {}
+
+            def evaluate(self, expression):
+                return "<html></html>" if "outerHTML" in expression else None
+
+            def close(self):
+                return None
+
+        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
+                mock.patch.object(ct.subprocess, "Popen", lambda *a, **kw: mock.Mock()), \
+                mock.patch.object(ct, "_wait_debug_target", lambda *a, **kw: "ws://x"), \
+                mock.patch.object(ct, "_Cdp", _FakeCdp), \
+                mock.patch.object(ct.tempfile, "mkdtemp", lambda *a, **kw: "T"), \
+                mock.patch.object(ct.shutil, "rmtree", lambda *a, **kw: None), \
+                mock.patch.object(ct.time, "sleep", lambda *a, **kw: None), \
+                mock.patch.object(ct, "log", lambda msg: None):
+            self.assertEqual(ct.douyin_user_videos_headless("SEC", wait=0.2), [])
+
+    def test_headless_injects_cookies(self):
+        seen = []
+
+        class _FakeCdp:
+            def __init__(self, ws_url, timeout=20.0):
+                pass
+
+            def call(self, method, **params):
+                seen.append((method, params))
+                return {}
+
+            def evaluate(self, expression):
+                return "<html></html>" if "outerHTML" in expression else None
+
+            def close(self):
+                return None
+
+        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
+                mock.patch.object(ct.subprocess, "Popen", lambda *a, **kw: mock.Mock()), \
+                mock.patch.object(ct, "_wait_debug_target", lambda *a, **kw: "ws://x"), \
+                mock.patch.object(ct, "_Cdp", _FakeCdp), \
+                mock.patch.object(ct, "load_cookie_dict", lambda *a, **kw: {"sid": "abc"}), \
+                mock.patch.object(ct, "_parse_cookie_string", lambda value: {}), \
+                mock.patch.object(ct.tempfile, "mkdtemp", lambda *a, **kw: "T"), \
+                mock.patch.object(ct.shutil, "rmtree", lambda *a, **kw: None), \
+                mock.patch.object(ct.time, "sleep", lambda *a, **kw: None), \
+                mock.patch.object(ct, "log", lambda msg: None):
+            ct.douyin_user_videos_headless("SEC", wait=0.2, cookie_file="c.json")
+
+        cookie_calls = [p for m, p in seen if m == "Network.setCookie"]
+        self.assertEqual(len(cookie_calls), 1)
+        self.assertEqual(cookie_calls[0]["name"], "sid")
+        self.assertEqual(cookie_calls[0]["value"], "abc")
+        self.assertEqual(cookie_calls[0]["domain"], ".douyin.com")
+
+    def test_extract_images_from_note(self):
+        payload = {
+            "loaderData": {
+                "video_(id)/page": {
+                    "videoInfoRes": {
+                        "item_list": [{
+                            "desc": "原神二创",
+                            "author": {"nickname": "作者"},
+                            "video": {
+                                "play_addr": {
+                                    "uri": "v1",
+                                    "url_list": ["https://x/aweme/v1/playwm/?video_id=v1"],
+                                }
+                            },
+                            "images": [
+                                {"download_url_list": ["https://p/1.jpg"],
+                                 "url_list": ["https://p/1b.jpg"]},
+                                {"url_list": ["https://p/2.webp"]},
+                                {"uri": "no-url"},
+                                {"url_list": ["https://p/4-water.jpg"],
+                                 "download_url_list": ["https://p/4b.jpg"]},
+                            ],
+                        }]
+                    }
+                }
+            }
+        }
+        html = ("<html><script>window._ROUTER_DATA = "
+                + json.dumps(payload) + ";</script></html>")
+
+        class _Resp:
+            content = html.encode("utf-8")
+
+            def raise_for_status(self):
+                return None
+
+        class _Sess:
+            def get(self, *a, **kw):
+                return _Resp()
+
+        with mock.patch.object(ct, "load_cookie_dict", lambda *a, **kw: {}), \
+                mock.patch.object(ct, "log", lambda msg: None):
+            info = ct.douyin_extract(
+                "https://www.douyin.com/video/7704881215769155441", _Sess()
+            )
+        self.assertIsNotNone(info)
+        self.assertEqual(
+            info["images"],
+            ["https://p/1b.jpg", "https://p/2.webp", "https://p/4b.jpg"],
+        )
+        self.assertEqual(info["title"], "原神二创")
 
 
 if __name__ == "__main__":

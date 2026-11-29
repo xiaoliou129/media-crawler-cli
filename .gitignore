@@ -1,12 +1,13 @@
-# 1. 先忽略所有文件和目录
+
 *
 
-# 2. 放行所有子目录（否则 Git 不会进去找文件）
 !*/
 
-# 3. 放行你真正想提交的文件
 !.gitignore
 !CrawlerTool.py
 !test_crawler.py
 !启动.py
 !测试.bat
+!README.md
+!requirements.txt
+!CHANGELOG.md
