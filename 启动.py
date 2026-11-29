@@ -1,34 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-CrawlerTool PyQt6 图形外壳（多网址版）
-- 包装同目录 CrawlerTool.py 内核
-- 网址区为多行大输入框：粘贴 / 拖放 / 失焦 / Ctrl+Enter / 右键 / 按钮 均可自动提取
-- 支持一次提取多个网址，逐个排队执行（video merge 则合并为一次调用）
-- 依赖：pip install PyQt6
+CrawlerTool PyQt6 图形外壳【增强完整版】
+- 全部常用参数做成UI控件，不再大量依赖手动输入附加参数
+- 包装同目录 CrawlerTool.py
+- 多行网址输入、队列执行、实时日志、配置持久化
+依赖：pip install PyQt6
 """
-
 import json
 import os
 import re
 import shlex
 import sys
 from collections import namedtuple
-
 from PyQt6.QtCore import Qt, pyqtSignal, QProcess, QProcessEnvironment
 from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox, QSpinBox,
-    QGroupBox, QGridLayout, QPlainTextEdit, QFileDialog, QMessageBox,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox,
+    QGroupBox, QPlainTextEdit, QFileDialog, QMessageBox, QScrollArea, QFrame
 )
 
-APP_TITLE = "CrawlerTool 图形外壳 (Qt6 · 多网址)"
+APP_TITLE = "CrawlerTool 图形外壳(完整参数UI版)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TOOL = os.path.join(HERE, "CrawlerTool.py")
-STATE_FILE = os.path.join(HERE, ".crawler_gui_state.json")
+STATE_FILE = os.path.join(HERE, ".crawler_gui_state_v2.json")
 
-# URL 正则：排除中文标点 / 括号 / 引号
 URL_RE = re.compile(
     r'https?://[^\s<>"\'`()\[\]{}（）【】「」『』《》，。；;、]+',
     re.IGNORECASE,
@@ -37,7 +34,6 @@ TAIL_PUNCT = ".,;:!?)]}>\'\""
 
 
 def extract_urls(text: str):
-    """提取 http(s) URL，去重且保持顺序。"""
     urls, seen = [], set()
     for m in URL_RE.finditer(text or ""):
         u = m.group(0)
@@ -50,10 +46,6 @@ def extract_urls(text: str):
 
 
 def parse_entries(text: str):
-    """按行解析为条目列表：
-    - 含 URL 的行 -> 拆出 URL（每行可多个）
-    - 无 URL 的非空行 -> 原样保留（兼容 video merge 的本地文件路径）
-    """
     out, seen = [], set()
     for raw in (text or "").splitlines():
         line = raw.strip()
@@ -74,60 +66,105 @@ def parse_entries(text: str):
 
 Field = namedtuple("Field", "key label kind flag default hint")
 
+# -------------------------- 命令元数据，全部参数UI化 --------------------------
 COMMANDS = {
     "auto": {
         "desc": "自动分析网址：文件 / 视频 / 图片 / 网页媒体",
         "fields": [
-            Field("url", "网址", "url", None, "", "http(s)://..."),
-            Field("out", "输出目录", "dir", "-o", "", "留空=当前目录"),
+            Field("url", "网址", "url", None, "", "每行一个链接"),
+            Field("out", "输出目录", "dir", "-o", "", "留空使用当前目录"),
             Field("dry_run", "只分析不下载", "check", "--dry-run", False, ""),
-            Field("cookies_file", "Cookie 文件", "file", "--cookies-file", "", "浏览器导出 json/txt"),
+            Field("workers", "图片并发数", "number", "-n", 12, ""),
+            Field("parts", "下载分块数", "number", "--parts", 8, ""),
+            Field("keep_parts", "保留续传状态文件", "check", "--keep-parts", False, ""),
+            Field("min_kb", "图片最小KB", "number", "--min-kb", 0, ""),
+            Field("ext", "图片扩展名", "text", "--ext", "jpg,jpeg,png,gif,webp,bmp", ""),
+            Field("limit", "媒体最大下载数", "number", "--limit", 0, "0=不限制"),
+            Field("method", "视频策略", "choice", "--method", "auto", "auto/ffmpeg/yt‑dlp"),
+            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", "json/txt"),
+            Field("cookies_from_browser", "从浏览器读取Cookie", "choice", "--cookies-from-browser", "", "edge/chrome/firefox/留空"),
+            Field("name", "输出文件名", "text", "--name", "", "不含扩展名"),
+            Field("audio_only", "仅下载音频", "check", "--audio-only", False, ""),
+            Field("audio_format", "音频格式", "choice", "--audio-format", "mp3", ""),
+            Field("audio_quality", "音频质量", "text", "--audio-quality", "0", ""),
+            Field("playlist", "下载播放列表", "check", "--playlist", False, ""),
+            Field("douyin_limit", "抖音主页下载上限", "number", "--douyin-limit", 0, "0全部"),
+            Field("images_only", "仅处理图片", "check", "--images-only", False, ""),
+            Field("videos_only", "仅处理视频", "check", "--videos-only", False, ""),
         ],
     },
     "file": {
         "desc": "多线程断点续传文件下载器",
         "fields": [
             Field("url", "文件网址", "url", None, "", ""),
-            Field("out", "输出目录", "dir", "-o", "", ""),
-            Field("threads", "线程数", "number", "-n", "8", ""),
-            Field("speed_limit", "限速", "text", "--speed-limit", "", "如 2M"),
+            Field("out", "输出目录/文件", "dir", "-o", "", ""),
+            Field("parts", "分块连接数", "number", "-n", 8, ""),
+            Field("keep_parts", "保留续传状态", "check", "--keep-parts", False, ""),
+            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", ""),
         ],
     },
     "images": {
         "desc": "批量下载网页 / 列表中的图片",
         "fields": [
-            Field("url", "网址", "url", None, "", ""),
-            Field("out", "输出目录", "dir", "-o", "", ""),
-            Field("threads", "线程数", "number", "-n", "12", ""),
-            Field("cookies_file", "Cookie 文件", "file", "--cookies-file", "", ""),
+            Field("url", "网页/本地txt/html", "url", None, "", ""),
+            Field("out", "输出目录", "dir", "-o", "images", ""),
+            Field("workers", "并发数", "number", "-n", 12, ""),
+            Field("ext", "图片扩展名", "text", "--ext", "jpg,jpeg,png,gif,webp,bmp", ""),
+            Field("min_kb", "图片最小KB", "number", "--min-kb", 0, ""),
+            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", ""),
         ],
     },
     "video": {
-        "desc": "视频 / 音频下载与处理（依赖桌面 ffmpeg）",
-        "actions": ["download", "merge", "info"],
+        "desc": "视频 / 音频下载与处理",
+        "actions": ["download", "merge", "convert", "audio", "info"],
         "fields": [
-            Field("url", "网址 / 文件", "url", None, "", "merge 时可多行多个文件"),
-            Field("out", "输出目录 / 文件", "save", "-o", "", ""),
-            Field("name", "输出文件名", "text", "--name", "", "不含扩展名"),
+            Field("url", "网址/本地文件", "url", None, "", "merge多行填本地文件路径"),
+            Field("out", "输出目录/文件", "save", "-o", "", ""),
+            Field("name", "输出文件名", "text", "--name", "", ""),
+            Field("method", "下载方式", "choice", "--method", "ffmpeg", "ffmpeg/yt‑dlp"),
+            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", ""),
+            Field("cookies_from_browser", "浏览器读取Cookie", "choice", "--cookies-from-browser", "", ""),
+            Field("format", "yt‑dlp格式筛选", "text", "--format", "", ""),
+            Field("container", "输出容器", "text", "--container", "mp4", ""),
             Field("audio_only", "仅音频", "check", "--audio-only", False, ""),
-            Field("audio_format", "音频格式", "choice", "--audio-format", "mp3", "mp3/m4a/wav/flac"),
-            Field("reencode", "重新编码", "check", "--reencode", False, "merge 时用"),
-            Field("cookies_file", "Cookie 文件", "file", "--cookies-file", "", ""),
+            Field("audio_format", "音频格式", "choice", "--audio-format", "mp3", ""),
+            Field("codec", "视频编码", "text", "--codec", "copy", ""),
+            Field("crf", "CRF质量", "number", "--crf", 23, ""),
+            Field("width", "缩放宽度", "number", "--width", 0, "0不缩放"),
+            Field("height", "缩放高度", "number", "--height", 0, "0不缩放"),
+            Field("aac_adtstoasc", "AAC修复(m3u8)", "check", "--aac-adtstoasc", False, ""),
+            Field("reencode", "重新编码(merge)", "check", "--reencode", False, ""),
+            Field("fps", "帧率(convert)", "number", "--fps", 0, "0不修改"),
+            Field("no_audio", "去除音频(convert)", "check", "--no-audio", False, ""),
+            Field("bitrate", "音频码率(audio)", "text", "--bitrate", "192k", ""),
         ],
     },
     "music": {
-        "desc": "下载音乐：单曲 / 专辑 / 播放列表（yt-dlp + ffmpeg）",
+        "desc": "下载音乐：单曲 / 专辑 / 播放列表",
         "fields": [
-            Field("url", "网址", "url", None, "", ""),
-            Field("out", "输出目录", "dir", "-o", "", ""),
-            Field("playlist", "整个播放列表", "check", "--playlist", False, ""),
-            Field("cookies_file", "Cookie 文件", "file", "--cookies-file", "", ""),
+            Field("url", "音乐网址", "url", None, "", ""),
+            Field("out", "输出目录", "dir", "-o", "music", ""),
+            Field("audio_format", "音频格式", "choice", "--audio-format", "mp3", ""),
+            Field("quality", "音频质量", "text", "--quality", "0", ""),
+            Field("playlist", "下载播放列表", "check", "--playlist", False, ""),
+            Field("name", "文件名/专辑目录名", "text", "--name", "", ""),
+            Field("source_format", "yt‑dlp源格式", "text", "--source-format", "", ""),
+            Field("no_metadata", "不写入标签", "check", "--no-metadata", False, ""),
+            Field("no_cover", "不嵌入封面", "check", "--no-cover", False, ""),
+            Field("write_cover", "保存封面图片", "check", "--write-cover", False, ""),
+            Field("archive", "归档文件路径", "file", "--archive", "", ""),
+            Field("no_preview_check", "关闭试听片段检测", "check", "--no-preview-check", False, ""),
+            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", ""),
+            Field("cookies_from_browser", "浏览器读取Cookie", "choice", "--cookies-from-browser", "", ""),
         ],
     },
     "config": {
         "desc": "查看 / 设置 ffmpeg 工具路径",
         "fields": [
-            Field("autodetect", "自动检测 ffmpeg", "check", "--autodetect", False, ""),
+            Field("ffmpeg", "ffmpeg路径", "file", "--ffmpeg", "", ""),
+            Field("ffprobe", "ffprobe路径", "file", "--ffprobe", "", ""),
+            Field("ffplay", "ffplay路径", "file", "--ffplay", "", ""),
+            Field("autodetect", "自动检测ffmpeg", "check", "--autodetect", False, ""),
         ],
     },
     "deps": {
@@ -136,13 +173,22 @@ COMMANDS = {
     },
 }
 
+# 公共网络高级参数，所有下载命令共用
+NET_FIELDS = [
+    Field("proxy", "代理地址", "text", "--proxy", "", "http://127.0.0.1:7890"),
+    Field("timeout", "超时秒数", "number", "--timeout", 30, ""),
+    Field("retries", "重试次数", "number", "--retries", 3, ""),
+    Field("ua", "User‑Agent", "text", "--ua", "", "留空使用内置UA"),
+    Field("speed_limit", "下载限速", "text", "--speed-limit", "", "2M / 500K"),
+]
+
 
 def python_exe() -> str:
     if getattr(sys, "frozen", False):
         return "python"
     exe = sys.executable or "python"
     if os.name == "nt" and exe.lower().endswith("pythonw.exe"):
-        exe = exe[: -len("pythonw.exe")] + "python.exe"
+        exe = exe[:-len("pythonw.exe")] + "python.exe"
     return exe
 
 
@@ -162,9 +208,6 @@ def split_args(s: str):
     return out
 
 
-# ============================================================
-# 多行网址编辑框（核心编辑控件）
-# ============================================================
 class UrlTextEdit(QPlainTextEdit):
     clipboardRequested = pyqtSignal()
     cleanRequested = pyqtSignal()
@@ -175,11 +218,9 @@ class UrlTextEdit(QPlainTextEdit):
         self.setAcceptDrops(True)
         self.setTabChangesFocus(True)
         self.setPlaceholderText(
-            "每行一个网址；也可直接粘贴整段含多个链接的文本，自动提取为多行\n"
-            "（Ctrl+Enter 清洗；右键可提取/清洗）"
+            "每行一个网址/本地路径；粘贴整段文本会自动提取链接\nCtrl+Enter清洗；右键菜单提供提取功能"
         )
 
-    # 粘贴：只要含 URL，就替换为提取出的 URL 列表
     def insertFromMimeData(self, source):
         text = source.text() if source else ""
         if text:
@@ -221,36 +262,26 @@ class UrlTextEdit(QPlainTextEdit):
         menu = self.createStandardContextMenu()
         menu.addSeparator()
         act_clip = menu.addAction("🔗 从剪贴板提取网址")
-        act_clip.triggered.connect(lambda _=False: self.clipboardRequested.emit())
+        act_clip.triggered.connect(lambda: self.clipboardRequested.emit())
         act_clean = menu.addAction("✨ 清洗为每行一个条目")
-        act_clean.triggered.connect(lambda _=False: self.cleanRequested.emit())
+        act_clean.triggered.connect(lambda: self.cleanRequested.emit())
         text = self.toPlainText().strip()
         if text:
             act_copy = menu.addAction("📋 复制全部条目")
-            act_copy.triggered.connect(
-                lambda _=False: QApplication.clipboard().setText(
-                    "\n".join(parse_entries(text))
-                )
-            )
+            act_copy.triggered.connect(lambda: QApplication.clipboard().setText("\n".join(parse_entries(text))))
         menu.exec(event.globalPos())
 
 
-# ============================================================
-# 多网址组件（编辑框 + 计数 + 快捷按钮）
-# ============================================================
 class MultiUrlEdit(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.auto_clean_on_focus_out = True
-
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(4)
-
         self.edit = UrlTextEdit(self)
         self.edit.setFixedHeight(108)
         v.addWidget(self.edit)
-
         bar = QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
         bar.setSpacing(6)
@@ -258,7 +289,6 @@ class MultiUrlEdit(QWidget):
         self.count_label.setStyleSheet("color:#888;")
         bar.addWidget(self.count_label)
         bar.addStretch()
-
         self.btn_paste = QPushButton("📋 粘贴提取")
         self.btn_clean = QPushButton("✨ 清洗")
         self.btn_clear = QPushButton("🗑 清空")
@@ -267,26 +297,20 @@ class MultiUrlEdit(QWidget):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             bar.addWidget(b)
         v.addLayout(bar)
-
         self.btn_paste.clicked.connect(self.extract_from_clipboard)
         self.btn_clean.clicked.connect(self.clean_now)
         self.btn_clear.clicked.connect(self.clear_all)
-
         self.edit.textChanged.connect(self._update_count)
         self.edit.clipboardRequested.connect(self.extract_from_clipboard)
         self.edit.cleanRequested.connect(self.clean_now)
         self.edit.focusLost.connect(self._on_focus_lost)
         self._update_count()
 
-    # ---------- 数据接口 ----------
     def entries(self):
         return parse_entries(self.edit.toPlainText())
 
     def urls(self):
         return extract_urls(self.edit.toPlainText())
-
-    def joined(self):
-        return " ".join(self.entries())
 
     def text(self):
         return self.edit.toPlainText()
@@ -294,7 +318,6 @@ class MultiUrlEdit(QWidget):
     def setText(self, text):
         self.edit.setPlainText(text or "")
 
-    # ---------- 操作 ----------
     def clean_now(self):
         text = self.edit.toPlainText()
         if not text.strip():
@@ -310,9 +333,6 @@ class MultiUrlEdit(QWidget):
             existing = self.entries()
             merged = existing + [u for u in urls if u not in existing]
             self.edit.setPlainText("\n".join(merged))
-            self.edit.setFocus()
-        elif text.strip() and not self.text().strip():
-            self.edit.setPlainText(text.strip())
             self.edit.setFocus()
 
     def clear_all(self):
@@ -337,28 +357,24 @@ class MultiUrlEdit(QWidget):
             self.count_label.setStyleSheet("color:#1565c0;")
 
 
-# ============================================================
-# 主窗口
-# ============================================================
 class CrawlerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
-        self.resize(1000, 900)
-
+        self.resize(1050, 920)
         self.cache = {}
+        self.net_cache = {}
         self.field_widgets = {}
+        self.net_widgets = {}
         self.current_sub = None
         self.proc = None
         self._queue = []
         self._total = 0
         self._index = 0
-
         self._build_ui()
         self._load_state()
         self._on_cmd_changed(self.cmd_combo.currentText())
 
-    # ---------------- 界面 ----------------
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
@@ -374,7 +390,7 @@ class CrawlerWindow(QMainWindow):
         top.addWidget(btn)
         root.addLayout(top)
 
-        # 功能行
+        # 命令+子命令行
         row = QHBoxLayout()
         row.addWidget(QLabel("功能："))
         self.cmd_combo = QComboBox()
@@ -382,52 +398,65 @@ class CrawlerWindow(QMainWindow):
         self.cmd_combo.currentTextChanged.connect(self._on_cmd_changed)
         row.addWidget(self.cmd_combo)
 
-        self.action_label = QLabel("子命令：")
-        row.addWidget(self.action_label)
+        self.action_label = QLabel("video子命令：")
         self.action_combo = QComboBox()
-        self.action_combo.addItems(["download", "merge", "info"])
+        self.action_combo.addItems(["download", "merge", "convert", "audio", "info"])
+        row.addWidget(self.action_label)
         row.addWidget(self.action_combo)
         self.action_label.hide()
         self.action_combo.hide()
 
         self.desc_label = QLabel()
-        self.desc_label.setStyleSheet("color: #666;")
+        self.desc_label.setStyleSheet("color:#666;")
         row.addWidget(self.desc_label)
         row.addStretch()
         root.addLayout(row)
 
-        # 参数区
-        self.param_group = QGroupBox("参数")
-        self.param_layout = QGridLayout(self.param_group)
-        root.addWidget(self.param_group)
+        # 滚动区域：参数面板
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll_content = QWidget()
+        scroll_layout = QVBoxLayout(scroll_content)
+        scroll.setWidget(scroll_content)
 
-        # 附加参数
+        self.param_group = QGroupBox("命令参数")
+        self.param_layout = QGridLayout(self.param_group)
+        scroll_layout.addWidget(self.param_group)
+
+        # 网络高级公共参数组
+        self.net_group = QGroupBox("网络高级设置(所有下载共用)")
+        self.net_layout = QGridLayout(self.net_group)
+        scroll_layout.addWidget(self.net_group)
+        self._build_net_fields()
+
+        root.addWidget(scroll, stretch=3)
+
+        # 兜底附加参数
         extra = QHBoxLayout()
-        extra.addWidget(QLabel("附加参数："))
+        extra.addWidget(QLabel("兜底附加参数："))
         self.extra_edit = QLineEdit()
-        self.extra_edit.setPlaceholderText("原样追加，如 --debug --wait")
+        self.extra_edit.setPlaceholderText("极少冷门参数在这里手写，例如 --debug")
         extra.addWidget(self.extra_edit, 1)
         root.addLayout(extra)
 
-        # 按钮行
+        # 按钮栏
         btns = QHBoxLayout()
         self.run_btn = QPushButton("▶ 运行")
         self.run_btn.clicked.connect(self.run)
         self.stop_btn = QPushButton("■ 停止")
         self.stop_btn.clicked.connect(self.stop)
         self.stop_btn.setEnabled(False)
-        self.paste_btn = QPushButton("📋 从剪贴板提取网址")
+        self.paste_btn = QPushButton("📋 剪贴板提取网址")
         self.paste_btn.clicked.connect(self.paste_clipboard_url)
-        clear_btn = QPushButton("清空日志")
-        clear_btn.clicked.connect(self.clear_log)
-        open_btn = QPushButton("打开输出目录")
-        open_btn.clicked.connect(self.open_out)
-
+        clear_log_btn = QPushButton("清空日志")
+        clear_log_btn.clicked.connect(self.clear_log)
+        open_out_btn = QPushButton("打开输出目录")
+        open_out_btn.clicked.connect(self.open_out)
         btns.addWidget(self.run_btn)
         btns.addWidget(self.stop_btn)
         btns.addWidget(self.paste_btn)
-        btns.addWidget(clear_btn)
-        btns.addWidget(open_btn)
+        btns.addWidget(clear_log_btn)
+        btns.addWidget(open_out_btn)
         btns.addStretch()
         self.status_label = QLabel("空闲")
         btns.addWidget(self.status_label)
@@ -436,75 +465,81 @@ class CrawlerWindow(QMainWindow):
         # 日志
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setStyleSheet(
-            "font-family: Consolas, 'Courier New', monospace; font-size: 9pt;"
-        )
-        root.addWidget(self.log_view, 1)
+        self.log_view.setStyleSheet("font-family:Consolas,'Courier New';font-size:9pt;")
+        root.addWidget(self.log_view, stretch=4)
 
-    # ---------------- 参数动态重建 ----------------
+    def _build_net_fields(self):
+        while self.net_layout.count():
+            it = self.net_layout.takeAt(0)
+            w = it.widget()
+            if w:
+                w.deleteLater()
+        self.net_widgets.clear()
+        col = 0
+        row = 0
+        for f in NET_FIELDS:
+            cell, w = self._make_field_widget(f, self.net_cache.get(f.key, {}))
+            self.net_layout.addWidget(cell, row, col)
+            self.net_widgets[f.key] = w
+            col += 1
+            if col >= 2:
+                col = 0
+                row += 1
+
+    def _make_field_widget(self, f, saved: dict):
+        cell = QWidget()
+        h = QHBoxLayout(cell)
+        h.setContentsMargins(0,0,0,0)
+        h.addWidget(QLabel(f.label + "："))
+        w = None
+        val = saved.get(f.key, f.default)
+        if f.kind == "check":
+            w = QCheckBox()
+            w.setChecked(bool(val))
+            h.addWidget(w)
+            h.addStretch()
+        elif f.kind == "choice":
+            w = QComboBox()
+            hints = (f.hint or "").split("/")
+            w.addItems(hints)
+            w.setCurrentText(str(val))
+            h.addWidget(w)
+            h.addStretch()
+        elif f.kind == "number":
+            w = QSpinBox()
+            w.setRange(0, 9999)
+            try:
+                w.setValue(int(val))
+            except (ValueError, TypeError):
+                w.setValue(int(f.default or 0))
+            h.addWidget(w)
+            h.addStretch()
+        elif f.kind in ("file","dir","save"):
+            w = QLineEdit()
+            w.setText(str(val or ""))
+            w.setPlaceholderText(f.hint or "")
+            h.addWidget(w, 1)
+            pbtn = QPushButton("…")
+            pbtn.setFixedWidth(30)
+            pbtn.clicked.connect(lambda checked, edit=w, k=f.kind: self._pick_path(edit, k))
+            h.addWidget(pbtn)
+        else:
+            w = QLineEdit()
+            w.setText(str(val or ""))
+            w.setPlaceholderText(f.hint or "")
+            h.addWidget(w,1)
+        return cell, w
+
     def _on_cmd_changed(self, sub: str):
         if self.current_sub:
             self.cache[self.current_sub] = self._collect_values()
         self.current_sub = sub
         info = COMMANDS[sub]
         self.desc_label.setText(info["desc"])
-
         show_action = "actions" in info
         self.action_label.setVisible(show_action)
         self.action_combo.setVisible(show_action)
-
         self._rebuild_params(sub)
-
-    def _make_cell(self, f, saved):
-        cell = QWidget()
-        h = QHBoxLayout(cell)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.addWidget(QLabel(f.label + "："))
-
-        if f.kind == "check":
-            w = QCheckBox()
-            if f.key in saved:
-                w.setChecked(bool(saved[f.key]))
-            elif f.default is not None:
-                w.setChecked(bool(f.default))
-            h.addWidget(w)
-            h.addStretch()
-        elif f.kind == "choice":
-            w = QComboBox()
-            w.addItems((f.hint or "mp3").split("/"))
-            val = str(saved.get(f.key, f.default or ""))
-            if val:
-                w.setCurrentText(val)
-            h.addWidget(w)
-            h.addStretch()
-        elif f.kind == "number":
-            w = QSpinBox()
-            w.setRange(1, 999)
-            try:
-                w.setValue(int(saved.get(f.key, f.default or 1)))
-            except (ValueError, TypeError):
-                w.setValue(1)
-            h.addWidget(w)
-            h.addStretch()
-        elif f.kind in ("file", "dir", "save"):
-            w = QLineEdit()
-            if f.key in saved:
-                w.setText(str(saved[f.key]))
-            w.setPlaceholderText(f.hint or "")
-            h.addWidget(w, 1)
-            pbtn = QPushButton("…")
-            pbtn.setFixedWidth(30)
-            pbtn.clicked.connect(
-                lambda _=False, v=w, k=f.kind: self._pick_path(v, k)
-            )
-            h.addWidget(pbtn)
-        else:  # text
-            w = QLineEdit()
-            if f.key in saved:
-                w.setText(str(saved[f.key]))
-            w.setPlaceholderText(f.hint or "")
-            h.addWidget(w, 1)
-        return cell, w
 
     def _rebuild_params(self, sub: str):
         while self.param_layout.count():
@@ -513,47 +548,43 @@ class CrawlerWindow(QMainWindow):
             if w is not None:
                 w.deleteLater()
         self.field_widgets.clear()
-
         info = COMMANDS[sub]
         saved = self.cache.get(sub, {})
-
         grid_row = 0
         col = 0
         for f in info["fields"]:
             if f.kind == "url":
                 if col != 0:
-                    grid_row += 1
-                    col = 0
+                    grid_row +=1
+                    col =0
                 cell = QWidget()
                 v = QVBoxLayout(cell)
-                v.setContentsMargins(0, 0, 0, 0)
-                v.setSpacing(2)
-                v.addWidget(QLabel(f.label + "："))
+                v.setContentsMargins(0,0,0,0)
+                v.addWidget(QLabel(f.label+"："))
                 w = MultiUrlEdit()
                 if f.key in saved:
                     w.setText(str(saved[f.key]))
                 v.addWidget(w)
-                self.param_layout.addWidget(cell, grid_row, 0, 1, 2)
+                self.param_layout.addWidget(cell, grid_row,0,1,2)
                 self.field_widgets[f.key] = w
-                grid_row += 1
+                grid_row +=1
                 continue
-
-            cell, w = self._make_cell(f, saved)
+            cell, w = self._make_field_widget(f, saved)
             self.param_layout.addWidget(cell, grid_row, col)
             self.field_widgets[f.key] = w
-            col += 1
-            if col >= 2:
-                col = 0
-                grid_row += 1
-
-        self.param_layout.setColumnStretch(0, 1)
-        self.param_layout.setColumnStretch(1, 1)
+            col +=1
+            if col >=2:
+                col =0
+                grid_row +=1
+        self.param_layout.setColumnStretch(0,1)
+        self.param_layout.setColumnStretch(1,1)
 
     def _collect_values(self):
         vals = {}
         if not self.current_sub:
             return vals
-        for f in COMMANDS[self.current_sub]["fields"]:
+        info = COMMANDS[self.current_sub]
+        for f in info["fields"]:
             w = self.field_widgets.get(f.key)
             if w is None:
                 continue
@@ -569,77 +600,85 @@ class CrawlerWindow(QMainWindow):
                 vals[f.key] = w.text().strip()
         return vals
 
-    # ---------------- 任务列表 ----------------
+    def _collect_net_values(self):
+        vals = {}
+        for f in NET_FIELDS:
+            w = self.net_widgets.get(f.key)
+            if w is None:
+                continue
+            if f.kind == "check":
+                vals[f.key] = w.isChecked()
+            elif f.kind == "choice":
+                vals[f.key] = w.currentText()
+            elif f.kind == "number":
+                vals[f.key] = w.value()
+            else:
+                vals[f.key] = w.text().strip()
+        return vals
+
     def _build_task_list(self):
-        """返回要执行的任务（每个任务为完整参数列表）。
-        - video merge: 所有条目合并为一次调用
-        - 其他命令: 每个条目一次调用（多网址排队）
-        """
         tool = self.tool_edit.text().strip() or DEFAULT_TOOL
         sub = self.cmd_combo.currentText()
         action = self.action_combo.currentText() if sub == "video" else ""
-
         url_w = self.field_widgets.get("url")
         entries = []
         if isinstance(url_w, MultiUrlEdit):
             url_w.clean_now()
             entries = url_w.entries()
-
         values = self._collect_values()
+        net_vals = self._collect_net_values()
         values.pop("url", None)
-
         bulk = (sub == "video" and action == "merge")
 
-        def make_args(url_value):
+        def build_arg_list(positional_items):
             args = [tool, sub]
             if sub == "video":
                 args.append(action)
+            pos = list(positional_items)
+            opts = []
 
-            positional, options = [], []
-            if url_value:
-                if bulk:
-                    positional.extend(split_args(url_value))
-                else:
-                    positional.append(url_value)
-
-            for f in COMMANDS[sub]["fields"]:
+            # 子命令自身字段
+            info = COMMANDS[sub]
+            for f in info["fields"]:
                 if f.key == "url":
                     continue
                 val = values.get(f.key)
-                if val is None:
+                if val is None or val == "" and f.kind not in ("check",):
                     continue
                 if f.kind == "check":
-                    if val and f.flag:
-                        options.append(f.flag)
+                    if bool(val) and f.flag:
+                        opts.append(f.flag)
                     continue
-                if val == "":
+                if str(val) == str(f.default):
                     continue
-                val = str(val)
-                if f.kind == "choice" and f.default is not None and val == str(f.default):
+                opts.extend([f.flag, str(val)])
+            # 网络公共字段
+            for nf in NET_FIELDS:
+                nv = net_vals.get(nf.key)
+                if nv is None or nv == "":
                     continue
-                options.extend([f.flag, val])
-
-            args += positional + options
+                if nf.kind == "number" and int(nv) == int(nf.default):
+                    continue
+                opts.extend([nf.flag, str(nv)])
+            args += pos + opts
             args += split_args(self.extra_edit.text())
             return args
 
         if bulk:
-            return [make_args(" ".join(entries))]
+            return [build_arg_list([" ".join(entries)])]
         if entries:
-            return [make_args(e) for e in entries]
-        return [make_args(None)]
+            return [build_arg_list([e]) for e in entries]
+        return [build_arg_list([])]
 
-    # ---------------- 运行 / 停止 ----------------
     def run(self):
         if self.proc is not None and self.proc.state() != QProcess.ProcessState.NotRunning:
             return
         tool = self.tool_edit.text().strip() or DEFAULT_TOOL
         if not os.path.isfile(tool):
-            QMessageBox.critical(self, "找不到内核", f"找不到 CrawlerTool.py：\n{tool}")
+            QMessageBox.critical(self, "找不到内核", f"未找到CrawlerTool.py：\n{tool}")
             return
-
         tasks = self._build_task_list()
-        self._queue = list(tasks)
+        self._queue = tasks
         self._total = len(tasks)
         self._index = 0
         self.run_btn.setEnabled(False)
@@ -652,32 +691,24 @@ class CrawlerWindow(QMainWindow):
             self.stop_btn.setEnabled(False)
             self.status_label.setText("空闲")
             return
-
         args = self._queue.pop(0)
         self._index += 1
-        prefix = f"[{self._index}/{self._total}] " if self._total > 1 else ""
-        self.append_log("\n" + "=" * 72)
+        prefix = f"[{self._index}/{self._total}] " if self._total>1 else ""
+        self.append_log("\n" + "="*75)
         self.append_log(prefix + "$ " + " ".join([python_exe()] + args))
-        self.status_label.setText(
-            f"运行中 ({self._index}/{self._total})" if self._total > 1 else "运行中…"
-        )
-
+        self.status_label.setText(f"运行中 {self._index}/{self._total}" if self._total>1 else "运行中…")
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        self.proc.setWorkingDirectory(os.getcwd())
-
         env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONIOENCODING", "utf-8")
-        env.insert("PYTHONUNBUFFERED", "1")
+        env.insert("PYTHONIOENCODING","utf-8")
+        env.insert("PYTHONUNBUFFERED","1")
         self.proc.setProcessEnvironment(env)
-
         self.proc.readyReadStandardOutput.connect(self._on_output)
         self.proc.finished.connect(self._on_finished)
         self.proc.errorOccurred.connect(self._on_error)
-
         self.proc.start(python_exe(), args)
         if not self.proc.waitForStarted(3000):
-            self.append_log("[启动失败] 无法启动 Python 子进程")
+            self.append_log("[启动失败] Python子进程无法启动")
             self.proc = None
             if self._queue:
                 self._launch_next()
@@ -695,87 +726,69 @@ class CrawlerWindow(QMainWindow):
     def _on_output(self):
         if not self.proc:
             return
-        data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
+        data = bytes(self.proc.readAllStandardOutput()).decode("utf‑8","replace")
         if data:
             self.append_log(data, newline=False)
 
-    def _on_finished(self, exit_code, _exit_status):
-        self.append_log(f"\n[进程结束] 退出码: {exit_code}")
+    def _on_finished(self, exit_code, _status):
+        self.append_log(f"\n[进程结束] 退出码={exit_code}")
         self.proc = None
         if self._queue:
             self._launch_next()
             return
         self.run_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.status_label.setText(
-            "空闲" if exit_code == 0 else f"结束（退出码 {exit_code}）"
-        )
+        self.status_label.setText("空闲" if exit_code == 0 else f"结束，退出码 {exit_code}")
 
     def _on_error(self, err):
         self.append_log(f"\n[进程错误] {err}")
 
-    # ---------------- 小工具 ----------------
     def _pick_tool(self):
-        p, _ = QFileDialog.getOpenFileName(
-            self, "选择 CrawlerTool.py", HERE,
-            "Python 文件 (*.py);;所有文件 (*.*)",
-        )
+        p,_ = QFileDialog.getOpenFileName(self,"选择CrawlerTool.py",HERE,"Python(*.py);;全部文件(*)")
         if p:
             self.tool_edit.setText(p)
 
-    def _pick_path(self, edit: QLineEdit, kind: str):
+    def _pick_path(self, edit:QLineEdit, kind:str):
         if kind == "dir":
-            p = QFileDialog.getExistingDirectory(self, "选择目录")
+            p = QFileDialog.getExistingDirectory(self,"选择目录")
         elif kind == "save":
-            p, _ = QFileDialog.getSaveFileName(self, "选择输出文件")
+            p,_ = QFileDialog.getSaveFileName(self,"选择输出文件")
         else:
-            p, _ = QFileDialog.getOpenFileName(self, "选择文件")
+            p,_ = QFileDialog.getOpenFileName(self,"选择文件")
         if p:
             edit.setText(p)
 
     def paste_clipboard_url(self):
         w = self.field_widgets.get("url")
         if not isinstance(w, MultiUrlEdit):
-            self.status_label.setText("当前功能没有网址字段")
+            self.status_label.setText("当前功能没有网址输入框")
             return
-        before = w.text().strip()
         w.extract_from_clipboard()
-        after = w.text().strip()
-        if before == after:
-            self.status_label.setText("剪贴板中没有可用网址")
-        else:
-            n = len(w.urls())
-            self.status_label.setText(f"已提取 {n} 个网址")
+        self.status_label.setText(f"已提取 {len(w.urls())} 个网址")
 
-    def append_log(self, text: str, newline: bool = True):
-        cursor = self.log_view.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        suffix = "\n" if newline and not text.endswith("\n") else ""
-        cursor.insertText(text + suffix)
-        self.log_view.setTextCursor(cursor)
+    def append_log(self, text:str, newline=True):
+        cur = self.log_view.textCursor()
+        cur.movePosition(QTextCursor.MoveOperation.End)
+        suf = "\n" if newline and not text.endswith("\n") else ""
+        cur.insertText(text + suf)
+        self.log_view.setTextCursor(cur)
         self.log_view.ensureCursorVisible()
         doc = self.log_view.document()
-        if doc.blockCount() > 20000:
-            cursor = self.log_view.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.Start)
-            for _ in range(2000):
-                cursor.movePosition(
-                    QTextCursor.MoveOperation.Down,
-                    QTextCursor.MoveMode.KeepAnchor,
-                )
-            cursor.removeSelectedText()
+        if doc.blockCount()>22000:
+            cur.setPosition(0)
+            cur.movePosition(QTextCursor.MoveOperation.Down, QTextCursor.MoveMode.KeepAnchor, 2500)
+            cur.removeSelectedText()
 
     def clear_log(self):
         self.log_view.clear()
 
     def open_out(self):
         w = self.field_widgets.get("out")
-        out = w.text().strip() if isinstance(w, QLineEdit) else ""
+        out = w.text().strip() if hasattr(w,"text") else ""
         if not out:
             out = os.getcwd()
         try:
-            if not os.path.exists(out):
-                os.makedirs(out, exist_ok=True)
+            os.makedirs(out, exist_ok=True)
             if os.name == "nt":
                 os.startfile(out)
             elif sys.platform == "darwin":
@@ -783,51 +796,54 @@ class CrawlerWindow(QMainWindow):
             else:
                 os.system(f'xdg-open "{out}"')
         except Exception as e:
-            QMessageBox.warning(self, "打开失败", str(e))
+            QMessageBox.warning(self,"打开失败",str(e))
 
-    # ---------------- 状态持久化 ----------------
     def _save_state(self):
         if self.current_sub:
             self.cache[self.current_sub] = self._collect_values()
-        data = {
+        self.net_cache = self._collect_net_values()
+        payload = {
             "tool": self.tool_edit.text(),
             "cmd": self.cmd_combo.currentText(),
             "action": self.action_combo.currentText(),
             "extra": self.extra_edit.text(),
             "fields": self.cache,
+            "net": self.net_cache,
         }
         try:
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            with open(STATE_FILE,"w",encoding="utf‑8") as f:
+                json.dump(payload,f,ensure_ascii=False,indent=2)
         except Exception:
             pass
 
     def _load_state(self):
         try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with open(STATE_FILE,"r",encoding="utf‑8") as f:
+                d = json.load(f)
         except Exception:
             return
-        if isinstance(data.get("fields"), dict):
-            self.cache = data["fields"]
-        if data.get("tool"):
-            self.tool_edit.setText(data["tool"])
-        if data.get("action"):
-            self.action_combo.setCurrentText(data["action"])
-        self.extra_edit.setText(data.get("extra", ""))
-        if data.get("cmd") in COMMANDS:
-            self.cmd_combo.setCurrentText(data["cmd"])
+        if isinstance(d.get("fields"),dict):
+            self.cache = d["fields"]
+        if isinstance(d.get("net"),dict):
+            self.net_cache = d["net"]
+            self._build_net_fields()
+        self.tool_edit.setText(d.get("tool",""))
+        self.action_combo.setCurrentText(d.get("action","download"))
+        self.extra_edit.setText(d.get("extra",""))
+        cmd = d.get("cmd")
+        if cmd in COMMANDS:
+            self.cmd_combo.setCurrentText(cmd)
 
     def closeEvent(self, event):
         busy = self.proc and self.proc.state() != QProcess.ProcessState.NotRunning
         if busy:
-            ret = QMessageBox.question(self, "确认退出", "任务仍在运行，确定退出？")
+            ret = QMessageBox.question(self,"确认退出","任务正在运行，确定要退出吗？")
             if ret != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
             self._queue.clear()
             self.proc.kill()
-            self.proc.waitForFinished(1000)
+            self.proc.waitForFinished(1200)
         self._save_state()
         event.accept()
 
@@ -837,7 +853,6 @@ def main():
     win = CrawlerWindow()
     win.show()
     sys.exit(app.exec())
-
 
 if __name__ == "__main__":
     main()

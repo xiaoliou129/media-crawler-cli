@@ -29,7 +29,7 @@
 ## 安装
 
 ```bash
-git clone <你的仓库地址>
+git clone <https://github.com/xiaoliou129/Description>
 cd crawler-tool
 python -m pip install -r requirements.txt
 ```
