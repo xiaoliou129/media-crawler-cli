@@ -5,8 +5,10 @@ CrawlerTool - 通用下载 / 爬虫 CLI 工具 (Windows + Python 3.14)
 -------------------------------------------------------------
 功能:
   1. auto    自动分析网址: 判断是文件下载、视频/音频、图片还是网页媒体爬取, 自动选择策略
-             (也可直接 python CrawlerTool.py <网址> 使用; 抖音主页可配合 --douyin-limit 批量下载,
-              列表接口需签名, 会自动用无头 Edge 渲染, 不弹窗不占鼠标)
+             (也可直接 python CrawlerTool.py <网址> 使用; 抖音可直接粘贴分享口令/短链,
+              视频按标题保存为 mp4, 图文作品按标题建目录下载全部无水印图片;
+              抖音主页可配合 --douyin-limit 批量下载, 列表接口需签名,
+              会自动用无头 Edge 注入 Cookie 并滚动加载, 不弹窗不占鼠标)
   2. file    通用文件下载器: 动态分块、校验续传、直接落盘、限速、进度条、自定义 Header/Cookie/代理
   3. images  图片批量下载: 解析网页中的图片链接并并发下载, 支持尺寸/扩展名过滤
   4. video   视频/音频下载与处理: 直链/m3u8 用桌面 ffmpeg 下载合并转码, 也可调用 yt-dlp
@@ -1070,8 +1072,13 @@ def extract_image_urls(
     return result
 
 
-def download_image_list(urls: list[str], opts: DownloadOptions) -> DownloadResult:
-    """并发下载一组图片, 返回统一下载结果。"""
+def download_image_list(
+    urls: list[str], opts: DownloadOptions, names: list[str] | None = None
+) -> DownloadResult:
+    """并发下载一组图片, 返回统一下载结果。
+
+    names 可选: 与 urls 一一对应的文件名 (如 001.webp), 用于抖音图文按序命名。
+    """
     out_dir = Path(opts.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     workers = max(1, int(opts.workers))
@@ -1098,7 +1105,12 @@ def download_image_list(urls: list[str], opts: DownloadOptions) -> DownloadResul
 
     def save_one(item: tuple[int, str]) -> str:
         idx, url = item
-        name = reserve_name(url, idx)
+        if names is not None and 0 < idx <= len(names):
+            name = safe_name(names[idx - 1], f"image_{idx}")
+            if "." not in name:
+                name += ".jpg"
+        else:
+            name = reserve_name(url, idx)
         dest = out_dir / name
         try:
             if url.lower().startswith("file:"):
@@ -2007,6 +2019,24 @@ def douyin_extract(
     }
 
 
+_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".bmp", ".avif")
+
+
+def _image_suffix(url: str) -> str:
+    """从图片地址推断扩展名, 识别不了就用 .jpg。"""
+    suffix = Path(urlparse(url).path).suffix.lower()
+    return suffix if suffix in _IMAGE_SUFFIXES else ".jpg"
+
+
+def douyin_save_images(images: list[str], out_dir: Path, opts: DownloadOptions) -> int:
+    """把图文作品的图片按 001.jpg / 002.webp 顺序并发下载, 返回成功张数。"""
+    if not images:
+        return 0
+    names = [f"{index:03d}{_image_suffix(url)}" for index, url in enumerate(images, 1)]
+    result = download_image_list(images, replace(opts, out_dir=out_dir), names=names)
+    return result.succeeded
+
+
 def douyin_sec_uid(url: str) -> str:
     """从抖音主页网址提取 sec_uid。"""
     match = re.search(r"/user/([A-Za-z0-9_\-]+)", url)
@@ -2104,7 +2134,7 @@ def _douyin_links_from_html(html: str, limit: int = 0) -> list[dict[str, str]]:
     videos: list[dict[str, str]] = []
     seen: set[str] = set()
     for anchor in soup.find_all("a", href=True):
-        match = re.search(r"/video/(\d{6,})", anchor["href"])
+        match = re.search(r"/(?:video|note)/(\d{6,})", anchor["href"])
         if not match:
             continue
         aweme_id = match.group(1)
@@ -2559,12 +2589,22 @@ def scrape_page_media(
         log(f"       若是需要登录/JS 渲染的站点, 可试试: python {Path(__file__).name} video download {url} --method yt-dlp")
 
 
+def first_url(text: str) -> str:
+    """从分享口令/整段文字中取出第一个网址, 并去掉末尾中文标点。"""
+    match = re.search(r"https?://[^\s\"'<>]+", text or "")
+    if not match:
+        return ""
+    return match.group(0).rstrip("，。！？；：、）】》」』》.,;:!?)")
+
+
 def cmd_auto(args: argparse.Namespace) -> None:
     opts = DownloadOptions.from_args(args)
     session = opts.session()
     out_dir = opts.out_dir
 
-    for url in args.urls:
+    for raw in args.urls:
+        # 支持直接粘贴抖音分享口令: 自动取出其中的短链
+        url = first_url(raw) or raw.strip()
         log(f"\n[分析] {url}")
         try:
             info = analyze_url(url, session, args.timeout)
@@ -2620,7 +2660,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     log("[提示] 未取到主页作品列表: 抖音该接口需要签名, 无头浏览器也未拿到。")
                     log("       可把主页里要下载的视频链接一起粘贴给 auto (支持一次多个网址)。")
                     continue
-                log(f"[抖音] 共 {len(videos)} 个视频")
+                log(f"[抖音] 共 {len(videos)} 个作品")
                 if args.dry_run:
                     for idx, item in enumerate(videos, 1):
                         log(f"       {idx:03d}. {item['title']}  ({item['aweme_id']})")
@@ -2630,7 +2670,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     url_opts,
                     headers={**url_opts.headers, "Referer": "https://www.douyin.com/"},
                 )
-                done = 0
+                done = skipped = 0
                 for idx, item in enumerate(videos, 1):
                     detail = douyin_extract(
                         f"https://www.douyin.com/video/{item['aweme_id']}",
@@ -2643,6 +2683,24 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         log(f"[跳过] {idx:03d}/{len(videos)} 解析失败: {item['title']}")
                         continue
                     log(f"[下载 {idx:03d}/{len(videos)}] {detail['title']}")
+
+                    images = detail.get("images") or []
+                    if images and not args.videos_only and not args.audio_only:
+                        post_dir = url_opts.out_dir / safe_name(
+                            f"{idx:03d} - {detail['title']}", f"douyin_{item['aweme_id']}"
+                        )
+                        saved = douyin_save_images(images, post_dir, referer_opts)
+                        if saved:
+                            done += 1
+                            log(f"[抖音] {idx:03d} 图文: {saved}/{len(images)} 张 -> {post_dir}")
+                        else:
+                            log(f"[失败] {idx:03d} 图文图片全部下载失败: {detail['title']}")
+                        continue
+                    if images:
+                        log(f"[跳过] {idx:03d} 图文作品 (已指定 --videos-only/--audio-only)")
+                        skipped += 1
+                        continue
+
                     name = safe_name(
                         f"{idx:03d} - {detail['title']}", f"douyin_{item['aweme_id']}"
                     )
@@ -2665,7 +2723,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
                             break
                     else:
                         log(f"[失败] {idx:03d} 所有播放地址都失败: {detail['title']}")
-                log(f"[抖音] 主页下载完成: 成功 {done}/{len(videos)}")
+                log(f"[抖音] 主页下载完成: 成功 {done}/{len(videos)}"
+                    + (f", 跳过 {skipped} 个图文" if skipped else ""))
                 continue
 
         # 抖音网页接口需要 a_bogus / x-secsdk 签名, 优先用移动端分享页解析
@@ -2728,17 +2787,10 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 post_dir = url_opts.out_dir / safe_name(
                     args.name or douyin_info["title"], f"douyin_{douyin_info['aweme_id']}"
                 )
-                post_dir.mkdir(parents=True, exist_ok=True)
                 image_opts = replace(
                     url_opts, headers={**url_opts.headers, "Referer": "https://www.douyin.com/"}
                 )
-                saved = 0
-                for index, image_url in enumerate(images, 1):
-                    suffix = Path(urlparse(image_url).path).suffix.lower()
-                    if suffix not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"):
-                        suffix = ".jpg"
-                    if download_one(image_url, post_dir / f"{index:03d}{suffix}", image_opts):
-                        saved += 1
+                saved = douyin_save_images(images, post_dir, image_opts)
                 log(f"[抖音] 图文下载完成: {saved}/{len(images)} -> {post_dir}")
                 continue
             log("       策略: 抖音分享页解析 (play 接口)")
@@ -2846,6 +2898,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python CrawlerTool.py https://music.youtube.com/watch?v=xxx  # auto 自动按音乐下载\n"
             "  python CrawlerTool.py \"https://www.douyin.com/video/xxx\" -o D:\\v --cookies-file douyin.json\n"
             "  python CrawlerTool.py \"https://v.douyin.com/xxxx/\" --cookies-file douyin.json  # 抖音视频/图文(按标题建目录)\n"
+            "  python CrawlerTool.py \"7.48 复制打开抖音... https://v.douyin.com/xxxx/ ...\" --cookies-file douyin.json\n"
             "  python CrawlerTool.py \"https://www.douyin.com/user/MS4w...\" --cookies-file douyin.json --douyin-limit 20\n"
             "  # 抖音网页需要 Cookie: 用浏览器扩展导出 JSON 或 cookies.txt 传给 --cookies-file\n"
             "  # Spotify/Apple Music/Tidal 等有 DRM, 请用 YouTube Music/SoundCloud/Bandcamp 等来源\n"
@@ -3001,8 +3054,13 @@ def main() -> None:
     wait = "--wait" in argv
     argv = [a for a in argv if a != "--wait"]
     # 直接传网址时自动走 auto 子命令
-    if argv and argv[0].lower().startswith(("http://", "https://")):
-        argv = ["auto", *argv]
+    commands = {"auto", "file", "images", "video", "music", "config", "deps"}
+    if argv and argv[0].lower() not in commands and not argv[0].startswith("-"):
+        if argv[0].lower().startswith(("http://", "https://")):
+            argv = ["auto", *argv]
+        elif any(first_url(token) for token in argv):
+            # 直接粘贴抖音分享口令 / 整段文字时, 取出其中的网址走 auto
+            argv = ["auto", *[first_url(token) or token for token in argv]]
     parser = build_parser()
     if not argv:
         parser.print_help()

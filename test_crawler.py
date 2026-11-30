@@ -885,16 +885,50 @@ class TestDouyinProfile(unittest.TestCase):
             '<a href="/video/111111">A</a>'
             '<a href="/video/222222">B</a>'
             '<a href="/video/111111">A again</a>'
+            '<a href="/note/333333">C</a>'
             '<a href="/user/xyz">profile</a>'
             "</body></html>"
         )
         videos = ct._douyin_links_from_html(dom)
-        self.assertEqual([v["aweme_id"] for v in videos], ["111111", "222222"])
+        self.assertEqual(
+            [v["aweme_id"] for v in videos], ["111111", "222222", "333333"]
+        )
         self.assertEqual(videos[0]["title"], "A")
 
         limited = ct._douyin_links_from_html(dom, 1)
         self.assertEqual([v["aweme_id"] for v in limited], ["111111"])
         self.assertEqual(ct._douyin_links_from_html("<html></html>"), [])
+
+    def test_first_url_from_share_text(self):
+        text = (
+            "7.48 dAG:/ j@c.aA 01/27 :4pm 原神二创。#原神7.2 "
+            "https://v.douyin.com/2HS3J837aRY/ 复制此链接，打开Dou音搜索，直接观看视频！"
+        )
+        self.assertEqual(ct.first_url(text), "https://v.douyin.com/2HS3J837aRY/")
+        self.assertEqual(ct.first_url("https://example.com/a.png，"), "https://example.com/a.png")
+        self.assertEqual(ct.first_url("没有链接"), "")
+
+    def test_image_suffix_fallback(self):
+        self.assertEqual(ct._image_suffix("https://p/1.WEBP?x=1"), ".webp")
+        self.assertEqual(ct._image_suffix("https://p/2.jpeg"), ".jpeg")
+        self.assertEqual(ct._image_suffix("https://p/no-ext"), ".jpg")
+
+    def test_save_images_uses_ordered_names(self):
+        calls = {}
+
+        def fake_download(urls, opts, names=None):
+            calls["urls"] = list(urls)
+            calls["names"] = names
+            return ct.DownloadResult(True, len(urls), 0)
+
+        with mock.patch.object(ct, "download_image_list", fake_download):
+            saved = ct.douyin_save_images(
+                ["https://p/1.webp", "https://p/2.png", "https://p/3"],
+                Path("out"),
+                ct.DownloadOptions(out_dir=Path("out")),
+            )
+        self.assertEqual(saved, 3)
+        self.assertEqual(calls["names"], ["001.webp", "002.png", "003.jpg"])
 
     def test_headless_without_browser(self):
         with mock.patch.object(ct, "edge_binary", lambda: None), \

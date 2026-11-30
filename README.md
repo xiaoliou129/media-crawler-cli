@@ -7,6 +7,8 @@
 ## 功能
 
 - **auto** 自动分析网址，判断是文件、图片、视频/音频还是网页媒体，自动选择下载策略
+  - 抖音：直接粘贴分享口令或短链（`v.douyin.com/...`）即可；视频保存为 mp4，图文作品按标题建目录下载全部无水印图片
+  - 抖音主页：加 `--douyin-limit N` 批量下载该用户作品（无头 Edge 注入 Cookie 并自动滚动加载，不弹窗、不占鼠标）
 - **file** 多线程分块下载，支持断点续传、状态校验、限速、进度条、自定义 Header / Cookie / 代理
 - **images** 解析网页中的图片链接并并发下载，支持扩展名和最小尺寸过滤
 - **video** 视频/音频下载与处理
@@ -29,10 +31,12 @@
 ## 安装
 
 ```bash
-git clone <https://github.com/xiaoliou129/Description>
-cd crawler-tool
+git clone https://github.com/xiaoliou129/Description.git
+cd Description
 python -m pip install -r requirements.txt
 ```
+
+也可以直接双击 `启动.py` 使用 PyQt6 图形界面（需要先安装 PyQt6）。
 
 依赖清单（`requirements.txt`）：
 
@@ -98,6 +102,29 @@ python CrawlerTool.py video merge a.mp4 b.mp4 -o D:\v\out.mp4 --reencode
 python CrawlerTool.py video info D:\v\movie.mp4
 ```
 
+## 抖音
+
+```bash
+# 视频 / 图文（可直接粘贴整段分享口令，会自动取出其中的短链）
+python CrawlerTool.py "7.48 复制打开抖音... https://v.douyin.com/xxxx/ ..." --cookies-file douyin.json -o D:\douyin
+
+# 已知作品链接
+python CrawlerTool.py "https://www.douyin.com/video/7704881215769155441" --cookies-file douyin.json
+
+# 主页批量（0 或留空 = 全部）
+python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-file douyin.json --douyin-limit 40
+
+# 只列出主页作品，不下载
+python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-file douyin.json --dry-run
+```
+
+说明：
+
+- 抖音必须提供 Cookie（`--cookies-file` 或 `--cookie`），否则解析不到作品信息。
+- 图文作品会按标题建目录，图片按 `001.webp`、`002.webp` 顺序命名，优先选择无水印地址。
+- 主页批量用无头 Edge 渲染，会自动注入 Cookie 并滚动加载，不弹窗、不占用鼠标；`--douyin-limit` 控制数量，`--videos-only` / `--audio-only` 可跳过图文作品。
+- 单个作品失败不会中断整批，最后会汇总成功数量。
+
 ## 常用参数
 
 | 参数 | 说明 |
@@ -117,8 +144,8 @@ python CrawlerTool.py video info D:\v\movie.mp4
 
 部分站点（例如需要登录才能访问的内容）需要用户自己提供 Cookie。本工具不内置任何账号信息，也不会自动上传 Cookie。
 
-- 优先使用 `--cookies-from-browser <浏览器名>`（需先完全退出浏览器）
-- 或使用浏览器扩展导出 `cookies.txt` / JSON，通过 `--cookies-file` 传入
+- 抖音等自研解析的站点：用 `--cookies-file`（浏览器导出的 JSON 或 `cookies.txt`）或 `--cookie "name=value; ..."`
+- yt-dlp 相关命令（视频站 / 音乐）：可用 `--cookies-from-browser edge`（需先完全退出浏览器），或同样用 `--cookies-file`
 
 
 ## 注意事项
