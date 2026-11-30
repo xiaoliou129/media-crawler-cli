@@ -31,8 +31,8 @@
 ## 安装
 
 ```bash
-git clone https://github.com/xiaoliou129/Description.git
-cd Description
+git clone https://github.com/xiaoliou129/media-crawler-cli.git
+cd media-crawler-cli
 python -m pip install -r requirements.txt
 ```
 
