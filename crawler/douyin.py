@@ -1,0 +1,698 @@
+"""抖音: 分享页解析、图文/视频下载、主页枚举与无头浏览器滚动加载。"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+from . import core
+from .core import DownloadOptions, _MOBILE_UA, safe_name
+from .cookies import _parse_cookie_string, load_cookie_dict
+from .images import download_image_list
+from .media import video_download_urls
+
+
+def log(msg: str) -> None:
+    """转发到 core.log, 便于统一打补丁。"""
+    core.log(msg)
+
+__all__ = [
+    "_douyin_aweme_id",
+    "douyin_extract",
+    "_IMAGE_SUFFIXES",
+    "_image_suffix",
+    "douyin_save_images",
+    "douyin_download_item",
+    "douyin_download_batch",
+    "douyin_sec_uid",
+    "douyin_user_videos",
+    "edge_binary",
+    "_douyin_links_from_html",
+    "_free_port",
+    "_CdpSocket",
+    "_Cdp",
+    "_wait_debug_target",
+    "_DOUYIN_SCROLL_JS",
+    "douyin_user_videos_headless",
+]
+
+
+def _douyin_aweme_id(url: str, session: requests.Session, timeout: float) -> str:
+    """从抖音网址中取出作品 ID, 支持 v.douyin.com 短链。"""
+    match = re.search(r"/(?:video|note)/(\d{6,})", url)
+    if match:
+        return match.group(1)
+    match = re.search(r"[?&](?:modal_id|aweme_id)=(\d{6,})", url)
+    if match:
+        return match.group(1)
+    try:
+        r = session.get(
+            url, headers={"User-Agent": _MOBILE_UA}, allow_redirects=True, timeout=timeout, stream=True
+        )
+        final_url = r.url
+        r.close()
+    except Exception:  # noqa: BLE001
+        return ""
+    match = re.search(r"/(?:video|note)/(\d{6,})", final_url)
+    return match.group(1) if match else ""
+
+
+def douyin_extract(
+    url: str,
+    session: requests.Session,
+    *,
+    cookie_file: str | None = None,
+    cookie: str | None = None,
+    timeout: float = 30.0,
+) -> dict | None:
+    """通过移动端分享页解析抖音视频 (需要 Cookie), 返回标题与播放地址。
+
+    抖音网页版 detail 接口需要 a_bogus / x-secsdk 签名, 但移动端分享页
+    `iesdouyin.com/share/video/<id>/` 的 _ROUTER_DATA 里仍带有 play_addr,
+    再用 aweme.snssdk.com 的 play 接口换取无水印 CDN 地址。
+    """
+    aweme_id = _douyin_aweme_id(url, session, timeout)
+    if not aweme_id:
+        log("[抖音] 无法从网址中识别作品 ID。")
+        return None
+
+    cookies = load_cookie_dict(cookie_file, domains=("douyin", "snssdk", "bytedance"))
+    cookies.update(_parse_cookie_string(cookie))
+
+    share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
+    try:
+        r = session.get(
+            share_url,
+            headers={"User-Agent": _MOBILE_UA, "Referer": "https://www.douyin.com/"},
+            cookies=cookies or None,
+            timeout=timeout,
+        )
+        r.raise_for_status()
+    except Exception as exc:  # noqa: BLE001
+        log(f"[抖音] 分享页访问失败: {exc}")
+        return None
+
+    html = r.content.decode("utf-8", errors="ignore")
+    marker = html.find("_ROUTER_DATA")
+    if marker < 0:
+        log("[抖音] 分享页结构已变化, 未找到 _ROUTER_DATA。")
+        return None
+    start = html.find("{", marker)
+    if start < 0:
+        log("[抖音] 分享页数据格式异常。")
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(html[start:])
+    except Exception as exc:  # noqa: BLE001
+        log(f"[抖音] 解析分享页数据失败: {exc}")
+        return None
+
+    page = (data.get("loaderData") or {}).get("video_(id)/page") or {}
+    items = (page.get("videoInfoRes") or {}).get("item_list") or []
+    if not items:
+        log("[抖音] 分享页没有返回视频信息: Cookie 缺失或已失效。")
+        return None
+
+    item = items[0]
+    video = item.get("video") or {}
+    play_addr = video.get("play_addr") or {}
+    video_id = str(play_addr.get("uri") or "")
+    url_list = play_addr.get("url_list") or []
+    playwm_url = str(url_list[0]) if url_list else ""
+    if not playwm_url and video_id:
+        playwm_url = (
+            "https://aweme.snssdk.com/aweme/v1/playwm/"
+            f"?line=0&ratio=720p&video_id={video_id}"
+        )
+    if not playwm_url:
+        log("[抖音] 未找到播放地址。")
+        return None
+
+    # playwm 带水印; 换成 play 得到无水印版本 (两者都会 302 到 CDN)
+    # 先请求 1080p, 失败再退回 720p / 带水印地址
+    play_url = playwm_url.replace("/playwm/", "/play/").replace("ratio=720p", "ratio=1080p")
+    play_720_url = playwm_url.replace("/playwm/", "/play/")
+
+    # 图文作品: url_list 通常无水印; download_url_list 的模板里带 -water (抖音号水印)
+    images: list[str] = []
+    for image in item.get("images") or []:
+        if not isinstance(image, dict):
+            continue
+        candidates = [*(image.get("url_list") or []), *(image.get("download_url_list") or [])]
+        for candidate in candidates:
+            text = str(candidate)
+            if "-water" in text or "watermark" in text:
+                continue
+            images.append(text)
+            break
+
+    return {
+        "aweme_id": aweme_id,
+        "title": str(item.get("desc") or f"douyin_{aweme_id}"),
+        "author": str((item.get("author") or {}).get("nickname") or ""),
+        "video_id": video_id,
+        "play_url": play_url,
+        "play_720_url": play_720_url,
+        "playwm_url": playwm_url,
+        "images": images,
+    }
+
+
+_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".bmp", ".avif")
+
+
+def _image_suffix(url: str) -> str:
+    """从图片地址推断扩展名, 识别不了就用 .jpg。"""
+    suffix = Path(urlparse(url).path).suffix.lower()
+    return suffix if suffix in _IMAGE_SUFFIXES else ".jpg"
+
+
+def douyin_save_images(images: list[str], out_dir: Path, opts: DownloadOptions) -> int:
+    """把图文作品的图片按 001.jpg / 002.webp 顺序并发下载, 返回成功张数。"""
+    if not images:
+        return 0
+    names = [f"{index:03d}{_image_suffix(url)}" for index, url in enumerate(images, 1)]
+    result = download_image_list(images, replace(opts, out_dir=out_dir), names=names)
+    return result.succeeded
+
+
+def douyin_download_item(
+    index: int,
+    total: int,
+    item: dict[str, str],
+    session: requests.Session,
+    opts: DownloadOptions,
+    *,
+    cookie_file: str | None = None,
+    cookie: str | None = None,
+    timeout: float = 30.0,
+    videos_only: bool = False,
+    audio_only: bool = False,
+    audio_format: str = "mp3",
+) -> tuple[str, str]:
+    """下载主页里的单个作品 (图文或视频)。
+
+    返回 (状态, 日志文本), 状态为 ok / skip / fail; 线程池里并发调用,
+    除解析与下载外不做共享状态修改。
+    """
+    label = f"{index:03d}/{total}"
+    aweme_id = item["aweme_id"]
+    detail = douyin_extract(
+        f"https://www.douyin.com/video/{aweme_id}",
+        session,
+        cookie_file=cookie_file,
+        cookie=cookie,
+        timeout=timeout,
+    )
+    if not detail:
+        return "fail", f"[跳过] {label} 解析失败: {item['title']}"
+
+    log(f"[下载 {label}] {detail['title']}")
+    referer_opts = replace(
+        opts, headers={**opts.headers, "Referer": "https://www.douyin.com/"}
+    )
+
+    images = detail.get("images") or []
+    if images and not videos_only and not audio_only:
+        post_dir = opts.out_dir / safe_name(
+            f"{index:03d} - {detail['title']}", f"douyin_{aweme_id}"
+        )
+        saved = douyin_save_images(images, post_dir, referer_opts)
+        if saved:
+            return "ok", f"[抖音] {index:03d} 图文: {saved}/{len(images)} 张 -> {post_dir}"
+        return "fail", f"[失败] {index:03d} 图文图片全部下载失败: {detail['title']}"
+    if images:
+        return "skip", f"[跳过] {index:03d} 图文作品 (已指定 --videos-only/--audio-only)"
+
+    name = safe_name(f"{index:03d} - {detail['title']}", f"douyin_{aweme_id}")
+    for play_url in (
+        detail["play_url"],
+        detail["play_720_url"],
+        detail["playwm_url"],
+    ):
+        if not play_url:
+            continue
+        if video_download_urls(
+            [play_url],
+            referer_opts,
+            method="ffmpeg",
+            name=name,
+            audio_only=audio_only,
+            audio_format=audio_format,
+        ).succeeded:
+            return "ok", ""
+        log(f"[提示] {index:03d} 该播放地址失败, 尝试备用地址 ...")
+    return "fail", f"[失败] {index:03d} 所有播放地址都失败: {detail['title']}"
+
+
+def douyin_download_batch(
+    videos: list[dict[str, str]],
+    session: requests.Session,
+    opts: DownloadOptions,
+    *,
+    workers: int = 4,
+    threshold: int = 8,
+    **item_kwargs,
+) -> tuple[int, int]:
+    """批量下载主页作品; 作品数超过 threshold 时用多线程并行下载不同作品。
+
+    返回 (成功数, 跳过数)。单个作品失败不影响其他作品。
+    """
+    total = len(videos)
+    done = skipped = 0
+
+    def run(index: int, item: dict[str, str], item_opts: DownloadOptions) -> tuple[str, str]:
+        return douyin_download_item(
+            index, total, item, session, item_opts, **item_kwargs
+        )
+
+    def account(status: str) -> None:
+        nonlocal done, skipped
+        if status == "ok":
+            done += 1
+        elif status == "skip":
+            skipped += 1
+
+    if total > threshold and workers > 1:
+        workers = min(workers, total)
+        log(f"[抖音] 作品数 {total} > {threshold}, 启用 {workers} 线程并行下载 ...")
+        batch_opts = replace(opts, ffmpeg_quiet=True)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(run, index, item, batch_opts): index
+                for index, item in enumerate(videos, 1)
+            }
+            for future in as_completed(futures):
+                try:
+                    status, message = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    status, message = "fail", f"[失败] {futures[future]:03d} 下载异常: {exc}"
+                if message:
+                    log(message)
+                account(status)
+    else:
+        for index, item in enumerate(videos, 1):
+            status, message = run(index, item, opts)
+            if message:
+                log(message)
+            account(status)
+    return done, skipped
+
+
+def douyin_sec_uid(url: str) -> str:
+    """从抖音主页网址提取 sec_uid。"""
+    match = re.search(r"/user/([A-Za-z0-9_\-]+)", url)
+    return match.group(1) if match else ""
+
+
+def douyin_user_videos(
+    sec_uid: str,
+    session,
+    *,
+    cookie_file: str | None = None,
+    cookie: str | None = None,
+    timeout: float = 30.0,
+    limit: int = 0,
+) -> list[dict[str, str]]:
+    """尝试列出抖音主页作品, 返回 [{"aweme_id", "title"}]。
+
+    limit > 0 时最多返回 limit 条; 0 表示全部。
+    抖音主页列表接口需要 _signature / a_bogus 签名, 未带签名时通常返回
+    status_code=11110 (shark_fail_1), 此时返回已拿到的部分并给出提示。
+    """
+    cookies = load_cookie_dict(cookie_file, domains=("douyin", "snssdk", "bytedance"))
+    cookies.update(_parse_cookie_string(cookie))
+    headers = {
+        "User-Agent": _MOBILE_UA,
+        "Referer": f"https://www.iesdouyin.com/share/user/{sec_uid}",
+    }
+    videos: list[dict[str, str]] = []
+    seen: set[str] = set()
+    cursor = 0
+    while True:
+        params = {
+            "sec_uid": sec_uid,
+            "count": 21,
+            "max_cursor": cursor,
+            "aid": 1128,
+        }
+        try:
+            response = session.get(
+                "https://www.iesdouyin.com/web/api/v2/aweme/post/",
+                params=params,
+                headers=headers,
+                cookies=cookies or None,
+                timeout=timeout,
+            )
+            data = response.json()
+        except Exception as exc:  # noqa: BLE001
+            log(f"[抖音] 主页列表请求失败: {exc}")
+            return videos
+
+        code = data.get("status_code")
+        if code not in (0, None):
+            log(f"[抖音] 主页列表接口被限制 (status_code={code}, {data.get('status_msg') or ''})。")
+            return videos
+
+        items = data.get("aweme_list") or []
+        for item in items:
+            aweme_id = str(item.get("aweme_id") or "")
+            if not aweme_id or aweme_id in seen:
+                continue
+            seen.add(aweme_id)
+            videos.append({
+                "aweme_id": aweme_id,
+                "title": (item.get("desc") or f"douyin_{aweme_id}").strip(),
+            })
+            if limit and len(videos) >= limit:
+                return videos
+
+        if not items or not data.get("has_more"):
+            return videos
+        next_cursor = data.get("max_cursor") or 0
+        if not next_cursor or next_cursor == cursor:
+            return videos
+        cursor = next_cursor
+
+
+def edge_binary() -> str | None:
+    """查找本机 Edge/Chrome 可执行文件 (无头渲染抖音主页用)。"""
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Edge/Application/msedge.exe",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("msedge") or shutil.which("chrome")
+
+
+def _douyin_links_from_html(html: str, limit: int = 0) -> list[dict[str, str]]:
+    """从抖音主页 DOM 里提取作品链接 (去重, 可按 limit 截断)。"""
+    soup = BeautifulSoup(html, "html.parser")
+    videos: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        match = re.search(r"/(?:video|note)/(\d{6,})", anchor["href"])
+        if not match:
+            continue
+        aweme_id = match.group(1)
+        if aweme_id in seen:
+            continue
+        seen.add(aweme_id)
+        title = anchor.get_text(" ", strip=True) or f"douyin_{aweme_id}"
+        videos.append({"aweme_id": aweme_id, "title": title})
+        if limit and len(videos) >= limit:
+            break
+    return videos
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class _CdpSocket:
+    """极简 WebSocket 客户端, 只用于驱动本地 Edge 的 CDP。"""
+
+    def __init__(self, url: str, timeout: float = 20.0):
+        parsed = urlparse(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        request = (
+            f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(request.encode("utf-8"))
+        response = b""
+        while b"\r\n\r\n" not in response:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("WebSocket 握手失败")
+            response += chunk
+        if b" 101 " not in response.split(b"\r\n", 1)[0]:
+            raise RuntimeError("WebSocket 握手被拒绝")
+        self._buffer = b""
+
+    def _read_exact(self, size: int) -> bytes:
+        while len(self._buffer) < size:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("WebSocket 连接已断开")
+            self._buffer += chunk
+        data, self._buffer = self._buffer[:size], self._buffer[size:]
+        return data
+
+    def _send_frame(self, payload: bytes, opcode: int = 0x1) -> None:
+        header = bytearray([0x80 | opcode])
+        mask = os.urandom(4)
+        size = len(payload)
+        if size < 126:
+            header.append(0x80 | size)
+        elif size < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", size)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", size)
+        header += mask
+        masked = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def send(self, text: str) -> None:
+        self._send_frame(text.encode("utf-8"))
+
+    def recv(self) -> str:
+        while True:
+            first, second = self._read_exact(2)
+            opcode = first & 0x0F
+            masked = bool(second & 0x80)
+            size = second & 0x7F
+            if size == 126:
+                size = struct.unpack(">H", self._read_exact(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else b""
+            payload = self._read_exact(size)
+            if masked:
+                payload = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+            if opcode == 0x8:
+                raise RuntimeError("WebSocket 已关闭")
+            if opcode == 0x9:
+                self._send_frame(payload, opcode=0xA)
+                continue
+            if opcode in (0x1, 0x2):
+                return payload.decode("utf-8", "replace")
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class _Cdp:
+    def __init__(self, ws_url: str, timeout: float = 20.0):
+        self.ws = _CdpSocket(ws_url, timeout=timeout)
+        self.next_id = 0
+
+    def call(self, method: str, **params):
+        self.next_id += 1
+        call_id = self.next_id
+        self.ws.send(json.dumps({"id": call_id, "method": method, "params": params}))
+        while True:
+            message = json.loads(self.ws.recv())
+            if message.get("id") != call_id:
+                continue
+            if message.get("error"):
+                raise RuntimeError(str(message["error"]))
+            return message.get("result") or {}
+
+    def evaluate(self, expression: str):
+        result = self.call("Runtime.evaluate", expression=expression, returnByValue=True)
+        return (result.get("result") or {}).get("value")
+
+    def close(self) -> None:
+        self.ws.close()
+
+
+def _wait_debug_target(port: int, timeout: float) -> str:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            response = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=1)
+            tabs = response.json()
+        except Exception:  # noqa: BLE001
+            tabs = []
+        for tab in tabs:
+            if tab.get("type") == "page" and tab.get("webSocketDebuggerUrl"):
+                return str(tab["webSocketDebuggerUrl"])
+        time.sleep(0.3)
+    return ""
+
+
+_DOUYIN_SCROLL_JS = """(() => {
+  const list = document.querySelector("[data-e2e='scroll-list']");
+  let el = list;
+  while (el && el !== document.body) {
+    const oy = getComputedStyle(el).overflowY;
+    if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 20) break;
+    el = el.parentElement;
+  }
+  const target = el || document.scrollingElement || document.documentElement;
+  target.scrollTop = target.scrollHeight;
+  window.scrollTo(0, document.documentElement.scrollHeight);
+  return Math.round(target.scrollTop);
+})()"""
+
+
+def douyin_user_videos_headless(
+    sec_uid: str,
+    *,
+    limit: int = 0,
+    wait: float = 30.0,
+    cookie_file: str | None = None,
+    cookie: str | None = None,
+) -> list[dict[str, str]]:
+    """用无头 Edge + CDP 渲染并滚动抖音主页, 取出全部作品链接。
+
+    不弹窗口、不占用鼠标; 通过滚动触发懒加载, 直到数量稳定或达到 limit。
+    需要 Cookie 才会加载完整列表 (未登录时抖音只返回首屏约 26 个)。
+    """
+    browser = edge_binary()
+    if not browser:
+        log("[抖音] 未找到 Edge/Chrome, 无法用无头浏览器枚举主页。")
+        return []
+
+    profile = Path(tempfile.mkdtemp(prefix="crawler_edge_"))
+    port = _free_port()
+    cmd = [
+        browser,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--remote-allow-origins=*",
+        "--window-size=1400,1000",
+        f"--user-data-dir={profile}",
+        f"--remote-debugging-port={port}",
+        "about:blank",
+    ]
+    log("[抖音] 正在用无头 Edge 渲染主页并滚动加载 (不占用鼠标) ...")
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    cdp: _Cdp | None = None
+    try:
+        ws_url = _wait_debug_target(port, timeout=min(20.0, wait))
+        if not ws_url:
+            log("[抖音] 无头浏览器调试端口未就绪。")
+            return []
+        cdp = _Cdp(ws_url)
+        cdp.call("Page.enable")
+        cdp.call("Runtime.enable")
+        cookies = load_cookie_dict(
+            cookie_file, domains=("douyin", "snssdk", "bytedance")
+        )
+        cookies.update(_parse_cookie_string(cookie))
+        if cookies:
+            try:
+                cdp.call("Network.enable")
+                for name, value in cookies.items():
+                    cdp.call(
+                        "Network.setCookie",
+                        name=name,
+                        value=str(value),
+                        domain=".douyin.com",
+                        path="/",
+                    )
+                log(f"[抖音] 已向无头浏览器注入 {len(cookies)} 个 Cookie。")
+            except Exception as exc:  # noqa: BLE001
+                log(f"[抖音] Cookie 注入失败: {exc}")
+        else:
+            log("[提示] 未提供 Cookie, 无头浏览器可能只加载首屏部分作品。")
+        # 无头窗口默认可能 0x0, 不设置视口时作品网格不会渲染
+        try:
+            cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                width=1400,
+                height=1000,
+                deviceScaleFactor=1,
+                mobile=False,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        cdp.call("Page.navigate", url=f"https://www.douyin.com/user/{sec_uid}")
+        time.sleep(3)
+
+        html = ""
+        previous = -1
+        stable = 0
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            html = str(cdp.evaluate("document.documentElement.outerHTML") or "")
+            count = len(_douyin_links_from_html(html, 0))
+            if limit and count >= limit:
+                break
+            if count and count == previous:
+                # 连续多次没有新作品才认为到底; 0 个时继续等首屏渲染
+                stable += 1
+                if stable >= 4:
+                    break
+            elif count != previous:
+                stable = 0
+                previous = count
+                if count:
+                    log(f"[抖音] 已识别 {count} 个作品, 继续滚动 ...")
+            cdp.evaluate(_DOUYIN_SCROLL_JS)
+            time.sleep(1.2)
+    except Exception as exc:  # noqa: BLE001
+        log(f"[抖音] 无头浏览器操作失败: {exc}")
+        return []
+    finally:
+        if cdp is not None:
+            cdp.close()
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        shutil.rmtree(profile, ignore_errors=True)
+
+    if len(html) < 5000:
+        log("[抖音] 无头浏览器没有返回页面内容 (可能被风控)。")
+        return []
+
+    videos = _douyin_links_from_html(html, limit)
+    log(f"[抖音] 滚动加载后共识别 {len(videos)} 个作品。")
+    return videos
+
+

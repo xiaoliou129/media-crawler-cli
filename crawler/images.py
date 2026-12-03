@@ -1,0 +1,234 @@
+"""图片: 网页图片提取、批量并发下载与 images 子命令。"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
+from bs4 import BeautifulSoup
+from tqdm import tqdm
+
+from . import core
+from .core import (
+    DEBUG,
+    DownloadOptions,
+    DownloadResult,
+    _HTML_EXT,
+    download,
+    human_size,
+    local_path_from_url,
+    name_from_url,
+    safe_name,
+)
+from .downloader import RateLimiter
+
+
+def log(msg: str) -> None:
+    """转发到 core.log, 便于统一打补丁。"""
+    core.log(msg)
+
+__all__ = [
+    "_IMG_EXT",
+    "_IMG_RE",
+    "extract_image_urls",
+    "download_image_list",
+    "cmd_images",
+]
+
+
+# ============================ 命令: images (图片批量下载) ============================
+_IMG_EXT = ("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg")
+_IMG_RE = re.compile(
+    r'https?://[^\s"\'<>]+?\.(?:' + "|".join(_IMG_EXT) + r')(?:\?[^\s"\'<>]*)?', re.I
+)
+
+
+def extract_image_urls(
+    html: str, base_url: str, exts: set[str], allow_file: bool = False
+) -> list[str]:
+    """从 HTML 提取图片地址; allow_file=True 时保留 file:// (用于本地 HTML)。"""
+    found: list[str] = []
+    schemes = ("http", "https", "file") if allow_file else ("http", "https")
+
+    def add(u: str) -> None:
+        if not u:
+            return
+        u = u.strip()
+        if u.startswith("data:") or u.startswith("javascript:"):
+            return
+        if allow_file and base_url.startswith("file:") and u.startswith("/") and not u.startswith("//"):
+            # 本地 HTML 里 /a.jpg 通常指"页面所在目录", 而不是磁盘根目录
+            u = u.lstrip("/")
+        u = urljoin(base_url, u)
+        if urlparse(u).scheme in schemes:
+            found.append(u)
+
+    soup = BeautifulSoup(html, "html.parser")
+    for img in soup.find_all("img"):
+        for attr in ("src", "data-src", "data-original", "data-url", "data-echo"):
+            add(img.get(attr, ""))
+        srcset = img.get("srcset", "")
+        if srcset:
+            candidates = [part.strip().split(" ")[0] for part in srcset.split(",") if part.strip()]
+            if candidates:
+                add(candidates[-1])
+    for match in _IMG_RE.findall(html):
+        add(match)
+
+    result, seen = [], set()
+    for u in found:
+        ext = urlparse(u).path.rsplit(".", 1)[-1].lower()
+        if ext not in exts:
+            continue
+        if u not in seen:
+            seen.add(u)
+            result.append(u)
+    return result
+
+
+def download_image_list(
+    urls: list[str], opts: DownloadOptions, names: list[str] | None = None
+) -> DownloadResult:
+    """并发下载一组图片, 返回统一下载结果。
+
+    names 可选: 与 urls 一一对应的文件名 (如 001.webp), 用于抖音图文按序命名。
+    """
+    out_dir = Path(opts.out_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    workers = max(1, int(opts.workers))
+    limiter = RateLimiter(opts.speed_limit)
+    log(f"[下载] 共 {len(urls)} 张图片 -> {out_dir}  (并发 {workers})")
+
+    used: set[str] = set()
+    name_lock = threading.Lock()
+
+    def reserve_name(url: str, idx: int) -> str:
+        """在锁内完成判重 + 占用, 避免并发线程写同名文件。"""
+        base = safe_name(name_from_url(url, f"image_{idx}"))
+        if "." not in base:
+            base += ".jpg"
+        stem, ext = os.path.splitext(base)
+        with name_lock:
+            name = base
+            n = 1
+            while name in used:
+                name = f"{stem}_{idx}_{n}{ext}"
+                n += 1
+            used.add(name)
+        return name
+
+    def save_one(item: tuple[int, str]) -> str:
+        idx, url = item
+        if names is not None and 0 < idx <= len(names):
+            name = safe_name(names[idx - 1], f"image_{idx}")
+            if "." not in name:
+                name += ".jpg"
+        else:
+            name = reserve_name(url, idx)
+        dest = out_dir / name
+        try:
+            if url.lower().startswith("file:"):
+                src = local_path_from_url(url)
+                if not src.is_file():
+                    return f"[失败] 本地文件不存在: {src}"
+                shutil.copyfile(src, dest)
+            else:
+                s = opts.session()
+                r = s.get(url, stream=True, timeout=opts.timeout)
+                r.raise_for_status()
+                ctype = r.headers.get("Content-Type", "")
+                if "image" not in ctype and not urlparse(url).path.lower().endswith(tuple(_IMG_EXT)):
+                    return f"[跳过] 非图片内容: {url}"
+                with open(dest, "wb") as f:
+                    for chunk in r.iter_content(1024 * 32):
+                        if chunk:
+                            limiter.consume(len(chunk))
+                            f.write(chunk)
+            if opts.min_kb > 0 and dest.stat().st_size < opts.min_kb * 1024:
+                dest.unlink(missing_ok=True)
+                return f"[跳过] 过小: {url}"
+            return f"[OK] {name} ({human_size(dest.stat().st_size)})"
+        except Exception as exc:  # noqa: BLE001
+            dest.unlink(missing_ok=True)
+            return f"[失败] {url} -> {exc}"
+
+    ok = fail = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(save_one, item) for item in enumerate(urls, 1)]
+        with tqdm(total=len(futures), desc="图片", unit="张") as bar:
+            for fut in as_completed(futures):
+                msg = fut.result()
+                if msg.startswith("[OK]"):
+                    ok += 1
+                else:
+                    fail += 1
+                    if DEBUG:
+                        log(msg)
+                bar.update(1)
+    log(f"[完成] 成功 {ok} 张, 失败/跳过 {fail} 张。")
+    return DownloadResult(fail == 0 and ok > 0, ok, fail)
+
+
+def cmd_images(args: argparse.Namespace) -> None:
+    opts = DownloadOptions.from_args(args, out_dir=args.output)
+    session = opts.session()
+    exts = {e.strip().lower().lstrip(".") for e in args.ext.split(",") if e.strip()} or set(_IMG_EXT)
+
+    pages: list[str] = []   # 需要抓取的网页
+    direct: list[str] = []  # 已确定的图片地址 (http/https/file)
+    for target in args.target:
+        p = Path(target)
+        if p.is_file():
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            if p.suffix.lower().lstrip(".") in _HTML_EXT:
+                # 用本地目录作为基准, 正确解析 /a.jpg、a.jpg 等相对地址
+                base_url = p.resolve().parent.as_uri() + "/"
+                urls = extract_image_urls(text, base_url, exts, allow_file=True)
+                log(f"[解析] 本地 HTML {p.name}: 发现 {len(urls)} 张图片")
+                direct.extend(urls)
+            else:
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.lower().startswith(("http://", "https://", "file://")):
+                        direct.append(line)
+                    else:
+                        direct.append((p.parent / line).resolve().as_uri())
+        elif target.lower().startswith(("http://", "https://")):
+            pages.append(target)
+        else:
+            log(f"[跳过] 无法识别的目标: {target}")
+
+    all_urls: list[str] = []
+    for page in pages:
+        log(f"[解析] 正在抓取页面: {page}")
+        try:
+            r = session.get(page, timeout=opts.timeout)
+            r.raise_for_status()
+            r.encoding = r.apparent_encoding or r.encoding
+            urls = extract_image_urls(r.text, r.url, exts)
+            log(f"       发现 {len(urls)} 张图片")
+            all_urls.extend(urls)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[错误] 页面抓取失败 {page}: {exc}")
+    for url in direct:
+        ext = urlparse(url).path.rsplit(".", 1)[-1].lower()
+        if ext in exts:
+            all_urls.append(url)
+
+    # 去重
+    seen: set[str] = set()
+    all_urls = [u for u in all_urls if not (u in seen or seen.add(u))]  # type: ignore[list-item]
+    if not all_urls:
+        log("[提示] 没有找到可下载的图片。")
+        return
+
+    download("images", all_urls, opts)
+
+

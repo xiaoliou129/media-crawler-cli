@@ -5,9 +5,13 @@
 
 !.gitignore
 !CrawlerTool.py
+!CrawlerTool.spec
 !test_crawler.py
 !启动.py
 !测试.bat
+!打包.bat
 !README.md
 !requirements.txt
 !CHANGELOG.md
+!crawler/
+!crawler/*.py

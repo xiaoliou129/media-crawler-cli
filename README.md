@@ -48,6 +48,42 @@ urllib3
 yt-dlp
 ```
 
+## 项目结构
+
+`CrawlerTool.py` 只是入口，具体实现拆在 `crawler/` 包里，方便按功能维护：
+
+```
+crawler/
+├── core.py        路径/常量、通用工具、ffmpeg 定位、DownloadOptions / download()
+├── downloader.py  文件下载引擎（分块、续传、限速）与 file 子命令
+├── images.py      网页图片提取、并发下载与 images 子命令
+├── media.py       视频/音频（ffmpeg、yt-dlp）与 video / music 子命令
+├── cookies.py     Cookie 文件转换与解析
+├── douyin.py      抖音解析、图文/视频下载、主页无头浏览器枚举
+├── web.py         网页类型探测与页面媒体提取
+└── cli.py         config / deps / auto 子命令、参数解析与 main()
+```
+
+`CrawlerTool.py` 会重导出所有符号，`import CrawlerTool as ct` 的旧用法仍然可用。
+
+## 打包成 exe
+
+不想装 Python 时，可以打包成单文件 `CrawlerTool.exe`（PyInstaller）：
+
+```bash
+python -m pip install pyinstaller
+python -m PyInstaller --noconfirm --clean CrawlerTool.spec
+```
+
+或直接双击 `打包.bat`，完成后得到 `dist\CrawlerTool.exe`。
+
+打包版说明：
+
+- 不需要安装 Python，`requests` / `beautifulsoup4` / `tqdm` / `urllib3` 已内置；
+- `yt-dlp`、`ffmpeg` 不内置：需要时把 `yt-dlp.exe`、`ffmpeg.exe`（及 `ffprobe.exe`）放到 `CrawlerTool.exe` 同目录，或放在 PATH；
+- 配置文件 `crawler_tool_config.json` 生成在 exe 同目录，换电脑拷贝整个 `dist` 目录即可；
+- 双击运行时加 `--wait` 可避免窗口一闪而过，例如 `CrawlerTool.exe --help --wait`。
+
 ## 配置 ffmpeg
 
 首次使用建议先配置 ffmpeg 路径：
@@ -123,6 +159,7 @@ python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-fil
 - 抖音必须提供 Cookie（`--cookies-file` 或 `--cookie`），否则解析不到作品信息。
 - 图文作品会按标题建目录，图片按 `001.webp`、`002.webp` 顺序命名，优先选择无水印地址。
 - 主页批量用无头 Edge 渲染，会自动注入 Cookie 并滚动加载，不弹窗、不占用鼠标；`--douyin-limit` 控制数量，`--videos-only` / `--audio-only` 可跳过图文作品。
+- 主页作品超过 8 个时自动开启多线程并行下载（默认 4 个，`--douyin-workers N` 可调，`0` 为串行）。
 - 单个作品失败不会中断整批，最后会汇总成功数量。
 
 ## 常用参数

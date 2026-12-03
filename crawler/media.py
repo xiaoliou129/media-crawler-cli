@@ -1,0 +1,528 @@
+"""视频/音频: ffmpeg 直链下载、yt-dlp 封装与 video/music 子命令。"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from . import core
+from .core import (
+    APP_DIR,
+    BUNDLE_DIR,
+    DEFAULT_UA,
+    DownloadOptions,
+    DownloadResult,
+    _VIDEO_EXT,
+    _module_available,
+    human_size,
+    name_from_url,
+    require_bin,
+    resolve_bin,
+    run_command,
+    safe_name,
+)
+from .cookies import normalize_cookie_file
+from .downloader import _rate_text, _warn_preview_clips
+from .web import _browser_available, _browser_running
+
+
+def log(msg: str) -> None:
+    """转发到 core.log, 便于统一打补丁。"""
+    core.log(msg)
+
+__all__ = [
+    "cmd_video",
+    "video_download",
+    "video_download_urls",
+    "music_download",
+    "cmd_music",
+    "video_merge",
+    "video_convert",
+    "video_audio",
+    "video_info",
+    "_ytdlp_candidates",
+    "ytdlp_available",
+    "ytdlp_command",
+    "ensure_ytdlp",
+]
+
+
+# ============================ 命令: video ============================
+def cmd_video(args: argparse.Namespace) -> None:
+    sub = getattr(args, "vcmd", None)
+    if sub == "download":
+        video_download(args)
+    elif sub == "merge":
+        video_merge(args)
+    elif sub == "convert":
+        video_convert(args)
+    elif sub == "audio":
+        video_audio(args)
+    elif sub == "info":
+        video_info(args)
+    else:
+        log("[提示] 请用 video download / merge / convert / audio / info 子命令。")
+
+
+def video_download(args: argparse.Namespace) -> None:
+    opts = DownloadOptions.from_args(args)
+    video_download_urls(
+        args.urls,
+        opts,
+        method=args.method,
+        name=args.name,
+        fmt=args.format,
+        audio_only=args.audio_only,
+        audio_format=args.audio_format,
+        container=args.container,
+        codec=args.codec,
+        crf=args.crf,
+        width=args.width,
+        height=args.height,
+        aac_adtstoasc=args.aac_adtstoasc,
+    )
+
+
+def video_download_urls(
+    urls: list[str],
+    opts: DownloadOptions,
+    *,
+    method: str = "ffmpeg",
+    name: str | None = None,
+    fmt: str | None = None,
+    audio_only: bool = False,
+    audio_format: str = "mp3",
+    container: str = "mp4",
+    codec: str = "copy",
+    crf: int = 23,
+    width: int | None = None,
+    height: int | None = None,
+    aac_adtstoasc: bool = False,
+) -> DownloadResult:
+    """下载一组视频/音频链接 (ffmpeg 直链/m3u8 或 yt-dlp)。返回统一下载结果。
+
+    proxy / timeout / retries / ua / speed_limit 作用于 yt-dlp 分支;
+    ffmpeg 直链分支只使用 headers / cookie。
+    """
+    out_dir = Path(opts.out_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hdr_str = opts.ffmpeg_headers()
+
+    succeeded = failed = 0
+    for url in urls:
+        out_name = name or name_from_url(url, "video")
+        # 避免 URL 自带扩展名再拼一次 (如 a.mp4 -> a.mp4.mp4)
+        stem, url_suffix = os.path.splitext(out_name)
+        if stem and url_suffix.lstrip(".").lower() in _VIDEO_EXT:
+            out_name = stem
+        if method == "yt-dlp":
+            # 未指定 --name 时用视频标题命名, 避免所有下载都叫 video.mp4
+            if name:
+                outtmpl = str(out_dir / (out_name + ".%(ext)s"))
+            else:
+                outtmpl = str(out_dir / "%(title)s.%(ext)s")
+            base_cmd = [*ytdlp_command(), "--no-playlist"]
+            ffmpeg_bin = resolve_bin("ffmpeg")
+            if ffmpeg_bin:
+                base_cmd += ["--ffmpeg-location", str(Path(ffmpeg_bin).parent)]
+            if opts.cookies_from_browser:
+                base_cmd += ["--cookies-from-browser", opts.cookies_from_browser]
+            if opts.cookie_file:
+                base_cmd += ["--cookies", normalize_cookie_file(opts.cookie_file)]
+            if opts.proxy:
+                base_cmd += ["--proxy", opts.proxy]
+            if hdr_str:
+                base_cmd += ["--add-headers", hdr_str]
+            if opts.timeout:
+                base_cmd += ["--socket-timeout", str(opts.timeout)]
+            if opts.retries:
+                base_cmd += ["--retries", str(opts.retries), "--fragment-retries", str(opts.retries)]
+            if opts.ua and opts.ua != DEFAULT_UA:
+                base_cmd += ["--user-agent", opts.ua]
+            if opts.speed_limit:
+                base_cmd += ["--limit-rate", _rate_text(opts.speed_limit)]
+            if fmt:
+                base_cmd += ["-f", fmt]
+            if audio_only:
+                base_cmd += ["-x", "--audio-format", audio_format]
+            base_cmd += ["-o", outtmpl]
+            cmd = base_cmd + [url]
+        else:
+            ffmpeg = require_bin("ffmpeg")
+            ext = container
+            if audio_only:
+                ext = audio_format
+            output = out_dir / f"{out_name}.{ext}"
+            base_cmd = [ffmpeg, "-y"]
+            if opts.ffmpeg_quiet:
+                base_cmd += ["-nostats", "-hide_banner"]
+            if hdr_str:
+                base_cmd += ["-headers", hdr_str]
+            base_cmd += ["-i", url]
+            if audio_only:
+                codec = {"mp3": "libmp3lame", "m4a": "aac", "wav": "pcm_s16le", "flac": "flac"}[
+                    audio_format
+                ]
+                base_cmd += ["-vn", "-c:a", codec]
+                if audio_format == "mp3":
+                    base_cmd += ["-q:a", "2"]
+            elif codec == "copy":
+                base_cmd += ["-c", "copy", "-movflags", "+faststart"]
+                if aac_adtstoasc:
+                    base_cmd += ["-bsf:a", "aac_adtstoasc"]
+            else:
+                base_cmd += ["-c:v", codec, "-crf", str(crf), "-preset", "veryfast", "-c:a", "aac"]
+            if not audio_only:
+                if width and height:
+                    base_cmd += ["-vf", f"scale={width}:{height}"]
+                elif width:
+                    base_cmd += ["-vf", f"scale={width}:-2"]
+                elif height:
+                    base_cmd += ["-vf", f"scale=-2:{height}"]
+            base_cmd += [str(output)]
+            cmd = base_cmd
+        log(f"\n[下载视频] {url}")
+        result = run_command(cmd)
+
+        # 站点要求 Cookie 时 (如抖音), 自动尝试从本机浏览器读取
+        if result.returncode != 0 and method == "yt-dlp" and not opts.cookies_from_browser and not opts.cookie_file:
+            for browser in ("edge", "chrome", "firefox"):
+                if not _browser_available(browser):
+                    continue
+                if _browser_running(browser):
+                    log(f"[提示] {browser} 正在运行, Cookie 数据库被占用, 已跳过。请完全退出后重试。")
+                    continue
+                log(f"[重试] 使用 {browser} 的 Cookie 重试 ...")
+                result = run_command(
+                    base_cmd + ["--cookies-from-browser", browser, url]
+                )
+                if result.returncode == 0:
+                    break
+
+        if result.returncode != 0:
+            if method == "yt-dlp":
+                log(f"[错误] yt-dlp 下载失败 (退出码 {result.returncode})。")
+                log("[提示] 该站点可能需要 Cookie 才能解析, 可任选其一:")
+                log("       1) 完全关闭浏览器后重试: --cookies-from-browser edge")
+                log("       2) 用浏览器扩展导出 cookies.txt 或 JSON: --cookies-file cookies.txt")
+                log("       注: Edge/Chrome 新版 Cookie 为 App-Bound 加密, 解密失败时请用方案 2。")
+            else:
+                log(f"[错误] 下载失败 (退出码 {result.returncode})。若是 m3u8 的 AAC 问题, 试试 --aac-adtstoasc。")
+        else:
+            log("[完成] 下载成功。")
+        if result.returncode == 0:
+            succeeded += 1
+        else:
+            failed += 1
+
+    return DownloadResult(failed == 0 and succeeded > 0, succeeded, failed)
+
+
+def music_download(
+    urls: list[str],
+    opts: DownloadOptions,
+    *,
+    audio_format: str = "mp3",
+    audio_quality: str = "0",
+    playlist: bool = False,
+    name: str | None = None,
+    source_format: str | None = None,
+    embed_metadata: bool = True,
+    embed_thumbnail: bool = True,
+    write_thumbnail: bool = False,
+    archive: str | None = None,
+    detect_preview: bool = True,
+) -> DownloadResult:
+    """用 yt-dlp 下载音乐, 提取音频并写入标签/封面。"""
+    if not ensure_ytdlp():
+        return DownloadResult(False)
+    ffmpeg_bin = resolve_bin("ffmpeg")
+    if not ffmpeg_bin:
+        log("[错误] 音乐下载需要 ffmpeg, 请先运行: python CrawlerTool.py config --autodetect")
+        return DownloadResult(False)
+
+    out_dir = Path(opts.out_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hdr_str = opts.ffmpeg_headers()
+
+    if name:
+        if playlist:
+            outtmpl = str(
+                out_dir
+                / safe_name(name, "music")
+                / "%(playlist_index)02d - %(title)s.%(ext)s"
+            )
+        else:
+            outtmpl = str(out_dir / (safe_name(name, "music") + ".%(ext)s"))
+    elif playlist:
+        outtmpl = str(
+            out_dir
+            / "%(playlist_title,album,artist,uploader)s"
+            / "%(playlist_index)02d - %(title)s.%(ext)s"
+        )
+    else:
+        outtmpl = str(out_dir / "%(artist,uploader,channel)s - %(title)s.%(ext)s")
+
+    base_cmd = ytdlp_command()
+    base_cmd += ["--yes-playlist"] if playlist else ["--no-playlist"]
+    base_cmd += ["--ffmpeg-location", str(Path(ffmpeg_bin).parent)]
+    if opts.cookies_from_browser:
+        base_cmd += ["--cookies-from-browser", opts.cookies_from_browser]
+    if opts.cookie_file:
+        base_cmd += ["--cookies", normalize_cookie_file(opts.cookie_file)]
+    if opts.proxy:
+        base_cmd += ["--proxy", opts.proxy]
+    if hdr_str:
+        base_cmd += ["--add-headers", hdr_str]
+    if opts.ua and opts.ua != DEFAULT_UA:
+        base_cmd += ["--user-agent", opts.ua]
+    if opts.timeout:
+        base_cmd += ["--socket-timeout", str(opts.timeout)]
+    if opts.retries:
+        base_cmd += ["--retries", str(opts.retries), "--fragment-retries", str(opts.retries)]
+    if opts.speed_limit:
+        base_cmd += ["--limit-rate", _rate_text(opts.speed_limit)]
+    base_cmd += ["-f", source_format or "bestaudio/best", "-x", "--audio-format", audio_format]
+    if audio_quality and audio_format in ("mp3", "m4a", "opus"):
+        base_cmd += ["--audio-quality", str(audio_quality)]
+    if embed_metadata:
+        base_cmd += ["--embed-metadata"]
+    if embed_thumbnail or write_thumbnail:
+        base_cmd += ["--convert-thumbnails", "jpg"]
+    if embed_thumbnail and audio_format in ("mp3", "m4a", "flac"):
+        base_cmd += ["--embed-thumbnail"]
+    if write_thumbnail:
+        base_cmd += ["--write-thumbnail"]
+    if archive:
+        archive_path = Path(archive).expanduser()
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        base_cmd += ["--download-archive", str(archive_path)]
+    info_path: Path | None = None
+    if detect_preview and resolve_bin("ffprobe"):
+        fd, info_name = tempfile.mkstemp(prefix="crawler_music_", suffix=".txt")
+        os.close(fd)
+        info_path = Path(info_name)
+        base_cmd += [
+            "--print-to-file",
+            "after_move:%(duration)s\x1f%(filepath)s\x1f%(title)s",
+            str(info_path),
+        ]
+    base_cmd += ["--windows-filenames", "--no-overwrites", "-o", outtmpl]
+    cmd = base_cmd + urls
+
+    log(f"\n[音乐] 下载 {len(urls)} 个链接 -> {out_dir}")
+    log(
+        f"       格式: {audio_format} | 质量: {audio_quality or '默认'} | "
+        f"播放列表: {'是' if playlist else '否'}"
+    )
+    result = run_command(cmd)
+
+    if result.returncode != 0 and not opts.cookies_from_browser and not opts.cookie_file:
+        for browser in ("edge", "chrome", "firefox"):
+            if not _browser_available(browser):
+                continue
+            if _browser_running(browser):
+                log(f"[提示] {browser} 正在运行, Cookie 数据库被占用, 已跳过。请完全退出后重试。")
+                continue
+            log(f"[重试] 使用 {browser} 的 Cookie 重试 ...")
+            result = run_command(
+                base_cmd + ["--cookies-from-browser", browser] + urls
+            )
+            if result.returncode == 0:
+                break
+
+    if result.returncode != 0:
+        log(f"[错误] 音乐下载失败 (退出码 {result.returncode})。")
+        log("[提示] 该站点可能需要 Cookie 才能解析, 可任选其一:")
+        log("       1) 完全关闭浏览器后重试: --cookies-from-browser edge")
+        log("       2) 用浏览器扩展导出 cookies.txt 或 JSON: --cookies-file cookies.txt")
+        log("       注: Spotify/Apple Music/Tidal 等有 DRM, 不支持直接下载; 请用 YouTube Music/SoundCloud/Bandcamp 等。")
+        if info_path is not None:
+            info_path.unlink(missing_ok=True)
+        return DownloadResult(False)
+    log("[完成] 音乐下载成功。")
+    if info_path is not None:
+        try:
+            _warn_preview_clips(info_path)
+        finally:
+            info_path.unlink(missing_ok=True)
+    return DownloadResult(True, len(urls), 0)
+
+
+def cmd_music(args: argparse.Namespace) -> None:
+    opts = DownloadOptions.from_args(args, out_dir=args.output)
+    music_download(
+        args.urls,
+        opts,
+        audio_format=args.audio_format,
+        audio_quality=args.quality,
+        playlist=args.playlist,
+        name=args.name,
+        source_format=args.source_format,
+        embed_metadata=not args.no_metadata,
+        embed_thumbnail=not args.no_cover,
+        write_thumbnail=args.write_cover,
+        archive=args.archive,
+        detect_preview=not args.no_preview_check,
+    )
+
+
+def video_merge(args: argparse.Namespace) -> None:
+    ffmpeg = require_bin("ffmpeg")
+    output = Path(args.output).expanduser()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = output.parent / f".crawlertool_merge_{int(time.time())}"
+    tmp_dir.mkdir(exist_ok=True)
+    try:
+        inputs = list(args.files)
+        if args.reencode:
+            new_inputs = []
+            for i, src in enumerate(inputs):
+                ts = tmp_dir / f"seg_{i}.ts"
+                log(f"[转码] {src} -> ts")
+                cmd = [
+                    ffmpeg, "-y", "-i", src,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", str(args.crf),
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-f", "mpegts", str(ts),
+                ]
+                if run_command(cmd).returncode != 0:
+                    log(f"[错误] 转码失败: {src}")
+                    return
+                new_inputs.append(ts)
+            inputs = new_inputs
+        list_file = tmp_dir / "list.txt"
+        list_file.write_text(
+            "".join(f"file '{str(Path(p).resolve()).replace(chr(92), '/')}'\n" for p in inputs),
+            encoding="utf-8",
+        )
+        cmd = [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy"]
+        if output.suffix.lower() in (".mp4", ".mov", ".m4a"):
+            cmd += ["-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"]
+        cmd += [str(output)]
+        log(f"[合并] {len(inputs)} 个文件 -> {output}")
+        result = run_command(cmd)
+        log("[完成] 合并成功。" if result.returncode == 0 else "[错误] 合并失败。")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def video_convert(args: argparse.Namespace) -> None:
+    ffmpeg = require_bin("ffmpeg")
+    output = Path(args.output).expanduser()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [ffmpeg, "-y", "-i", args.input, "-c:v", args.codec, "-crf", str(args.crf), "-preset", "veryfast"]
+    if args.width and args.height:
+        cmd += ["-vf", f"scale={args.width}:{args.height}"]
+    elif args.width:
+        cmd += ["-vf", f"scale={args.width}:-2"]
+    elif args.height:
+        cmd += ["-vf", f"scale=-2:{args.height}"]
+    if args.fps:
+        cmd += ["-r", str(args.fps)]
+    cmd += ["-an"] if args.no_audio else ["-c:a", "aac", "-b:a", "128k"]
+    cmd += [str(output)]
+    log(f"[转码] {args.input} -> {output}")
+    result = run_command(cmd)
+    log("[完成] 转码成功。" if result.returncode == 0 else "[错误] 转码失败。")
+
+
+def video_audio(args: argparse.Namespace) -> None:
+    ffmpeg = require_bin("ffmpeg")
+    output = Path(args.output).expanduser()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    codec = {"mp3": "libmp3lame", "m4a": "aac", "wav": "pcm_s16le", "flac": "flac"}[args.format]
+    cmd = [ffmpeg, "-y", "-i", args.input, "-vn", "-c:a", codec]
+    if args.format == "mp3":
+        cmd += ["-b:a", args.bitrate]
+    elif args.format == "m4a":
+        cmd += ["-b:a", args.bitrate]
+    cmd += [str(output)]
+    log(f"[提取音频] {args.input} -> {output}")
+    result = run_command(cmd)
+    log("[完成] 提取成功。" if result.returncode == 0 else "[错误] 提取失败。")
+
+
+def video_info(args: argparse.Namespace) -> None:
+    ffprobe = require_bin("ffprobe")
+    cmd = [
+        ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(args.input)
+    ]
+    result = run_command(cmd, capture=True)
+    if result.returncode != 0:
+        log(f"[错误] ffprobe 失败: {result.stderr.strip()}")
+        return
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        log(f"[错误] 解析 ffprobe 输出失败: {exc}")
+        return
+    fmt = data.get("format", {})
+    log(f"文件: {args.input}")
+    log(f"时长: {float(fmt.get('duration', 0)):.1f} 秒")
+    log(f"大小: {human_size(int(fmt.get('size', 0)))}")
+    log(f"码率: {human_size(int(fmt.get('bit_rate', 0)))}/s")
+    log("流信息:")
+    for stream in data.get("streams", []):
+        kind = stream.get("codec_type")
+        codec = stream.get("codec_name")
+        if kind == "video":
+            log(f"  [视频] {codec}  {stream.get('width')}x{stream.get('height')}  "
+                f"{stream.get('r_frame_rate')} fps")
+        elif kind == "audio":
+            log(f"  [音频] {codec}  {stream.get('sample_rate')} Hz  "
+                f"{stream.get('channels')} 声道")
+        else:
+            log(f"  [{kind}] {codec}")
+
+
+
+def _ytdlp_candidates() -> list[Path]:
+    """yt-dlp 可执行文件的候选位置 (程序目录 / bin / 随包目录)。"""
+    names = ("yt-dlp.exe", "yt-dlp")
+    dirs = (APP_DIR, APP_DIR / "bin", BUNDLE_DIR, BUNDLE_DIR / "bin")
+    return [base / name for base in dirs for name in names]
+
+
+def ytdlp_available() -> bool:
+    """yt-dlp 是否可用: Python 模块, 或同目录/PATH 里的 yt-dlp 可执行文件。"""
+    if _module_available("yt_dlp"):
+        return True
+    if any(path.is_file() for path in _ytdlp_candidates()):
+        return True
+    return shutil.which("yt-dlp") is not None
+
+
+def ytdlp_command() -> list[str]:
+    """返回调用 yt-dlp 的命令前缀; 打包成 exe 后只用外部 yt-dlp.exe。"""
+    if getattr(sys, "frozen", False):
+        for candidate in _ytdlp_candidates():
+            if candidate.is_file():
+                return [str(candidate)]
+        found = shutil.which("yt-dlp")
+        if found:
+            return [found]
+        # 让调用处的 returncode/异常暴露问题, 而不是重新启动自身
+        return ["yt-dlp"]
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def ensure_ytdlp() -> bool:
+    """检查 yt-dlp 是否可用 (不自动安装, 便于打包)。"""
+    if ytdlp_available():
+        return True
+    log("[依赖] 未找到 yt-dlp, 无法下载视频/音乐。")
+    if getattr(sys, "frozen", False):
+        log("       请下载 yt-dlp.exe 放到程序同目录:")
+        log("       https://github.com/yt-dlp/yt-dlp/releases/latest")
+    else:
+        log("       请先安装: python -m pip install -r requirements.txt")
+    log("       或: python -m pip install yt-dlp")
+    return False
+
+

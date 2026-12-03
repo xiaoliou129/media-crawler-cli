@@ -21,6 +21,14 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import CrawlerTool as ct  # noqa: E402
+import crawler.cli as cli_mod  # noqa: E402
+import crawler.core as core_mod  # noqa: E402
+import crawler.cookies as ck_mod  # noqa: E402
+import crawler.douyin as dy_mod  # noqa: E402
+import crawler.downloader as dl_mod  # noqa: E402
+import crawler.images as img_mod  # noqa: E402
+import crawler.media as media_mod  # noqa: E402
+import crawler.web as web_mod  # noqa: E402
 
 
 # ============================ 测试替身 ============================
@@ -242,7 +250,7 @@ class TestDownloadImageList(unittest.TestCase):
 
     def _download(self, urls, **kwargs):
         opts = ct.DownloadOptions(out_dir=self.root / "out", **kwargs)
-        with mock.patch.object(ct, "tqdm", DummyBar), mock.patch.object(ct, "log"):
+        with mock.patch.object(img_mod, "tqdm", DummyBar), mock.patch.object(img_mod, "log"):
             return ct.download_image_list(urls, opts)
 
     def test_copy_and_rename(self):
@@ -297,7 +305,7 @@ class TestCmdImagesLocalHtml(unittest.TestCase):
                 captured["out"] = opts.out_dir
                 return ct.DownloadResult(True)
 
-            with mock.patch.object(ct, "download_image_list", fake_download):
+            with mock.patch.object(img_mod, "download_image_list", fake_download):
                 ct.cmd_images(args)
 
             self.assertEqual(len(captured["urls"]), 3)
@@ -319,7 +327,7 @@ class TestCmdImagesLocalHtml(unittest.TestCase):
                 captured["urls"] = list(urls)
                 return ct.DownloadResult(True)
 
-            with mock.patch.object(ct, "download_image_list", fake_download):
+            with mock.patch.object(img_mod, "download_image_list", fake_download):
                 ct.cmd_images(args)
 
             self.assertEqual(len(captured["urls"]), 2)
@@ -343,9 +351,9 @@ class TestVideoDownloadUrls(unittest.TestCase):
             rc = results[len(self.cmds) - 1] if len(self.cmds) <= len(results) else 0
             return subprocess.CompletedProcess(cmd, rc)
 
-        with mock.patch.object(ct, "run_command", fake_run), \
-                mock.patch.object(ct, "require_bin", lambda name: "ffmpeg"), \
-                mock.patch.object(ct, "log", lambda msg: None):
+        with mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(media_mod, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
             return ct.video_download_urls(urls, ct.DownloadOptions(out_dir=self.out), **kwargs)
 
     def test_multi_url_accumulates_failure(self):
@@ -368,8 +376,8 @@ class TestVideoDownloadUrls(unittest.TestCase):
         self.assertTrue(cmd[-1].endswith("a.mp3"))
 
     def test_ytdlp_cookie_retry_rebuilds_command(self):
-        with mock.patch.object(ct, "_browser_available", lambda b: True), \
-                mock.patch.object(ct, "_browser_running", lambda b: False):
+        with mock.patch.object(media_mod, "_browser_available", lambda b: True), \
+                mock.patch.object(media_mod, "_browser_running", lambda b: False):
             ok = self._run(["https://x/v"], [1, 0], method="yt-dlp")
         self.assertTrue(ok)
         self.assertEqual(len(self.cmds), 2)
@@ -404,10 +412,11 @@ class TestMusicDownload(unittest.TestCase):
                 return "ffprobe" if ffprobe else None
             return None
 
-        with mock.patch.object(ct, "ensure_ytdlp", lambda: True), \
-                mock.patch.object(ct, "resolve_bin", fake_resolve), \
-                mock.patch.object(ct, "run_command", fake_run), \
-                mock.patch.object(ct, "log", self.log):
+        with mock.patch.object(media_mod, "ensure_ytdlp", lambda: True), \
+                mock.patch.object(media_mod, "resolve_bin", fake_resolve), \
+                mock.patch.object(dl_mod, "resolve_bin", fake_resolve), \
+                mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(core_mod, "log", self.log):
             ok = ct.music_download(urls, ct.DownloadOptions(out_dir=self.out), **kwargs)
         return ok
 
@@ -452,11 +461,11 @@ class TestMusicDownload(unittest.TestCase):
         def fake_resolve(name, cfg=None):
             return {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe"}.get(name)
 
-        with mock.patch.object(ct, "ensure_ytdlp", lambda: True), \
-                mock.patch.object(ct, "resolve_bin", fake_resolve), \
-                mock.patch.object(ct, "run_command", fake_run), \
-                mock.patch.object(ct, "_probe_duration", lambda p, probe=None: 30.0), \
-                mock.patch.object(ct, "log", self.log):
+        with mock.patch.object(media_mod, "ensure_ytdlp", lambda: True), \
+                mock.patch.object(media_mod, "resolve_bin", fake_resolve), \
+                mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(dl_mod, "_probe_duration", lambda p, probe=None: 30.0), \
+                mock.patch.object(core_mod, "log", self.log):
             ok = ct.music_download(
                 ["https://music.163.com/song?id=1"], ct.DownloadOptions(out_dir=self.out)
             )
@@ -474,8 +483,8 @@ class TestMusicDownload(unittest.TestCase):
         self.assertIn("音乐下载失败", self.log.text)
 
     def test_cookie_retry_keeps_urls_at_end(self):
-        with mock.patch.object(ct, "_browser_available", lambda b: True), \
-                mock.patch.object(ct, "_browser_running", lambda b: False):
+        with mock.patch.object(media_mod, "_browser_available", lambda b: True), \
+                mock.patch.object(media_mod, "_browser_running", lambda b: False):
             ok = self._run(urls=["https://x/a", "https://x/b"], results=[1, 0], ffprobe=False)
         self.assertTrue(ok)
         self.assertEqual(len(self.cmds), 2)
@@ -493,9 +502,9 @@ class TestWarnPreviewClips(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             info = Path(tmp) / "info.txt"
             info.write_text(line + "\n", encoding="utf-8")
-            with mock.patch.object(ct, "resolve_bin", lambda n, cfg=None: "ffprobe"), \
-                    mock.patch.object(ct, "_probe_duration", lambda p, probe=None: duration), \
-                    mock.patch.object(ct, "log", log):
+            with mock.patch.object(dl_mod, "resolve_bin", lambda n, cfg=None: "ffprobe"), \
+                    mock.patch.object(dl_mod, "_probe_duration", lambda p, probe=None: duration), \
+                    mock.patch.object(core_mod, "log", log):
                 ct._warn_preview_clips(info)
         return log.text
 
@@ -629,19 +638,61 @@ class TestConfig(unittest.TestCase):
             cfg_file = Path(tmp) / "cfg.json"
             parser = ct.build_parser()
             args = parser.parse_args(["config", "--ffmpeg", "C:/ff/ffmpeg.exe"])
-            with mock.patch.object(ct, "CONFIG_FILE", cfg_file), \
-                    mock.patch.object(ct, "resolve_bin", lambda n, cfg=None: f"C:/ff/{n}.exe"), \
-                    mock.patch.object(ct, "log"):
+            with mock.patch.object(core_mod, "CONFIG_FILE", cfg_file), \
+                    mock.patch.object(cli_mod, "resolve_bin", lambda n, cfg=None: f"C:/ff/{n}.exe"), \
+                    mock.patch.object(core_mod, "log"):
                 ct.cmd_config(args)
             self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["ffmpeg"], "C:/ff/ffmpeg.exe")
 
             args = parser.parse_args(["config", "--autodetect"])
-            with mock.patch.object(ct, "CONFIG_FILE", cfg_file), \
-                    mock.patch.object(ct, "resolve_bin", lambda n, cfg=None: f"C:/auto/{n}.exe"), \
-                    mock.patch.object(ct, "log"):
+            with mock.patch.object(core_mod, "CONFIG_FILE", cfg_file), \
+                    mock.patch.object(cli_mod, "resolve_bin", lambda n, cfg=None: f"C:/auto/{n}.exe"), \
+                    mock.patch.object(core_mod, "log"):
                 ct.cmd_config(args)
             data = json.loads(cfg_file.read_text(encoding="utf-8"))
             self.assertEqual(data["ffprobe"], "C:/auto/ffprobe.exe")
+
+
+# ============================ 打包 (PyInstaller) ============================
+class TestPackaging(unittest.TestCase):
+    def test_app_dir_and_bundle_dir_when_frozen(self):
+        with mock.patch.object(ct.sys, "frozen", True, create=True), \
+                mock.patch.object(ct.sys, "executable", r"C:\apps\CrawlerTool.exe"), \
+                mock.patch.object(ct.sys, "_MEIPASS", r"C:\apps\_internal", create=True):
+            self.assertEqual(ct._app_dir(), Path(r"C:\apps"))
+            self.assertEqual(ct._bundle_dir(), Path(r"C:\apps\_internal"))
+
+        with mock.patch.object(ct.sys, "frozen", False, create=True):
+            self.assertEqual(ct._app_dir(), Path(ct.__file__).resolve().parent)
+            self.assertEqual(ct._bundle_dir(), ct._app_dir())
+
+    def test_resolve_bin_prefers_program_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+            exe.write_text("x", encoding="utf-8")
+            with mock.patch.object(core_mod, "APP_DIR", root), \
+                    mock.patch.object(core_mod, "BUNDLE_DIR", root / "bundle"), \
+                    mock.patch.object(ct.shutil, "which", lambda name: None):
+                self.assertEqual(ct.resolve_bin("ffmpeg", {}), str(exe))
+
+    def test_ytdlp_command_frozen_uses_external_exe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "yt-dlp.exe"
+            exe.write_text("x", encoding="utf-8")
+            with mock.patch.object(media_mod, "APP_DIR", root), \
+                    mock.patch.object(media_mod, "BUNDLE_DIR", root), \
+                    mock.patch.object(ct.sys, "frozen", True, create=True):
+                self.assertEqual(ct.ytdlp_command(), [str(exe)])
+                # 找不到外部 yt-dlp 时不能回退到 sys.executable (否则会重新启动自身)
+                with mock.patch.object(media_mod, "_ytdlp_candidates", lambda: []), \
+                        mock.patch.object(ct.shutil, "which", lambda name: None):
+                    self.assertEqual(ct.ytdlp_command(), ["yt-dlp"])
+
+    def test_ytdlp_command_unfrozen_uses_module(self):
+        with mock.patch.object(ct.sys, "frozen", False, create=True):
+            self.assertEqual(ct.ytdlp_command(), [ct.sys.executable, "-m", "yt_dlp"])
 
 
 # ============================ 命令行解析 ============================
@@ -738,8 +789,8 @@ class TestUnifiedDownload(unittest.TestCase):
             calls.append((url, output, opts))
             return "bad" not in url
 
-        with mock.patch.object(ct, "download_one", fake_one), \
-                mock.patch.object(ct, "log", lambda msg: None):
+        with mock.patch.object(dl_mod, "download_one", fake_one), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
             res = ct.download("file", ["https://x/a.bin", "https://x/bad.bin"], ct.DownloadOptions(out_dir=self.out))
             self.assertFalse(res)
             self.assertEqual((res.succeeded, res.failed), (1, 1))
@@ -752,11 +803,13 @@ class TestUnifiedDownload(unittest.TestCase):
 
     def test_dispatch_others(self):
         opts = ct.DownloadOptions(out_dir=self.out)
-        for kind, name in (("images", "download_image_list"),
-                           ("media", "video_download_urls"),
-                           ("music", "music_download")):
+        for kind, module, name in (
+            ("images", img_mod, "download_image_list"),
+            ("media", media_mod, "video_download_urls"),
+            ("music", media_mod, "music_download"),
+        ):
             fake = mock.MagicMock(return_value=ct.DownloadResult(True))
-            with mock.patch.object(ct, name, fake):
+            with mock.patch.object(module, name, fake):
                 res = ct.download(kind, ["https://x/a"], opts)
             self.assertTrue(res, kind)
             fake.assert_called_once()
@@ -778,9 +831,9 @@ class TestUnifiedDownload(unittest.TestCase):
             ua="UA/9", speed_limit=1024 * 1024, cookie="c=1",
             headers={"Referer": "https://r"},
         )
-        with mock.patch.object(ct, "run_command", fake_run), \
-                mock.patch.object(ct, "resolve_bin", lambda n, cfg=None: "ffmpeg"), \
-                mock.patch.object(ct, "log", lambda msg: None):
+        with mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(media_mod, "resolve_bin", lambda n, cfg=None: "ffmpeg"), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
             res = ct.video_download_urls(["https://x/v"], opts, method="yt-dlp")
         self.assertTrue(res)
         cmd = cmds[0]
@@ -845,7 +898,7 @@ class TestDouyinProfile(unittest.TestCase):
             ],
         }
         session = _SeqSession([page])
-        with mock.patch.object(ct, "log", lambda msg: None):
+        with mock.patch.object(core_mod, "log", lambda msg: None):
             videos = ct.douyin_user_videos(self.SEC, session, limit=2)
         self.assertEqual([v["aweme_id"] for v in videos], ["1", "2"])
         self.assertEqual(len(session.calls), 1)
@@ -864,19 +917,19 @@ class TestDouyinProfile(unittest.TestCase):
             "aweme_list": [{"aweme_id": "2", "desc": "b"}, {"aweme_id": "3", "desc": "c"}],
         }
         session = _SeqSession([first, second])
-        with mock.patch.object(ct, "log", lambda msg: None):
+        with mock.patch.object(core_mod, "log", lambda msg: None):
             videos = ct.douyin_user_videos(self.SEC, session)
         self.assertEqual([v["aweme_id"] for v in videos], ["1", "2", "3"])
         self.assertEqual(session.calls[1][1]["params"]["max_cursor"], 100)
 
     def test_signature_blocked_returns_empty(self):
         session = _SeqSession([{"status_code": 11110, "status_msg": "shark_fail_1"}])
-        with mock.patch.object(ct, "log", lambda msg: None):
+        with mock.patch.object(core_mod, "log", lambda msg: None):
             self.assertEqual(ct.douyin_user_videos(self.SEC, session), [])
 
     def test_request_error_returns_empty(self):
         session = _SeqSession([RuntimeError("boom")])
-        with mock.patch.object(ct, "log", lambda msg: None):
+        with mock.patch.object(core_mod, "log", lambda msg: None):
             self.assertEqual(ct.douyin_user_videos(self.SEC, session), [])
 
     def test_links_from_html_dedupes_and_limits(self):
@@ -921,7 +974,7 @@ class TestDouyinProfile(unittest.TestCase):
             calls["names"] = names
             return ct.DownloadResult(True, len(urls), 0)
 
-        with mock.patch.object(ct, "download_image_list", fake_download):
+        with mock.patch.object(dy_mod, "download_image_list", fake_download):
             saved = ct.douyin_save_images(
                 ["https://p/1.webp", "https://p/2.png", "https://p/3"],
                 Path("out"),
@@ -930,9 +983,96 @@ class TestDouyinProfile(unittest.TestCase):
         self.assertEqual(saved, 3)
         self.assertEqual(calls["names"], ["001.webp", "002.png", "003.jpg"])
 
+    def test_batch_parallel_when_more_than_threshold(self):
+        videos = [{"aweme_id": str(100000 + i), "title": f"v{i}"} for i in range(10)]
+        seen = []
+
+        def fake_item(index, total, item, session, opts, **kwargs):
+            seen.append(index)
+            return ("ok", "")
+
+        logs = []
+        with mock.patch.object(dy_mod, "douyin_download_item", fake_item), \
+                mock.patch.object(core_mod, "log", logs.append):
+            done, skipped = ct.douyin_download_batch(
+                videos, mock.Mock(), ct.DownloadOptions(), workers=4
+            )
+        self.assertEqual((done, skipped), (10, 0))
+        self.assertEqual(sorted(seen), list(range(1, 11)))
+        self.assertTrue(any("启用 4 线程并行下载" in line for line in logs))
+
+    def test_batch_serial_when_few_items(self):
+        videos = [{"aweme_id": str(200000 + i), "title": f"v{i}"} for i in range(8)]
+
+        def fake_item(index, total, item, session, opts, **kwargs):
+            return ("skip", "") if index % 2 else ("ok", "")
+
+        logs = []
+        with mock.patch.object(dy_mod, "douyin_download_item", fake_item), \
+                mock.patch.object(core_mod, "log", logs.append):
+            done, skipped = ct.douyin_download_batch(
+                videos, mock.Mock(), ct.DownloadOptions(), workers=4
+            )
+        self.assertEqual((done, skipped), (4, 4))
+        self.assertFalse(any("并行下载" in line for line in logs))
+
+    def test_batch_survives_item_exception(self):
+        videos = [{"aweme_id": str(300000 + i), "title": f"v{i}"} for i in range(9)]
+
+        def fake_item(index, total, item, session, opts, **kwargs):
+            if index == 3:
+                raise RuntimeError("boom")
+            return ("ok", "")
+
+        with mock.patch.object(dy_mod, "douyin_download_item", fake_item), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            done, _ = ct.douyin_download_batch(
+                videos, mock.Mock(), ct.DownloadOptions(), workers=2
+            )
+        self.assertEqual(done, 8)
+
+    def test_download_item_images_and_skip(self):
+        detail = {"title": "图文", "images": ["https://p/1.jpg"], "video_id": "v"}
+        video_done = {"title": "视频", "images": [], "video_id": "v",
+                      "play_url": "u1", "play_720_url": "", "playwm_url": ""}
+
+        def fake_extract(url, session, **kwargs):
+            return detail if url.endswith("111111") else video_done
+
+        calls = {}
+
+        def fake_save(images, out_dir, opts):
+            calls["out"] = out_dir
+            return 1
+
+        result = mock.Mock(ok=True, succeeded=1)
+        with mock.patch.object(dy_mod, "douyin_extract", fake_extract), \
+                mock.patch.object(dy_mod, "douyin_save_images", fake_save), \
+                mock.patch.object(dy_mod, "video_download_urls", lambda *a, **kw: result), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            status, message = ct.douyin_download_item(
+                1, 2, {"aweme_id": "111111", "title": "t"},
+                mock.Mock(), ct.DownloadOptions(),
+            )
+            self.assertEqual(status, "ok")
+            self.assertIn("图文: 1/1", message)
+
+            status, message = ct.douyin_download_item(
+                2, 2, {"aweme_id": "222222", "title": "t"},
+                mock.Mock(), ct.DownloadOptions(),
+            )
+            self.assertEqual(status, "ok")
+
+            status, message = ct.douyin_download_item(
+                1, 2, {"aweme_id": "111111", "title": "t"},
+                mock.Mock(), ct.DownloadOptions(), videos_only=True,
+            )
+            self.assertEqual(status, "skip")
+            self.assertIn("图文作品", message)
+
     def test_headless_without_browser(self):
-        with mock.patch.object(ct, "edge_binary", lambda: None), \
-                mock.patch.object(ct, "log", lambda msg: None):
+        with mock.patch.object(dy_mod, "edge_binary", lambda: None), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
             self.assertEqual(ct.douyin_user_videos_headless("SEC"), [])
 
     def test_headless_scrolls_until_limit(self):
@@ -960,14 +1100,14 @@ class TestDouyinProfile(unittest.TestCase):
                 return None
 
         fake_proc = mock.Mock()
-        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
+        with mock.patch.object(dy_mod, "edge_binary", lambda: "msedge.exe"), \
                 mock.patch.object(ct.subprocess, "Popen", lambda *a, **kw: fake_proc), \
-                mock.patch.object(ct, "_wait_debug_target", lambda *a, **kw: "ws://x"), \
-                mock.patch.object(ct, "_Cdp", _FakeCdp), \
+                mock.patch.object(dy_mod, "_wait_debug_target", lambda *a, **kw: "ws://x"), \
+                mock.patch.object(dy_mod, "_Cdp", _FakeCdp), \
                 mock.patch.object(ct.tempfile, "mkdtemp", lambda *a, **kw: "T"), \
                 mock.patch.object(ct.shutil, "rmtree", lambda *a, **kw: None), \
                 mock.patch.object(ct.time, "sleep", lambda *a, **kw: None), \
-                mock.patch.object(ct, "log", lambda msg: None):
+                mock.patch.object(core_mod, "log", lambda msg: None):
             videos = ct.douyin_user_videos_headless("SEC", limit=2)
         self.assertEqual([v["aweme_id"] for v in videos], ["111111", "700001"])
         fake_proc.terminate.assert_called_once()
@@ -986,14 +1126,14 @@ class TestDouyinProfile(unittest.TestCase):
             def close(self):
                 return None
 
-        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
+        with mock.patch.object(dy_mod, "edge_binary", lambda: "msedge.exe"), \
                 mock.patch.object(ct.subprocess, "Popen", lambda *a, **kw: mock.Mock()), \
-                mock.patch.object(ct, "_wait_debug_target", lambda *a, **kw: "ws://x"), \
-                mock.patch.object(ct, "_Cdp", _FakeCdp), \
+                mock.patch.object(dy_mod, "_wait_debug_target", lambda *a, **kw: "ws://x"), \
+                mock.patch.object(dy_mod, "_Cdp", _FakeCdp), \
                 mock.patch.object(ct.tempfile, "mkdtemp", lambda *a, **kw: "T"), \
                 mock.patch.object(ct.shutil, "rmtree", lambda *a, **kw: None), \
                 mock.patch.object(ct.time, "sleep", lambda *a, **kw: None), \
-                mock.patch.object(ct, "log", lambda msg: None):
+                mock.patch.object(core_mod, "log", lambda msg: None):
             self.assertEqual(ct.douyin_user_videos_headless("SEC", wait=0.2), [])
 
     def test_headless_injects_cookies(self):
@@ -1013,16 +1153,16 @@ class TestDouyinProfile(unittest.TestCase):
             def close(self):
                 return None
 
-        with mock.patch.object(ct, "edge_binary", lambda: "msedge.exe"), \
+        with mock.patch.object(dy_mod, "edge_binary", lambda: "msedge.exe"), \
                 mock.patch.object(ct.subprocess, "Popen", lambda *a, **kw: mock.Mock()), \
-                mock.patch.object(ct, "_wait_debug_target", lambda *a, **kw: "ws://x"), \
-                mock.patch.object(ct, "_Cdp", _FakeCdp), \
-                mock.patch.object(ct, "load_cookie_dict", lambda *a, **kw: {"sid": "abc"}), \
-                mock.patch.object(ct, "_parse_cookie_string", lambda value: {}), \
+                mock.patch.object(dy_mod, "_wait_debug_target", lambda *a, **kw: "ws://x"), \
+                mock.patch.object(dy_mod, "_Cdp", _FakeCdp), \
+                mock.patch.object(dy_mod, "load_cookie_dict", lambda *a, **kw: {"sid": "abc"}), \
+                mock.patch.object(dy_mod, "_parse_cookie_string", lambda value: {}), \
                 mock.patch.object(ct.tempfile, "mkdtemp", lambda *a, **kw: "T"), \
                 mock.patch.object(ct.shutil, "rmtree", lambda *a, **kw: None), \
                 mock.patch.object(ct.time, "sleep", lambda *a, **kw: None), \
-                mock.patch.object(ct, "log", lambda msg: None):
+                mock.patch.object(core_mod, "log", lambda msg: None):
             ct.douyin_user_videos_headless("SEC", wait=0.2, cookie_file="c.json")
 
         cookie_calls = [p for m, p in seen if m == "Network.setCookie"]
@@ -1071,8 +1211,8 @@ class TestDouyinProfile(unittest.TestCase):
             def get(self, *a, **kw):
                 return _Resp()
 
-        with mock.patch.object(ct, "load_cookie_dict", lambda *a, **kw: {}), \
-                mock.patch.object(ct, "log", lambda msg: None):
+        with mock.patch.object(dy_mod, "load_cookie_dict", lambda *a, **kw: {}), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
             info = ct.douyin_extract(
                 "https://www.douyin.com/video/7704881215769155441", _Sess()
             )
