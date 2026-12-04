@@ -15,3 +15,9 @@
 !CHANGELOG.md
 !crawler/
 !crawler/*.py
+!stealth/
+!stealth/*.py
+!stealth/*.js
+!stealth/*.cpp
+!stealth/*.bat
+!stealth/*.md

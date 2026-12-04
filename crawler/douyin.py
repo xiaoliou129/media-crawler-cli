@@ -30,6 +30,21 @@ def log(msg: str) -> None:
     """转发到 core.log, 便于统一打补丁。"""
     core.log(msg)
 
+
+def _stealth_script() -> str:
+    """读取 stealth/stealth.js (可选), 找不到时返回空字符串。"""
+    candidates = [
+        core.APP_DIR / "stealth" / "stealth.js",
+        core.BUNDLE_DIR / "stealth" / "stealth.js",
+    ]
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return ""
+
 __all__ = [
     "_douyin_aweme_id",
     "douyin_extract",
@@ -43,6 +58,7 @@ __all__ = [
     "edge_binary",
     "_douyin_links_from_html",
     "_free_port",
+    "_stealth_script",
     "_CdpSocket",
     "_Cdp",
     "_wait_debug_target",
@@ -616,6 +632,10 @@ def douyin_user_videos_headless(
         cdp = _Cdp(ws_url)
         cdp.call("Page.enable")
         cdp.call("Runtime.enable")
+        stealth = _stealth_script() if os.environ.get("CRAWLER_STEALTH") == "1" else ""
+        if stealth:
+            cdp.call("Page.addScriptToEvaluateOnNewDocument", source=stealth)
+            log("[抖音] 已注入反检测 JS (stealth.js)")
         cookies = load_cookie_dict(
             cookie_file, domains=("douyin", "snssdk", "bytedance")
         )
