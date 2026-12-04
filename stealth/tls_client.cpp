@@ -8,8 +8,10 @@
 //       Chrome, 不能做到逐字节一致; 需要完全一致请用 BoringSSL/curl-impersonate。
 //
 // 用法: tls_client.exe [选项] URL
-//   -o FILE          响应正文写入 FILE (默认 stdout)
+//   -o FILE          响应正文写入 FILE (默认 stdout; 直接流式落盘)
 //   -i               输出状态行 + 响应头 (跟在正文前)
+//   -D FILE          只把最终响应的头写入 FILE (重定向时不会混入中间响应)
+//   --meta FILE      写出机器可读的请求结果 (status/url/content_type/...)
 //   -H "K: V"        追加请求头, 可重复
 //   --ua STRING      User-Agent
 //   --referer URL    Referer
@@ -17,7 +19,11 @@
 //   --data STRING    请求体 (自动改为 POST)
 //   --profile NAME   TLS/请求头指纹: chrome(默认) / firefox / safari / none
 //   --http1          强制 HTTP/1.1 (默认协商 h2)
-//   --timeout SEC    超时秒数 (默认 30)
+//   --head           只取响应头 (HEAD)
+//   --timeout SEC    总超时秒数 (默认 30)
+//   --connect-timeout SEC  连接超时秒数 (默认与 --timeout 相同)
+//   --retry N        网络失败重试次数 (默认 0)
+//   --no-compress    不发送 Accept-Encoding, 也不自动解压
 //   --proxy URL      代理, 如 http://127.0.0.1:7890
 //   --insecure       跳过证书校验 (仅调试)
 //   -q               不打印 [tls] 摘要
@@ -28,11 +34,14 @@
 
 #include <openssl/ssl.h>
 
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -107,16 +116,97 @@ const Profile* profile_by_name(const std::string& name) {
     return &kChrome;
 }
 
+struct Options {
+    std::string url;
+    std::string out_path;
+    std::string header_path;
+    std::string meta_path;
+    std::vector<std::string> extra_headers;
+    std::string ua;
+    std::string referer;
+    std::string cookie;
+    std::string data;
+    std::string proxy;
+    std::string profile = "chrome";
+    bool include_headers = false;
+    bool http1 = false;
+    bool insecure = false;
+    bool quiet = false;
+    bool no_compress = false;
+    bool head_only = false;
+    long timeout = 30;
+    long connect_timeout = 0;
+    long retries = 0;
+};
+
+struct TlsInfo {
+    std::string version = "TLS?";
+    std::string cipher;
+    std::string alpn = "-";
+};
+
+TlsInfo read_tls_info(CURL* curl) {
+    TlsInfo info;
+    struct curl_tlssessioninfo* tls_info = nullptr;
+    const CURLcode info_rc = curl_easy_getinfo(curl, CURLINFO_TLS_SSL_PTR, &tls_info);
+    if (info_rc != CURLE_OK || tls_info == nullptr || tls_info->internals == nullptr) {
+        return info;
+    }
+    auto* ssl = static_cast<SSL*>(tls_info->internals);
+    info.version = SSL_get_version(ssl);
+    const char* cipher = SSL_get_cipher_name(ssl);
+    info.cipher = cipher ? cipher : "";
+    const unsigned char* alpn = nullptr;
+    unsigned int alpn_len = 0;
+    SSL_get0_alpn_selected(ssl, &alpn, &alpn_len);
+    if (alpn_len > 0) {
+        info.alpn.assign(reinterpret_cast<const char*>(alpn), alpn_len);
+    }
+    return info;
+}
+
+struct BodySink {
+    std::string* buffer = nullptr;
+    std::ofstream* file = nullptr;
+    long long written = 0;
+};
+
+struct HeaderSink {
+    std::string all;   // 所有响应块 (含重定向)
+    std::string last;  // 最后一个响应块
+    CURL* curl = nullptr;
+    TlsInfo tls;
+    bool tls_captured = false;
+};
+
 size_t body_cb(char* data, size_t size, size_t nmemb, void* userp) {
-    auto* out = static_cast<std::string*>(userp);
-    out->append(data, size * nmemb);
-    return size * nmemb;
+    auto* sink = static_cast<BodySink*>(userp);
+    const size_t len = size * nmemb;
+    if (sink->file != nullptr) {
+        sink->file->write(data, static_cast<std::streamsize>(len));
+        if (!*sink->file) return 0;  // 写盘失败, 让 curl 中止
+    } else if (sink->buffer != nullptr) {
+        sink->buffer->append(data, len);
+    }
+    sink->written += static_cast<long long>(len);
+    return len;
 }
 
 size_t header_cb(char* data, size_t size, size_t nmemb, void* userp) {
-    auto* out = static_cast<std::string*>(userp);
-    out->append(data, size * nmemb);
-    return size * nmemb;
+    auto* sink = static_cast<HeaderSink*>(userp);
+    const size_t len = size * nmemb;
+    std::string line(data, len);
+    if (line.rfind("HTTP/", 0) == 0) {
+        sink->last.clear();  // 新响应开始
+        if (!sink->tls_captured && sink->curl != nullptr) {
+            // 此时握手已完成且连接活跃, 才能拿到 SSL*; 传输结束后 curl 可能已释放
+            sink->tls = read_tls_info(sink->curl);
+            sink->tls_captured = true;
+        }
+    }
+    sink->all += line;
+    sink->last += line;
+    return len;
 }
 
 void usage() {
@@ -124,6 +214,8 @@ void usage() {
         << "用法: tls_client.exe [选项] URL\n"
         << "  -o FILE          响应正文写入 FILE (默认 stdout)\n"
         << "  -i               输出状态行 + 响应头\n"
+        << "  -D FILE          只写最终响应头\n"
+        << "  --meta FILE      写出机器可读结果 (status/url/content_type/...)\n"
         << "  -H \"K: V\"        追加请求头, 可重复\n"
         << "  --ua STRING      User-Agent\n"
         << "  --referer URL    Referer\n"
@@ -131,20 +223,70 @@ void usage() {
         << "  --data STRING    请求体 (POST)\n"
         << "  --profile NAME   chrome(默认)/firefox/safari/none\n"
         << "  --http1          强制 HTTP/1.1\n"
-        << "  --timeout SEC    默认 30\n"
+        << "  --head           只取响应头 (HEAD)\n"
+        << "  --timeout SEC    总超时, 默认 30\n"
+        << "  --connect-timeout SEC  连接超时\n"
+        << "  --retry N        网络失败重试次数\n"
+        << "  --no-compress    不发送 Accept-Encoding\n"
         << "  --proxy URL      代理\n"
         << "  --insecure       跳过证书校验\n"
         << "  -q               不打印 [tls] 摘要\n";
 }
 
+long parse_seconds(const std::string& name, const std::string& value) {
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(value.c_str(), &end, 10);
+    if (errno != 0 || end == value.c_str() || *end != '\0' || parsed <= 0) {
+        std::cerr << "[错误] " << name << " 需要正整数秒: " << value << "\n";
+        std::exit(2);
+    }
+    return parsed;
+}
+
+long parse_count(const std::string& name, const std::string& value) {
+    errno = 0;
+    char* end = nullptr;
+    const long parsed = std::strtol(value.c_str(), &end, 10);
+    if (errno != 0 || end == value.c_str() || *end != '\0' || parsed < 0) {
+        std::cerr << "[错误] " << name << " 需要非负整数: " << value << "\n";
+        std::exit(2);
+    }
+    return parsed;
+}
+
+const char* proto_name(long version) {
+    switch (version) {
+        case CURL_HTTP_VERSION_1_0: return "http/1.0";
+        case CURL_HTTP_VERSION_1_1: return "http/1.1";
+        case CURL_HTTP_VERSION_2_0: return "h2";
+        case CURL_HTTP_VERSION_3: return "h3";
+        default: return "http/?";
+    }
+}
+
+void write_meta(const std::string& path, long status, const std::string& url,
+                const std::string& content_type, long http_version,
+                const TlsInfo& tls, long long bytes) {
+    std::ofstream meta(path, std::ios::binary | std::ios::trunc);
+    if (!meta) {
+        std::cerr << "[警告] 无法写入 meta: " << path << "\n";
+        return;
+    }
+    meta << "status=" << status << "\n";
+    meta << "url=" << url << "\n";
+    meta << "content_type=" << content_type << "\n";
+    meta << "http_version=" << proto_name(http_version) << "\n";
+    meta << "tls=" << tls.version << "\n";
+    meta << "cipher=" << tls.cipher << "\n";
+    meta << "alpn=" << tls.alpn << "\n";
+    meta << "bytes=" << bytes << "\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string url, out_path, ua, referer, cookie, data, proxy;
-    std::vector<std::string> extra_headers;
-    std::string profile_name = "chrome";
-    bool include_headers = false, http1 = false, insecure = false, quiet = false;
-    long timeout = 30;
+    Options opt;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -159,87 +301,125 @@ int main(int argc, char** argv) {
             usage();
             return 0;
         } else if (arg == "-o") {
-            out_path = next("-o");
+            opt.out_path = next("-o");
         } else if (arg == "-i") {
-            include_headers = true;
+            opt.include_headers = true;
+        } else if (arg == "-D") {
+            opt.header_path = next("-D");
+        } else if (arg == "--meta") {
+            opt.meta_path = next("--meta");
         } else if (arg == "-H") {
-            extra_headers.push_back(next("-H"));
+            opt.extra_headers.push_back(next("-H"));
         } else if (arg == "--ua") {
-            ua = next("--ua");
+            opt.ua = next("--ua");
         } else if (arg == "--referer") {
-            referer = next("--referer");
+            opt.referer = next("--referer");
         } else if (arg == "--cookie") {
-            cookie = next("--cookie");
+            opt.cookie = next("--cookie");
         } else if (arg == "--data") {
-            data = next("--data");
+            opt.data = next("--data");
         } else if (arg == "--profile") {
-            profile_name = next("--profile");
-        } else if (arg == "--http1") {
-            http1 = true;
+            opt.profile = next("--profile");
+        } else if (arg == "--http1" || arg == "--http1.1") {
+            opt.http1 = true;
+        } else if (arg == "--head" || arg == "-I") {
+            opt.head_only = true;
         } else if (arg == "--timeout") {
-            timeout = std::stol(next("--timeout"));
+            opt.timeout = parse_seconds("--timeout", next("--timeout"));
+        } else if (arg == "--connect-timeout") {
+            opt.connect_timeout = parse_seconds("--connect-timeout", next("--connect-timeout"));
+        } else if (arg == "--retry") {
+            opt.retries = parse_count("--retry", next("--retry"));
+        } else if (arg == "--no-compress") {
+            opt.no_compress = true;
         } else if (arg == "--proxy") {
-            proxy = next("--proxy");
-        } else if (arg == "--insecure") {
-            insecure = true;
+            opt.proxy = next("--proxy");
+        } else if (arg == "--insecure" || arg == "-k") {
+            opt.insecure = true;
         } else if (arg == "-q") {
-            quiet = true;
-        } else if (arg.size() && arg[0] != '-') {
-            url = arg;
+            opt.quiet = true;
+        } else if (!arg.empty() && arg[0] != '-') {
+            opt.url = arg;
         } else {
             std::cerr << "[错误] 未知参数: " << arg << "\n";
             usage();
             return 2;
         }
     }
-    if (url.empty()) {
+    if (opt.url.empty()) {
         usage();
         return 2;
     }
+    if (opt.connect_timeout <= 0) opt.connect_timeout = opt.timeout;
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
     CURL* curl = curl_easy_init();
-    if (!curl) {
+    if (curl == nullptr) {
         std::cerr << "[错误] curl_easy_init 失败\n";
         return 2;
     }
 
-    const Profile* prof = profile_by_name(profile_name);
-    std::string body, headers;
+    const Profile* prof = profile_by_name(opt.profile);
+    std::string body;
+    HeaderSink header_sink;
+    header_sink.curl = curl;
+    std::ofstream out_file;
+    BodySink sink;
 
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    if (!opt.out_path.empty() && !opt.include_headers) {
+        // 直接流式写盘, 大文件不进内存
+        out_file.open(opt.out_path, std::ios::binary | std::ios::trunc);
+        if (!out_file) {
+            std::cerr << "[错误] 无法写入: " << opt.out_path << "\n";
+            curl_easy_cleanup(curl);
+            curl_global_cleanup();
+            return 2;
+        }
+        sink.file = &out_file;
+    } else {
+        sink.buffer = &body;
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, opt.url.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, timeout);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, opt.timeout);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, opt.connect_timeout);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, body_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate, br, zstd");
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &header_sink);
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION,
-                     http1 ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, insecure ? 0L : 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, insecure ? 0L : 2L);
+                     opt.http1 ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, opt.insecure ? 0L : 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, opt.insecure ? 0L : 2L);
     curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
 
-    if (prof) {
+    if (!opt.no_compress) {
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate, br, zstd");
+    }
+    if (opt.head_only) {
+        curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    }
+
+    if (prof != nullptr) {
         curl_easy_setopt(curl, CURLOPT_TLS13_CIPHERS, prof->tls13);
         curl_easy_setopt(curl, CURLOPT_SSL_CIPHER_LIST, prof->tls12);
         curl_easy_setopt(curl, CURLOPT_SSL_EC_CURVES, prof->curves);
-        if (ua.empty()) ua = prof->ua;
+        if (opt.ua.empty()) opt.ua = prof->ua;
     }
-    if (!ua.empty()) curl_easy_setopt(curl, CURLOPT_USERAGENT, ua.c_str());
-    if (!proxy.empty()) curl_easy_setopt(curl, CURLOPT_PROXY, proxy.c_str());
-    if (!data.empty()) {
+    if (!opt.ua.empty()) curl_easy_setopt(curl, CURLOPT_USERAGENT, opt.ua.c_str());
+    if (!opt.proxy.empty()) curl_easy_setopt(curl, CURLOPT_PROXY, opt.proxy.c_str());
+    if (!opt.data.empty()) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data.c_str());
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(data.size()));
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, opt.data.c_str());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(opt.data.size()));
     }
 
     struct curl_slist* hdrs = nullptr;
-    if (prof) {
+    if (prof != nullptr) {
         hdrs = curl_slist_append(hdrs, (std::string("Accept: ") + prof->accept).c_str());
         hdrs = curl_slist_append(hdrs, (std::string("Accept-Language: ") + prof->language).c_str());
         hdrs = curl_slist_append(hdrs, "Upgrade-Insecure-Requests: 1");
@@ -253,75 +433,118 @@ int main(int argc, char** argv) {
         hdrs = curl_slist_append(hdrs, "sec-ch-ua-mobile: ?0");
         hdrs = curl_slist_append(hdrs, "sec-ch-ua-platform: \"Windows\"");
     }
-    if (!referer.empty())
-        hdrs = curl_slist_append(hdrs, (std::string("Referer: ") + referer).c_str());
-    if (!cookie.empty())
-        hdrs = curl_slist_append(hdrs, (std::string("Cookie: ") + cookie).c_str());
-    for (const auto& h : extra_headers) hdrs = curl_slist_append(hdrs, h.c_str());
-    if (hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    if (!opt.referer.empty())
+        hdrs = curl_slist_append(hdrs, (std::string("Referer: ") + opt.referer).c_str());
+    if (!opt.cookie.empty())
+        hdrs = curl_slist_append(hdrs, (std::string("Cookie: ") + opt.cookie).c_str());
+    for (const auto& h : opt.extra_headers) hdrs = curl_slist_append(hdrs, h.c_str());
+    if (hdrs != nullptr) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
 
-    CURLcode rc = curl_easy_perform(curl);
+    CURLcode rc = CURLE_OK;
     long status = 0;
     long http_version = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &http_version);
+    int attempt = 0;
+
+    for (;;) {
+        body.clear();
+        sink.written = 0;
+        header_sink.all.clear();
+        header_sink.last.clear();
+        header_sink.tls_captured = false;
+        if (out_file.is_open()) {
+            out_file.close();
+            out_file.open(opt.out_path, std::ios::binary | std::ios::trunc);
+            if (!out_file) {
+                std::cerr << "[错误] 无法写入: " << opt.out_path << "\n";
+                rc = CURLE_WRITE_ERROR;
+                break;
+            }
+        }
+        rc = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &http_version);
+        if (rc == CURLE_OK || attempt >= opt.retries) break;
+        ++attempt;
+        if (!opt.quiet) {
+            std::cerr << "[tls] 重试 " << attempt << "/" << opt.retries
+                      << " (" << curl_easy_strerror(rc) << ")\n";
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(400 * attempt));
+    }
+
+    if (out_file.is_open()) {
+        out_file.flush();
+        if (!out_file) rc = CURLE_WRITE_ERROR;
+        out_file.close();
+    }
 
     if (rc != CURLE_OK) {
         std::cerr << "[错误] 请求失败: " << curl_easy_strerror(rc) << "\n";
-        if (hdrs) curl_slist_free_all(hdrs);
+        if (!header_sink.all.empty()) std::cerr << header_sink.all;
+        if (hdrs != nullptr) curl_slist_free_all(hdrs);
         curl_easy_cleanup(curl);
         curl_global_cleanup();
-        if (!headers.empty()) std::cerr << headers;
         return 2;
     }
 
-    if (!quiet) {
-        const char* proto = "http/?";
-        switch (http_version) {
-            case CURL_HTTP_VERSION_1_0: proto = "http/1.0"; break;
-            case CURL_HTTP_VERSION_1_1: proto = "http/1.1"; break;
-            case CURL_HTTP_VERSION_2_0: proto = "h2"; break;
-            case CURL_HTTP_VERSION_3:   proto = "h3"; break;
-            default: break;
-        }
-        std::string tls_desc = "TLS?";
-        struct curl_tlssessioninfo* tls_info = nullptr;
-        if (curl_easy_getinfo(curl, CURLINFO_TLS_SSL_PTR, &tls_info) == CURLE_OK &&
-            tls_info && tls_info->internals) {
-            auto* ssl = static_cast<SSL*>(tls_info->internals);
-            const unsigned char* alpn = nullptr;
-            unsigned int alpn_len = 0;
-            SSL_get0_alpn_selected(ssl, &alpn, &alpn_len);
-            tls_desc = std::string(SSL_get_version(ssl)) + " " +
-                       SSL_get_cipher_name(ssl) + " alpn=" +
-                       (alpn_len ? std::string(reinterpret_cast<const char*>(alpn), alpn_len)
-                                 : std::string("-"));
-        }
-        std::cerr << "[tls] " << proto << " " << tls_desc << " status=" << status
-                  << " bytes=" << body.size() << "\n";
+    char* effective_url = nullptr;
+    char* content_type = nullptr;
+    curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective_url);
+    curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &content_type);
+    const TlsInfo tls = header_sink.tls;
+    const long long bytes = sink.written;
+
+    if (!opt.quiet) {
+        std::cerr << "[tls] " << proto_name(http_version) << " " << tls.version << " "
+                  << (tls.cipher.empty() ? "-" : tls.cipher) << " alpn=" << tls.alpn
+                  << " status=" << status << " bytes=" << bytes
+                  << " url=" << (effective_url ? effective_url : opt.url);
+        if (content_type != nullptr) std::cerr << " type=" << content_type;
+        std::cerr << "\n";
     }
 
-    std::string payload;
-    if (include_headers) payload = headers + body;
-    else payload = body;
-
-    if (!out_path.empty()) {
-        std::ofstream out(out_path, std::ios::binary);
-        if (!out) {
-            std::cerr << "[错误] 无法写入: " << out_path << "\n";
-            rc = CURLE_WRITE_ERROR;
+    if (!opt.header_path.empty()) {
+        std::ofstream hout(opt.header_path, std::ios::binary | std::ios::trunc);
+        if (!hout) {
+            std::cerr << "[警告] 无法写入响应头: " << opt.header_path << "\n";
         } else {
-            out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            hout.write(header_sink.last.data(),
+                       static_cast<std::streamsize>(header_sink.last.size()));
         }
+    }
+
+    if (!opt.meta_path.empty()) {
+        write_meta(opt.meta_path, status, effective_url ? effective_url : opt.url,
+                   content_type ? content_type : "", http_version, tls, bytes);
+    }
+
+    if (!opt.out_path.empty()) {
+        if (opt.include_headers) {
+            std::ofstream out(opt.out_path, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                std::cerr << "[错误] 无法写入: " << opt.out_path << "\n";
+                rc = CURLE_WRITE_ERROR;
+            } else {
+                out.write(header_sink.all.data(),
+                          static_cast<std::streamsize>(header_sink.all.size()));
+                out.write(body.data(), static_cast<std::streamsize>(body.size()));
+            }
+        }
+        // 其余情况已在回调里流式写入
     } else {
+        const std::string& payload = opt.include_headers ? header_sink.all : body;
 #ifdef _WIN32
         _setmode(_fileno(stdout), _O_BINARY);
 #endif
         std::fwrite(payload.data(), 1, payload.size(), stdout);
         std::fflush(stdout);
+        if (opt.include_headers) {
+            std::fwrite(body.data(), 1, body.size(), stdout);
+            std::fflush(stdout);
+        }
     }
 
-    if (hdrs) curl_slist_free_all(hdrs);
+    if (hdrs != nullptr) curl_slist_free_all(hdrs);
     curl_easy_cleanup(curl);
     curl_global_cleanup();
     if (rc != CURLE_OK) return 2;

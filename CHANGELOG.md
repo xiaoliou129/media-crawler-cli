@@ -3,15 +3,16 @@
 ## 2026-12-04
 
 ### 新增
-- `stealth/` 工具目录：用 msys2 g++ 编译的 TLS 指纹客户端（`tls_client.cpp` / `build.bat` / `tls_fetch.py`），对齐 Chrome 的 TLS 1.2 套件、曲线顺序与 HTTP/2 头，并附 `stealth.js` 无头浏览器反检测脚本。
-- 抖音无头渲染支持可选注入 `stealth.js`：设置环境变量 `CRAWLER_STEALTH=1` 启用，默认关闭。
+- `stealth/` 独立工具目录：用 msys2 g++ 编译的 TLS 指纹客户端（`tls_client.cpp` / `build.bat` / `tls_fetch.py`），对齐 Chrome 的 TLS 1.2 套件、曲线顺序与 HTTP/2 头，并附 `stealth.js` 无头浏览器反检测脚本。
 
 ### 说明
+- TLS 客户端增强：新增 `-D`（只写最终响应头）、`--meta`（机器可读结果）、`--head`、`--retry`、`--connect-timeout`、`--no-compress`；`-o` 改为流式落盘，大文件不进内存；TLS 版本/套件改为在响应头回调中捕获，修复传输结束后取不到 `SSL*` 的问题。
+- `tls_fetch.py` 重写：`fetch()` / `download()` / `Response.text/.json()`，按 `--meta` 与 `-D` 解析状态、URL、响应头；新增 10 个离线用例。
 - OpenSSL 无法发送 GREASE、也不能调整扩展顺序，JA3/JA4 哈希与 Chrome 不完全一致；需要逐字节一致时得换 BoringSSL（如 curl-impersonate）。
-- 实测注入 `stealth.js` 会影响抖音主页渲染（识别到 0 个作品），因此保持显式开关。
+- **暂未接入主程序**：`crawler/` 与 `CrawlerTool.py` 保持拆分后的可用版本，不使用 `stealth/` 的任何代码。
 
 ### 测试
-- 新增 `_stealth_script` 离线用例，81 个用例全部通过。
+- `stealth/test_tls_fetch.py` 10 个离线用例通过；主程序 80 个用例全部通过。
 
 ## 2026-12-03
 

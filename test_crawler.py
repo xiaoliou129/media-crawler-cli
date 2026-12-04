@@ -886,16 +886,6 @@ class TestDouyinProfile(unittest.TestCase):
         )
         self.assertEqual(ct.douyin_sec_uid("https://www.douyin.com/video/123456789"), "")
 
-    def test_stealth_script_optional(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with mock.patch.object(core_mod, "APP_DIR", root), \
-                    mock.patch.object(core_mod, "BUNDLE_DIR", root):
-                self.assertEqual(ct._stealth_script(), "")
-                (root / "stealth").mkdir()
-                (root / "stealth" / "stealth.js").write_text("// js", encoding="utf-8")
-                self.assertEqual(ct._stealth_script(), "// js")
-
     def test_limit_truncates(self):
         page = {
             "status_code": 0,
