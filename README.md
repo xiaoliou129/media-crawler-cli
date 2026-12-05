@@ -193,6 +193,30 @@ python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-fil
 | `--speed-limit` | 限速，如 `500K` / `2M` / `1.5MB` |
 | `--dry-run` | 只分析，不下载 |
 
+## TLS 指纹与反检测（可选）
+
+主程序内置 stealth 桥接，默认 `--stealth auto`：
+
+| 取值 | 行为 |
+|---|---|
+| `auto`（默认） | 装了 `curl_cffi` 就用它（BoringSSL，JA3/JA4 与 Chrome 一致）；否则用自编译的 `stealth/tls_client.exe`；都不可用时回退普通 `requests` |
+| `curl_cffi` | 强制用 curl_cffi |
+| `exe` | 强制用 `stealth/tls_client.exe` |
+| `off` | 完全关闭，行为与旧版一致 |
+
+```bat
+CrawlerTool.py auto "https://..." --stealth curl_cffi
+CrawlerTool.py auto "https://..." --stealth off
+```
+
+生效范围：抖音分享页解析、网页图片抓取、图片下载、ffmpeg 失败后的 HTTP 回退。
+任何一步失败都会自动回退 `requests`，不会让原本能下的任务失败。
+
+抖音主页无头渲染可加 `--stealth-js` 注入 `stealth/stealth.js`（默认关闭；
+实测注入后抖音主页可能渲染出 0 个作品，仅在需要时开启）。
+
+设置环境变量 `CRAWLER_STEALTH=off` 可全局强制关闭，测试即用此方式避免联网。
+
 ## 关于 Cookie
 
 部分站点（例如需要登录才能访问的内容）需要用户自己提供 Cookie。本工具不内置任何账号信息，也不会自动上传 Cookie。

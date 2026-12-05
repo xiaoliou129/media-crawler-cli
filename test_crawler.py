@@ -30,7 +30,11 @@ import crawler.douyin as dy_mod  # noqa: E402
 import crawler.downloader as dl_mod  # noqa: E402
 import crawler.images as img_mod  # noqa: E402
 import crawler.media as media_mod  # noqa: E402
+import crawler.stealth as stealth_mod  # noqa: E402
 import crawler.web as web_mod  # noqa: E402
+
+# 测试默认不启用 stealth, 避免意外联网; 相关用例会显式 patch。
+os.environ.setdefault("CRAWLER_STEALTH", "off")
 
 
 # ============================ 测试替身 ============================
@@ -1314,6 +1318,61 @@ class TestDouyinProfile(unittest.TestCase):
             ["https://p/1b.jpg", "https://p/2.webp", "https://p/4b.jpg"],
         )
         self.assertEqual(info["title"], "原神二创")
+
+
+class TestStealthBridge(unittest.TestCase):
+    def test_normalize_mode_env_off(self):
+        with mock.patch.dict(os.environ, {"CRAWLER_STEALTH": "off"}):
+            self.assertEqual(stealth_mod.normalize_mode("auto"), "off")
+        with mock.patch.dict(os.environ, {"CRAWLER_STEALTH": "0"}):
+            self.assertEqual(stealth_mod.normalize_mode("curl_cffi"), "off")
+
+    def test_normalize_mode_invalid(self):
+        with mock.patch.dict(os.environ, {"CRAWLER_STEALTH": "auto"}):
+            self.assertEqual(stealth_mod.normalize_mode("nonsense"), "auto")
+            self.assertEqual(stealth_mod.normalize_mode("exe"), "exe")
+
+    def test_normalize_mode_env_backend(self):
+        with mock.patch.dict(os.environ, {"CRAWLER_STEALTH": "exe"}):
+            self.assertEqual(stealth_mod.normalize_mode("auto"), "exe")
+
+    def test_get_returns_none_when_off(self):
+        with mock.patch.dict(os.environ, {"CRAWLER_STEALTH": "off"}):
+            self.assertIsNone(stealth_mod.get("https://example.com/"))
+
+    def test_get_falls_back_on_error(self):
+        fake = mock.MagicMock()
+        fake.fetch.side_effect = RuntimeError("boom")
+        with mock.patch.object(stealth_mod, "_load_module", lambda: fake), \
+                mock.patch.dict(os.environ, {"CRAWLER_STEALTH": "auto"}):
+            self.assertIsNone(stealth_mod.get("https://example.com/"))
+        fake.fetch.assert_called_once()
+
+    def test_download_falls_back_on_error(self):
+        fake = mock.MagicMock()
+        fake.download.side_effect = RuntimeError("boom")
+        with mock.patch.object(stealth_mod, "_load_module", lambda: fake), \
+                mock.patch.dict(os.environ, {"CRAWLER_STEALTH": "auto"}):
+            self.assertIsNone(stealth_mod.download("https://example.com/a.jpg", "a.jpg"))
+
+    def test_format_cookies(self):
+        self.assertEqual(stealth_mod.format_cookies({"a": "1", "b": "2"}), "a=1; b=2")
+        self.assertIsNone(stealth_mod.format_cookies(None))
+
+    def test_stealth_script_optional(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(core_mod, "APP_DIR", root), \
+                    mock.patch.object(core_mod, "BUNDLE_DIR", root):
+                self.assertEqual(ct._stealth_script(), "")
+                (root / "stealth").mkdir()
+                (root / "stealth" / "stealth.js").write_text("// js", encoding="utf-8")
+                self.assertEqual(ct._stealth_script(), "// js")
+
+    def test_options_stealth_default(self):
+        args = ct.build_parser().parse_args(["auto", "https://example.com/"])
+        opts = core_mod.DownloadOptions.from_args(args)
+        self.assertEqual(opts.stealth, "auto")
 
 
 if __name__ == "__main__":

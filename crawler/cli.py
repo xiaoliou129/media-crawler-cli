@@ -172,6 +172,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         limit=limit,
                         cookie_file=url_opts.cookie_file,
                         cookie=url_opts.cookie,
+                        stealth_js=getattr(args, "stealth_js", False),
                     )
                 if not videos:
                     log("[提示] 未取到主页作品列表: 抖音该接口需要签名, 无头浏览器也未拿到。")
@@ -212,6 +213,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     cookie_file=url_opts.cookie_file,
                     cookie=url_opts.cookie,
                     timeout=args.timeout,
+                    stealth=getattr(args, "stealth", "auto"),
                 )
                 if douyin_info:
                     log(f"       [抖音] 已解析: {douyin_info['title']}")
@@ -351,6 +353,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         metavar="RATE",
         help="下载限速, 如 500K / 2M / 1.5MB (0 不限; 所有下载命令有效)",
+    )
+    common.add_argument(
+        "--stealth",
+        choices=("auto", "curl_cffi", "exe", "off"),
+        default="auto",
+        help="TLS 指纹后端: auto(默认, 优先 curl_cffi)/curl_cffi/exe/off",
+    )
+    common.add_argument(
+        "--stealth-js",
+        action="store_true",
+        help="无头浏览器注入反检测 JS (实验, 可能影响抖音渲染)",
     )
 
     parser = argparse.ArgumentParser(

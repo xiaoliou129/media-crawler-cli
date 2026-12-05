@@ -14,6 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from . import core
+from . import stealth as stealth_bridge
 from .core import (
     DownloadOptions,
     _HTML_EXT,
@@ -205,13 +206,26 @@ def scrape_page_media(
 ) -> None:
     """抓取网页, 下载其中的图片和视频/音频。"""
     log("[解析] 正在抓取网页内容 ...")
-    r = session.get(url, timeout=opts.timeout)
-    r.raise_for_status()
-    r.encoding = r.apparent_encoding or r.encoding
+    resp = stealth_bridge.get(
+        url,
+        headers=opts.headers,
+        cookie=opts.cookie,
+        timeout=opts.timeout,
+        backend=opts.stealth,
+    )
+    if resp is not None and resp.status < 400 and resp.body:
+        page_html = resp.text
+        page_url = resp.url or url
+    else:
+        r = session.get(url, timeout=opts.timeout)
+        r.raise_for_status()
+        r.encoding = r.apparent_encoding or r.encoding
+        page_html = r.text
+        page_url = r.url
 
     exts = {e.strip().lower().lstrip(".") for e in args.ext.split(",") if e.strip()} or set(_IMG_EXT)
-    images = [] if args.videos_only else extract_image_urls(r.text, r.url, exts)
-    videos = [] if args.images_only else extract_video_urls(r.text, r.url)
+    images = [] if args.videos_only else extract_image_urls(page_html, page_url, exts)
+    videos = [] if args.images_only else extract_video_urls(page_html, page_url)
     if args.limit > 0:
         images = images[: args.limit]
         videos = videos[: args.limit]

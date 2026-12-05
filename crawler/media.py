@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 import requests
 
 from . import core
+from . import stealth as stealth_bridge
 from .core import (
     APP_DIR,
     BUNDLE_DIR,
@@ -138,6 +139,30 @@ def _fetch_media_to_temp(
             )
     done = False
     try:
+        cookie_header = opts.cookie
+        if opts.cookie_file:
+            file_cookies = load_cookie_dict(opts.cookie_file)
+            if file_cookies:
+                joined = "; ".join(f"{key}={value}" for key, value in file_cookies.items())
+                cookie_header = f"{cookie_header}; {joined}" if cookie_header else joined
+        if opts.stealth != "off":
+            resp = stealth_bridge.download(
+                url,
+                dest,
+                headers=opts.headers,
+                cookie=cookie_header,
+                timeout=opts.timeout,
+                backend=opts.stealth,
+            )
+            if resp is not None and resp.status < 400:
+                content_type = resp.content_type.split(";")[0].strip().lower()
+                if not content_type.startswith(("text/", "application/json", "application/xml")):
+                    size = dest.stat().st_size
+                    if size > 0:
+                        log(f"[下载] stealth 下载完成 ({human_size(size)})。")
+                        done = True
+                        return dest
+                dest.unlink(missing_ok=True)
         with doh_getaddrinfo():
             with session.get(
                 url, stream=True, timeout=opts.timeout, allow_redirects=True

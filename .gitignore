@@ -21,3 +21,7 @@
 !stealth/*.cpp
 !stealth/*.bat
 !stealth/*.md
+!stealth/build.bat
+!stealth/README.md
+!stealth/ca-bundle.crt
+!stealth/build.bat

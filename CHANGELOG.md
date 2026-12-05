@@ -3,6 +3,8 @@
 ## 2026-12-05
 
 ### 新增
+- 主程序接入 stealth: 新增 crawler/stealth.py 桥接层, 抖音分享页解析、网页图片抓取、图片下载、ffmpeg 失败后的 HTTP 回退均可走 curl_cffi / tls_client.exe, 失败自动回退 requests。
+- 新增 --stealth {auto,curl_cffi,exe,off} (默认 auto) 与 --stealth-js (默认关); 环境变量 CRAWLER_STEALTH=off 可全局关闭。
 - `stealth/tls_fetch.py` 增加 curl_cffi 后端：`fetch` / `download` 新增 `backend="auto" | "curl_cffi" | "exe"`，默认 `auto`（装了 curl_cffi 就用它，失败自动回退 exe）。
 - curl_cffi 使用 BoringSSL，能发送 GREASE、扩展顺序与 HTTP/2 指纹与 Chrome 一致，可过严格的 JA3/JA4 校验；`impersonate` 默认 `chrome136` / `firefox135` / `safari184`，可显式覆盖。
 - 自编译的 `tls_client.exe` 保留为无 Python 依赖的独立后端。

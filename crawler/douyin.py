@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
@@ -20,6 +21,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from . import core
+from . import stealth as stealth_bridge
 from .core import DownloadOptions, _MOBILE_UA, safe_name
 from .cookies import _parse_cookie_string, load_cookie_dict
 from .images import download_image_list
@@ -29,6 +31,149 @@ from .media import video_download_urls
 def log(msg: str) -> None:
     """转发到 core.log, 便于统一打补丁。"""
     core.log(msg)
+
+
+def _stealth_script() -> str:
+    """读取 stealth/stealth.js (可选), 找不到时返回空字符串。"""
+    candidates = [
+        core.APP_DIR / "stealth" / "stealth.js",
+        core.BUNDLE_DIR / "stealth" / "stealth.js",
+    ]
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return ""
+
+
+_SHARE_LOCK = threading.Lock()
+_SHARE_LAST = 0.0
+_SHARE_MIN_INTERVAL = 1.0
+
+
+def _share_page_html(
+    url: str,
+    session: requests.Session,
+    headers: dict[str, str],
+    cookies: dict[str, str] | None,
+    timeout: float,
+    stealth: str,
+) -> str:
+    """串行拉取分享页 (至少间隔 1 秒), 返回 HTML; 失败返回空串。"""
+    global _SHARE_LAST
+    html = ""
+    with _SHARE_LOCK:
+        wait = _SHARE_LAST + _SHARE_MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            resp = stealth_bridge.get(
+                url,
+                headers=headers,
+                cookies=cookies or None,
+                timeout=timeout,
+                backend=stealth,
+            )
+            if resp is not None and resp.status < 400 and resp.body:
+                html = resp.body.decode("utf-8", errors="ignore")
+            if not html:
+                r = session.get(
+                    url, headers=headers, cookies=cookies or None, timeout=timeout
+                )
+                r.raise_for_status()
+                html = r.content.decode("utf-8", errors="ignore")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[抖音] 分享页访问失败: {exc}")
+            html = ""
+        finally:
+            _SHARE_LAST = time.monotonic()
+    return html
+
+
+_DETAIL_HOSTS = (
+    "https://aweme.snssdk.com",
+    "https://api-hl.amemv.com",
+    "https://api.amemv.com",
+)
+
+
+def _douyin_detail_api(
+    aweme_id: str,
+    session: requests.Session,
+    *,
+    cookies: dict[str, str] | None = None,
+    timeout: float = 30.0,
+    stealth: str = "auto",
+) -> dict | None:
+    """走 App 端 aweme/detail 接口取作品详情, 不需要 a_bogus 签名。"""
+    path = (
+        f"/aweme/v1/aweme/detail/?aweme_id={aweme_id}"
+        "&aid=1128&version_code=300301&device_platform=android"
+    )
+    headers = {"User-Agent": _MOBILE_UA, "Referer": "https://www.douyin.com/"}
+    for host in _DETAIL_HOSTS:
+        url = host + path
+        data: dict | None = None
+        resp = stealth_bridge.get(
+            url,
+            headers=headers,
+            cookies=cookies or None,
+            timeout=timeout,
+            backend=stealth,
+        )
+        if resp is not None and resp.status < 400 and resp.body:
+            try:
+                data = json.loads(resp.body.decode("utf-8", errors="ignore"))
+            except ValueError:
+                data = None
+        if data is None:
+            try:
+                r = session.get(
+                    url, headers=headers, cookies=cookies or None, timeout=timeout
+                )
+                if r.status_code < 400:
+                    data = r.json()
+            except Exception:  # noqa: BLE001
+                data = None
+        detail = (data or {}).get("aweme_detail")
+        if isinstance(detail, dict):
+            return detail
+    return None
+
+
+def _douyin_info_from_detail(aweme_id: str, detail: dict) -> dict | None:
+    """把 App 接口的 aweme_detail 转成 douyin_extract 的统一结构。"""
+    video = detail.get("video") or {}
+    play_addr = video.get("play_addr") or {}
+    video_id = str(play_addr.get("uri") or "")
+    urls = [str(item) for item in (play_addr.get("url_list") or []) if item]
+    images: list[str] = []
+    for image in detail.get("images") or []:
+        if not isinstance(image, dict):
+            continue
+        candidates = [*(image.get("url_list") or []), *(image.get("download_url_list") or [])]
+        for candidate in candidates:
+            text = str(candidate)
+            if "-water" in text or "watermark" in text:
+                continue
+            images.append(text)
+            break
+    if not urls and not images:
+        return None
+    play_url = urls[0] if urls else ""
+    return {
+        "aweme_id": aweme_id,
+        "title": str(detail.get("desc") or f"douyin_{aweme_id}"),
+        "author": str((detail.get("author") or {}).get("nickname") or ""),
+        "video_id": video_id,
+        "play_url": play_url,
+        "play_720_url": urls[1] if len(urls) > 1 else play_url,
+        "playwm_url": play_url,
+        "images": images,
+    }
+
 
 __all__ = [
     "_douyin_aweme_id",
@@ -47,6 +192,7 @@ __all__ = [
     "_Cdp",
     "_wait_debug_target",
     "_DOUYIN_SCROLL_JS",
+    "_stealth_script",
     "douyin_user_videos_headless",
 ]
 
@@ -78,6 +224,7 @@ def douyin_extract(
     cookie_file: str | None = None,
     cookie: str | None = None,
     timeout: float = 30.0,
+    stealth: str = "auto",
 ) -> dict | None:
     """通过移动端分享页解析抖音视频 (需要 Cookie), 返回标题与播放地址。
 
@@ -93,20 +240,31 @@ def douyin_extract(
     cookies = load_cookie_dict(cookie_file, domains=("douyin", "snssdk", "bytedance"))
     cookies.update(_parse_cookie_string(cookie))
 
-    share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
-    try:
-        r = session.get(
-            share_url,
-            headers={"User-Agent": _MOBILE_UA, "Referer": "https://www.douyin.com/"},
-            cookies=cookies or None,
-            timeout=timeout,
-        )
-        r.raise_for_status()
-    except Exception as exc:  # noqa: BLE001
-        log(f"[抖音] 分享页访问失败: {exc}")
-        return None
+    # 首选 App 接口: 不需要签名, 直接返回无水印 CDN 地址, 也不会触发分享页的 argus 风控
+    detail = _douyin_detail_api(
+        aweme_id, session, cookies=cookies, timeout=timeout, stealth=stealth
+    )
+    if detail:
+        info = _douyin_info_from_detail(aweme_id, detail)
+        if info:
+            return info
+        log("[抖音] App 接口返回的数据不完整, 改用分享页解析 ...")
 
-    html = r.content.decode("utf-8", errors="ignore")
+    share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
+    share_headers = {"User-Agent": _MOBILE_UA, "Referer": "https://www.douyin.com/"}
+    html = ""
+    for attempt in range(3):
+        html = _share_page_html(share_url, session, share_headers, cookies, timeout, stealth)
+        if html and "_ROUTER_DATA" in html:
+            break
+        html = ""
+        if attempt < 2:
+            wait = 2.0 * (attempt + 1)
+            log(f"[抖音] 分享页被风控, {wait:.0f} 秒后重试 ({attempt + 1}/2) ...")
+            time.sleep(wait)
+    if not html:
+        log("[抖音] 分享页仍被风控 (argus 验证页), 跳过该作品。")
+        return None
     marker = html.find("_ROUTER_DATA")
     if marker < 0:
         log("[抖音] 分享页结构已变化, 未找到 _ROUTER_DATA。")
@@ -578,6 +736,7 @@ def douyin_user_videos_headless(
     wait: float = 30.0,
     cookie_file: str | None = None,
     cookie: str | None = None,
+    stealth_js: bool = False,
 ) -> list[dict[str, str]]:
     """用无头 Edge + CDP 渲染并滚动抖音主页, 取出全部作品链接。
 
@@ -616,6 +775,11 @@ def douyin_user_videos_headless(
         cdp = _Cdp(ws_url)
         cdp.call("Page.enable")
         cdp.call("Runtime.enable")
+        if stealth_js:
+            script = _stealth_script()
+            if script:
+                cdp.call("Page.addScriptToEvaluateOnNewDocument", source=script)
+                log("[抖音] 已注入反检测 JS (stealth.js)")
         cookies = load_cookie_dict(
             cookie_file, domains=("douyin", "snssdk", "bytedance")
         )

@@ -278,6 +278,8 @@ class DownloadOptions:
     cookie_file: str | None = None
     # 并行下载多个视频时关闭 ffmpeg 的滚动进度, 避免多路输出互相覆盖
     ffmpeg_quiet: bool = False
+    # stealth 后端: auto / curl_cffi / exe / off
+    stealth: str = "auto"
 
     @classmethod
     def from_args(
@@ -302,6 +304,7 @@ class DownloadOptions:
             min_kb=int(getattr(args, "min_kb", 0) or 0),
             cookies_from_browser=getattr(args, "cookies_from_browser", None),
             cookie_file=getattr(args, "cookie_file", None),
+            stealth=getattr(args, "stealth", "auto") or "auto",
         )
 
     def session(self) -> requests.Session:

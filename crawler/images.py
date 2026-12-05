@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup
 from tqdm import tqdm
 
 from . import core
+from . import stealth as stealth_bridge
 from .core import (
     DEBUG,
     DownloadOptions,
@@ -138,17 +139,30 @@ def download_image_list(
                     return f"[失败] 本地文件不存在: {src}"
                 shutil.copyfile(src, dest)
             else:
-                s = opts.session()
-                r = s.get(url, stream=True, timeout=opts.timeout)
-                r.raise_for_status()
-                ctype = r.headers.get("Content-Type", "")
-                if "image" not in ctype and not urlparse(url).path.lower().endswith(tuple(_IMG_EXT)):
-                    return f"[跳过] 非图片内容: {url}"
-                with open(dest, "wb") as f:
-                    for chunk in r.iter_content(1024 * 32):
-                        if chunk:
-                            limiter.consume(len(chunk))
-                            f.write(chunk)
+                resp = stealth_bridge.download(
+                    url,
+                    dest,
+                    headers=opts.headers,
+                    cookie=opts.cookie,
+                    timeout=opts.timeout,
+                    backend=opts.stealth,
+                )
+                if resp is not None and resp.status < 400:
+                    if "image" not in resp.content_type and not urlparse(url).path.lower().endswith(tuple(_IMG_EXT)):
+                        dest.unlink(missing_ok=True)
+                        return f"[跳过] 非图片内容: {url}"
+                else:
+                    s = opts.session()
+                    r = s.get(url, stream=True, timeout=opts.timeout)
+                    r.raise_for_status()
+                    ctype = r.headers.get("Content-Type", "")
+                    if "image" not in ctype and not urlparse(url).path.lower().endswith(tuple(_IMG_EXT)):
+                        return f"[跳过] 非图片内容: {url}"
+                    with open(dest, "wb") as f:
+                        for chunk in r.iter_content(1024 * 32):
+                            if chunk:
+                                limiter.consume(len(chunk))
+                                f.write(chunk)
             if opts.min_kb > 0 and dest.stat().st_size < opts.min_kb * 1024:
                 dest.unlink(missing_ok=True)
                 return f"[跳过] 过小: {url}"
@@ -209,10 +223,25 @@ def cmd_images(args: argparse.Namespace) -> None:
     for page in pages:
         log(f"[解析] 正在抓取页面: {page}")
         try:
-            r = session.get(page, timeout=opts.timeout)
-            r.raise_for_status()
-            r.encoding = r.apparent_encoding or r.encoding
-            urls = extract_image_urls(r.text, r.url, exts)
+            page_html = ""
+            page_url = page
+            resp = stealth_bridge.get(
+                page,
+                headers=opts.headers,
+                cookie=opts.cookie,
+                timeout=opts.timeout,
+                backend=opts.stealth,
+            )
+            if resp is not None and resp.status < 400 and resp.body:
+                page_html = resp.text
+                page_url = resp.url or page
+            if not page_html:
+                r = session.get(page, timeout=opts.timeout)
+                r.raise_for_status()
+                r.encoding = r.apparent_encoding or r.encoding
+                page_html = r.text
+                page_url = r.url
+            urls = extract_image_urls(page_html, page_url, exts)
             log(f"       发现 {len(urls)} 张图片")
             all_urls.extend(urls)
         except Exception as exc:  # noqa: BLE001
