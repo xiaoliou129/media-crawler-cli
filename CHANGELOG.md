@@ -1,6 +1,27 @@
 # 更新日志
 
+## 2026-12-05
+
+### 新增
+- `stealth/tls_fetch.py` 增加 curl_cffi 后端：`fetch` / `download` 新增 `backend="auto" | "curl_cffi" | "exe"`，默认 `auto`（装了 curl_cffi 就用它，失败自动回退 exe）。
+- curl_cffi 使用 BoringSSL，能发送 GREASE、扩展顺序与 HTTP/2 指纹与 Chrome 一致，可过严格的 JA3/JA4 校验；`impersonate` 默认 `chrome136` / `firefox135` / `safari184`，可显式覆盖。
+- 自编译的 `tls_client.exe` 保留为无 Python 依赖的独立后端。
+
+### 修复
+- `stealth/tls_client.cpp`：`--meta` 与 `[tls]` 摘要改为在每次收到新响应块时重新读取 TLS 信息，跟随重定向后记录的是最终连接的版本/套件/ALPN，不再停留在第一次握手。
+- `-i -o` 不再把正文全量读入内存：正文先流式写入临时文件，结束后按“响应头 + 正文”拼接；`--head` 配 `-o` 时不再生成 0 字节文件。
+- `stealth/tls_fetch.py`：子进程超时按 `timeout * (retries + 1) + 15` 估算；`download()` 先把目标路径转成绝对路径。
+- `build.bat` 链接参数精简为 `-lcurl -lssl -lcrypto`（去掉未直接使用的 nghttp2/ws2_32 等）。
+- `build.bat` 编译后自动把 exe 依赖的 18 个 msys2 DLL 复制到同目录（约 14 MB），修复直接运行时报 `Could not use specified SSL cipher`：PATH 里其它软件自带的 `libcurl-4.dll` 基于 OpenSSL 3，不支持 `X25519MLKEM768`；复制后 Windows 优先加载同目录 DLL，无需设置 PATH。
+
+### 测试
+- `stealth/test_tls_fetch.py` 增至 19 个离线用例（超时余量、相对路径解析、curl_cffi 后端、impersonate 覆盖、auto 回退）。
+
 ## 2026-12-04
+
+### 修复
+- 抖音视频下载在系统 DNS 解析不了 CDN 域名（`*.douyinvod.com` / `*.ydycdn.cn` 等）时自动回退：新增 `crawler/dns.py`，用 DNS over HTTPS 解析后由 HTTP 客户端流式下载到临时文件，再交给 ffmpeg 转码，完成后清理临时文件；不修改系统 hosts/DNS。
+- 回退只在 ffmpeg 直连失败且地址是 http(s) 直链时触发，m3u8 与 yt-dlp 流程不受影响。
 
 ### 新增
 - `stealth/` 独立工具目录：用 msys2 g++ 编译的 TLS 指纹客户端（`tls_client.cpp` / `build.bat` / `tls_fetch.py`），对齐 Chrome 的 TLS 1.2 套件、曲线顺序与 HTTP/2 头，并附 `stealth.js` 无头浏览器反检测脚本。
@@ -12,7 +33,7 @@
 - **暂未接入主程序**：`crawler/` 与 `CrawlerTool.py` 保持拆分后的可用版本，不使用 `stealth/` 的任何代码。
 
 ### 测试
-- `stealth/test_tls_fetch.py` 10 个离线用例通过；主程序 80 个用例全部通过。
+- `stealth/test_tls_fetch.py` 10 个离线用例、主程序 85 个用例全部通过。
 
 ## 2026-12-03
 

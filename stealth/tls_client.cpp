@@ -9,9 +9,9 @@
 //
 // 用法: tls_client.exe [选项] URL
 //   -o FILE          响应正文写入 FILE (默认 stdout; 直接流式落盘)
-//   -i               输出状态行 + 响应头 (跟在正文前)
+//   -i               输出状态行 + 响应头 (跟在正文前; 配 -o 时正文经临时文件拼接)
 //   -D FILE          只把最终响应的头写入 FILE (重定向时不会混入中间响应)
-//   --meta FILE      写出机器可读的请求结果 (status/url/content_type/...)
+//   --meta FILE      写出机器可读的请求结果 (TLS 信息取最终响应所在连接)
 //   -H "K: V"        追加请求头, 可重复
 //   --ua STRING      User-Agent
 //   --referer URL    Referer
@@ -19,7 +19,7 @@
 //   --data STRING    请求体 (自动改为 POST)
 //   --profile NAME   TLS/请求头指纹: chrome(默认) / firefox / safari / none
 //   --http1          强制 HTTP/1.1 (默认协商 h2)
-//   --head           只取响应头 (HEAD)
+//   --head           只取响应头 (HEAD; 忽略 -o)
 //   --timeout SEC    总超时秒数 (默认 30)
 //   --connect-timeout SEC  连接超时秒数 (默认与 --timeout 相同)
 //   --retry N        网络失败重试次数 (默认 0)
@@ -47,9 +47,28 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
 #endif
 
 namespace {
+
+std::string exe_dir() {
+#ifdef _WIN32
+    char buf[MAX_PATH] = {0};
+    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::string path(buf, n);
+        const auto pos = path.find_last_of("\\/");
+        if (pos != std::string::npos) return path.substr(0, pos);
+    }
+#endif
+    return ".";
+}
+
+bool file_exists(const std::string& path) {
+    std::ifstream probe(path, std::ios::binary);
+    return probe.good();
+}
 
 struct Profile {
     const char* name;
@@ -127,6 +146,7 @@ struct Options {
     std::string cookie;
     std::string data;
     std::string proxy;
+    std::string cacert;
     std::string profile = "chrome";
     bool include_headers = false;
     bool http1 = false;
@@ -175,8 +195,7 @@ struct HeaderSink {
     std::string all;   // 所有响应块 (含重定向)
     std::string last;  // 最后一个响应块
     CURL* curl = nullptr;
-    TlsInfo tls;
-    bool tls_captured = false;
+    TlsInfo tls;       // 最后收到的响应块所在连接的 TLS 信息
 };
 
 size_t body_cb(char* data, size_t size, size_t nmemb, void* userp) {
@@ -197,11 +216,11 @@ size_t header_cb(char* data, size_t size, size_t nmemb, void* userp) {
     const size_t len = size * nmemb;
     std::string line(data, len);
     if (line.rfind("HTTP/", 0) == 0) {
-        sink->last.clear();  // 新响应开始
-        if (!sink->tls_captured && sink->curl != nullptr) {
-            // 此时握手已完成且连接活跃, 才能拿到 SSL*; 传输结束后 curl 可能已释放
+        sink->last.clear();  // 新响应开始 (含重定向)
+        if (sink->curl != nullptr) {
+            // 此刻连接活跃, 才能拿到当前连接的 SSL* (传输结束后 curl 可能已释放)。
+            // 重定向到新主机会再次收到 "HTTP/", 这里会刷新成最终连接的指纹。
             sink->tls = read_tls_info(sink->curl);
-            sink->tls_captured = true;
         }
     }
     sink->all += line;
@@ -212,10 +231,10 @@ size_t header_cb(char* data, size_t size, size_t nmemb, void* userp) {
 void usage() {
     std::cerr
         << "用法: tls_client.exe [选项] URL\n"
-        << "  -o FILE          响应正文写入 FILE (默认 stdout)\n"
-        << "  -i               输出状态行 + 响应头\n"
+        << "  -o FILE          响应正文写入 FILE (默认 stdout; 流式落盘)\n"
+        << "  -i               输出状态行 + 响应头 (放在正文前)\n"
         << "  -D FILE          只写最终响应头\n"
-        << "  --meta FILE      写出机器可读结果 (status/url/content_type/...)\n"
+        << "  --meta FILE      写出机器可读结果 (TLS 取最终连接)\n"
         << "  -H \"K: V\"        追加请求头, 可重复\n"
         << "  --ua STRING      User-Agent\n"
         << "  --referer URL    Referer\n"
@@ -223,12 +242,13 @@ void usage() {
         << "  --data STRING    请求体 (POST)\n"
         << "  --profile NAME   chrome(默认)/firefox/safari/none\n"
         << "  --http1          强制 HTTP/1.1\n"
-        << "  --head           只取响应头 (HEAD)\n"
+        << "  --head           只取响应头 (HEAD; 忽略 -o)\n"
         << "  --timeout SEC    总超时, 默认 30\n"
         << "  --connect-timeout SEC  连接超时\n"
         << "  --retry N        网络失败重试次数\n"
         << "  --no-compress    不发送 Accept-Encoding\n"
         << "  --proxy URL      代理\n"
+        << "  --cacert FILE    CA 证书文件 (默认用 exe 同目录 ca-bundle.crt)\n"
         << "  --insecure       跳过证书校验\n"
         << "  -q               不打印 [tls] 摘要\n";
 }
@@ -334,6 +354,8 @@ int main(int argc, char** argv) {
             opt.no_compress = true;
         } else if (arg == "--proxy") {
             opt.proxy = next("--proxy");
+        } else if (arg == "--cacert") {
+            opt.cacert = next("--cacert");
         } else if (arg == "--insecure" || arg == "-k") {
             opt.insecure = true;
         } else if (arg == "-q") {
@@ -351,6 +373,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (opt.connect_timeout <= 0) opt.connect_timeout = opt.timeout;
+    if (opt.head_only && !opt.out_path.empty() && !opt.quiet) {
+        std::cerr << "[提示] --head 没有正文, 忽略 -o " << opt.out_path << "\n";
+    }
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
     CURL* curl = curl_easy_init();
@@ -364,13 +389,16 @@ int main(int argc, char** argv) {
     HeaderSink header_sink;
     header_sink.curl = curl;
     std::ofstream out_file;
+    std::string body_file_path;  // 正文实际写入的路径 (-i -o 时是临时文件)
     BodySink sink;
 
-    if (!opt.out_path.empty() && !opt.include_headers) {
-        // 直接流式写盘, 大文件不进内存
-        out_file.open(opt.out_path, std::ios::binary | std::ios::trunc);
+    if (!opt.out_path.empty() && !opt.head_only) {
+        // --head 没有正文, 不创建 -o 文件。
+        // -i -o 时先把正文流式写进临时文件, 结束后再拼上响应头, 避免大文件全进内存。
+        body_file_path = opt.include_headers ? opt.out_path + ".body.tmp" : opt.out_path;
+        out_file.open(body_file_path, std::ios::binary | std::ios::trunc);
         if (!out_file) {
-            std::cerr << "[错误] 无法写入: " << opt.out_path << "\n";
+            std::cerr << "[错误] 无法写入: " << body_file_path << "\n";
             curl_easy_cleanup(curl);
             curl_global_cleanup();
             return 2;
@@ -381,6 +409,17 @@ int main(int argc, char** argv) {
     }
 
     curl_easy_setopt(curl, CURLOPT_URL, opt.url.c_str());
+    // 独立分发时 curl 编译期的 CA 路径可能不存在, 优先用 exe 同目录的 ca-bundle.crt。
+    std::string cacert = opt.cacert;
+    if (cacert.empty()) {
+        const std::string local = exe_dir() + "\\ca-bundle.crt";
+        if (file_exists(local)) {
+            cacert = local;
+        } else if (file_exists("C:\\msys64\\ucrt64\\etc\\ssl\\certs\\ca-bundle.crt")) {
+            cacert = "C:\\msys64\\ucrt64\\etc\\ssl\\certs\\ca-bundle.crt";
+        }
+    }
+    if (!cacert.empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, cacert.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, opt.timeout);
@@ -450,10 +489,9 @@ int main(int argc, char** argv) {
         sink.written = 0;
         header_sink.all.clear();
         header_sink.last.clear();
-        header_sink.tls_captured = false;
         if (out_file.is_open()) {
             out_file.close();
-            out_file.open(opt.out_path, std::ios::binary | std::ios::trunc);
+            out_file.open(body_file_path, std::ios::binary | std::ios::trunc);
             if (!out_file) {
                 std::cerr << "[错误] 无法写入: " << opt.out_path << "\n";
                 rc = CURLE_WRITE_ERROR;
@@ -481,6 +519,9 @@ int main(int argc, char** argv) {
     if (rc != CURLE_OK) {
         std::cerr << "[错误] 请求失败: " << curl_easy_strerror(rc) << "\n";
         if (!header_sink.all.empty()) std::cerr << header_sink.all;
+        if (opt.include_headers && !body_file_path.empty()) {
+            std::remove(body_file_path.c_str());
+        }
         if (hdrs != nullptr) curl_slist_free_all(hdrs);
         curl_easy_cleanup(curl);
         curl_global_cleanup();
@@ -519,7 +560,10 @@ int main(int argc, char** argv) {
     }
 
     if (!opt.out_path.empty()) {
-        if (opt.include_headers) {
+        if (opt.head_only) {
+            // --head 没有正文, 上面已跳过创建 -o 文件
+        } else if (opt.include_headers) {
+            // 正文已在临时文件里; 现在按 "头 + 正文" 顺序写最终文件, 分块拷贝不进内存
             std::ofstream out(opt.out_path, std::ios::binary | std::ios::trunc);
             if (!out) {
                 std::cerr << "[错误] 无法写入: " << opt.out_path << "\n";
@@ -527,10 +571,24 @@ int main(int argc, char** argv) {
             } else {
                 out.write(header_sink.all.data(),
                           static_cast<std::streamsize>(header_sink.all.size()));
-                out.write(body.data(), static_cast<std::streamsize>(body.size()));
+                std::ifstream in(body_file_path, std::ios::binary);
+                if (!in) {
+                    std::cerr << "[错误] 无法读取临时正文: " << body_file_path << "\n";
+                    rc = CURLE_WRITE_ERROR;
+                } else {
+                    char buf[64 * 1024];
+                    while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
+                        out.write(buf, static_cast<std::streamsize>(in.gcount()));
+                        if (!out) {
+                            rc = CURLE_WRITE_ERROR;
+                            break;
+                        }
+                    }
+                }
             }
+            std::remove(body_file_path.c_str());
         }
-        // 其余情况已在回调里流式写入
+        // 普通 -o 已在回调里流式写入
     } else {
         const std::string& payload = opt.include_headers ? header_sink.all : body;
 #ifdef _WIN32

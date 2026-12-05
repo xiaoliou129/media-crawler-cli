@@ -108,7 +108,7 @@ def _bundle_dir() -> Path:
 APP_DIR = _app_dir()
 BUNDLE_DIR = _bundle_dir()
 CONFIG_FILE = APP_DIR / "crawler_tool_config.json"
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 DEFAULT_CONFIG = {"ffmpeg": "", "ffprobe": "", "ffplay": ""}
 DEBUG = False
 
@@ -212,7 +212,8 @@ def save_config(cfg: dict[str, str]) -> None:
 
 def resolve_bin(name: str, cfg: dict[str, str] | None = None) -> str | None:
     """按 手动配置 -> 程序目录/bin -> 随包目录 -> 桌面 ffmpeg 文件夹 -> PATH 查找。"""
-    cfg = cfg or load_config()
+    if cfg is None:
+        cfg = load_config()
     explicit = cfg.get(name, "")
     if explicit and Path(explicit).exists():
         return str(Path(explicit))

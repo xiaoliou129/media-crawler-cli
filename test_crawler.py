@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ import CrawlerTool as ct  # noqa: E402
 import crawler.cli as cli_mod  # noqa: E402
 import crawler.core as core_mod  # noqa: E402
 import crawler.cookies as ck_mod  # noqa: E402
+import crawler.dns as dns_mod  # noqa: E402
 import crawler.douyin as dy_mod  # noqa: E402
 import crawler.downloader as dl_mod  # noqa: E402
 import crawler.images as img_mod  # noqa: E402
@@ -353,6 +355,7 @@ class TestVideoDownloadUrls(unittest.TestCase):
 
         with mock.patch.object(media_mod, "run_command", fake_run), \
                 mock.patch.object(media_mod, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(media_mod, "_fetch_media_to_temp", lambda *a, **k: None), \
                 mock.patch.object(core_mod, "log", lambda msg: None):
             return ct.video_download_urls(urls, ct.DownloadOptions(out_dir=self.out), **kwargs)
 
@@ -375,6 +378,31 @@ class TestVideoDownloadUrls(unittest.TestCase):
         self.assertIn("libmp3lame", cmd)
         self.assertTrue(cmd[-1].endswith("a.mp3"))
 
+    def test_ffmpeg_dns_failure_falls_back_to_http(self):
+        tmp_media = self.out / "part.bin"
+        tmp_media.write_bytes(b"x")
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, capture=False):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1 if len(calls) == 1 else 0)
+
+        with mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(media_mod, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(media_mod, "_fetch_media_to_temp", lambda *a, **k: tmp_media), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            ok = ct.video_download_urls(
+                ["https://x/a.mp4"],
+                ct.DownloadOptions(out_dir=self.out, headers={"Referer": "https://x/"}),
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("https://x/a.mp4", calls[0])
+        self.assertIn("-headers", calls[0])
+        self.assertIn(str(tmp_media), calls[1])
+        self.assertNotIn("-headers", calls[1])
+        self.assertFalse(tmp_media.exists())
+
     def test_ytdlp_cookie_retry_rebuilds_command(self):
         with mock.patch.object(media_mod, "_browser_available", lambda b: True), \
                 mock.patch.object(media_mod, "_browser_running", lambda b: False):
@@ -384,6 +412,70 @@ class TestVideoDownloadUrls(unittest.TestCase):
         first, second = self.cmds
         # 重试命令 = 原命令去掉 URL + cookie 参数 + 原 URL, 不靠切片猜位置
         self.assertEqual(second, first[:-1] + ["--cookies-from-browser", "edge", "https://x/v"])
+
+
+# ============================ DNS over HTTPS 回退 ============================
+class TestDnsFallback(unittest.TestCase):
+    def test_is_direct_http_media(self):
+        self.assertTrue(media_mod._is_direct_http_media("https://x/a.mp4"))
+        self.assertFalse(media_mod._is_direct_http_media("https://x/a.m3u8"))
+        self.assertFalse(media_mod._is_direct_http_media("ftp://x/a.mp4"))
+
+    def test_resolve_uses_doh_and_cache(self):
+        dns_mod._cache.clear()
+        calls: list[str] = []
+
+        class Resp:
+            status_code = 200
+
+            def json(self):
+                return {"Answer": [{"type": 5, "data": "cdn.example."}, {"type": 1, "data": "1.2.3.4"}]}
+
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            return Resp()
+
+        with mock.patch.object(dns_mod.requests, "get", fake_get):
+            self.assertEqual(dns_mod.resolve("doh-test.example"), "1.2.3.4")
+            self.assertEqual(dns_mod.resolve("doh-test.example"), "1.2.3.4")
+        self.assertEqual(len(calls), 1)
+
+    def test_doh_getaddrinfo_restores_socket(self):
+        before = socket.getaddrinfo
+        with dns_mod.doh_getaddrinfo():
+            self.assertIsNot(socket.getaddrinfo, before)
+        self.assertIs(socket.getaddrinfo, before)
+
+    def test_fetch_media_rejects_html_and_cleans_temp(self):
+        class Resp:
+            status_code = 200
+            headers = {"content-type": "text/html; charset=utf-8"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def iter_content(self, chunk_size):
+                return iter([b"<html></html>"])
+
+        class Sess:
+            headers: dict[str, str] = {}
+
+            def get(self, *args, **kwargs):
+                return Resp()
+
+            def close(self):
+                pass
+
+        opts = mock.Mock(cookie_file=None, timeout=10)
+        opts.session.return_value = Sess()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(
+                media_mod._fetch_media_to_temp("https://x/a.mp4", Path(tmp), opts)
+            )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 # ============================ 音乐下载 ============================

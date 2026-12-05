@@ -1,7 +1,12 @@
-"""调用 stealth/tls_client.exe 的 Python 封装。
+"""请求封装: 优先用 curl_cffi 模拟真实 Chrome 指纹, 回退到 tls_client.exe。
 
-只依赖标准库; 需要先运行 build.bat 生成 tls_client.exe。
-运行 exe 时会把 msys2 的 bin 目录临时加进 PATH, 因为 exe 是动态链接的。
+- `curl_cffi` 使用 BoringSSL, 能发出与 Chrome 一致的 GREASE、扩展顺序和
+  HTTP/2 设置, JA3/JA4 基本就是 Chrome 本尊, 适合过主流站点的 TLS 风控。
+- `tls_client.exe` 是 msys2 g++ 编译的独立客户端, 不依赖第三方 Python 包,
+  但 OpenSSL 发不了 GREASE, 指纹只能"接近" Chrome。
+
+默认 `backend="auto"`: 装了 curl_cffi 就用它, 否则用 exe。
+也可以用 `backend="exe"` / `backend="curl_cffi"` 强制指定。
 """
 
 from __future__ import annotations
@@ -25,6 +30,14 @@ __all__ = [
 
 _MSYS_BIN = Path(r"C:\msys64\ucrt64\bin")
 _DEFAULT_EXE = Path(__file__).resolve().with_name("tls_client.exe")
+
+# curl_cffi 的 "chrome" 会解析成最新版 (146), 部分站点 (如 B 站) 会因此返回风控灰页;
+# 固定用 chrome136 更稳, 实测 B 站返回完整首页。
+_IMPERSONATE = {
+    "chrome": "chrome136",
+    "firefox": "firefox135",
+    "safari": "safari184",
+}
 
 
 class TlsClientError(RuntimeError):
@@ -83,7 +96,7 @@ def _env() -> dict[str, str]:
     return env
 
 
-def available() -> bool:
+def _exe_available() -> bool:
     """tls_client.exe 是否存在且能启动。"""
     exe = exe_path()
     if not exe.is_file():
@@ -95,6 +108,15 @@ def available() -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0
+
+
+def available(backend: str = "auto") -> bool:
+    """指定后端是否可用。auto 表示 exe 或 curl_cffi 任一可用。"""
+    if backend == "curl_cffi":
+        return curl_cffi_available()
+    if backend == "exe":
+        return _exe_available()
+    return curl_cffi_available() or _exe_available()
 
 
 def format_cookies(cookies: Mapping[str, str]) -> str:
@@ -132,7 +154,121 @@ def _parse_meta(raw: str) -> dict[str, str]:
     return meta
 
 
-def _run(
+def _curl_cffi_requests():
+    """返回 curl_cffi.requests 模块, 没装则返回 None。"""
+    try:
+        from curl_cffi import requests as creq
+    except ImportError:
+        return None
+    return creq
+
+
+def curl_cffi_available() -> bool:
+    return _curl_cffi_requests() is not None
+
+
+def _pick_backend(backend: str) -> str:
+    if backend == "auto":
+        return "curl_cffi" if curl_cffi_available() else "exe"
+    if backend not in ("exe", "curl_cffi"):
+        raise ValueError(f"未知 backend: {backend} (可选 auto/exe/curl_cffi)")
+    return backend
+
+
+def _http_version_name(value) -> str:
+    return {2: "http/1.1", 3: "h2", 30: "h3"}.get(value, str(value) if value else "")
+
+
+def _run_curl_cffi(
+    url: str,
+    *,
+    out_path: Path | None,
+    headers: Mapping[str, str] | None,
+    ua: str | None,
+    referer: str | None,
+    cookie: str | None,
+    data: str | None,
+    timeout: float,
+    retries: int,
+    profile: str,
+    proxy: str | None,
+    insecure: bool,
+    impersonate: str | None = None,
+) -> Response:
+    creq = _curl_cffi_requests()
+    if creq is None:
+        raise TlsClientError("curl_cffi 未安装, 请 pip install curl_cffi 或改用 backend='exe'")
+
+    if not impersonate:
+        impersonate = _IMPERSONATE.get(profile, "chrome136")
+    req_headers = dict(headers or {})
+    if ua:
+        req_headers.setdefault("User-Agent", ua)
+    if referer:
+        req_headers.setdefault("Referer", referer)
+    if cookie:
+        req_headers.setdefault("Cookie", cookie)
+    method = "POST" if data is not None else "GET"
+
+    kwargs = {
+        "impersonate": impersonate,
+        "timeout": timeout,
+        "verify": not insecure,
+        "allow_redirects": True,
+    }
+    if proxy:
+        kwargs["proxies"] = {"http": proxy, "https": proxy}
+
+    written = 0
+    body = b""
+    resp = None
+    last_exc: Exception | None = None
+    for attempt in range(int(retries) + 1):
+        try:
+            if out_path is None:
+                resp = creq.request(method, url, headers=req_headers or None, data=data, **kwargs)
+                body = resp.content or b""
+            else:
+                resp = creq.request(
+                    method, url, headers=req_headers or None, data=data, stream=True, **kwargs
+                )
+                with open(out_path, "wb") as fh:
+                    for chunk in resp.iter_content(65536):
+                        if chunk:
+                            fh.write(chunk)
+                            written += len(chunk)
+            break
+        except Exception as exc:  # curl_cffi 的异常类型随版本变化, 统一包装
+            last_exc = exc
+            if attempt >= int(retries):
+                raise TlsClientError(f"curl_cffi 请求失败: {exc}") from exc
+
+    if resp is None:
+        raise TlsClientError(f"curl_cffi 请求失败: {last_exc}")
+
+    headers_map = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+    http_version = getattr(resp, "http_version", None)
+    size = written if out_path is not None else len(body)
+    meta = {
+        "status": str(resp.status_code),
+        "url": str(getattr(resp, "url", "") or url),
+        "content_type": headers_map.get("content-type", ""),
+        "http_version": _http_version_name(http_version),
+        "tls": "curl_cffi",
+        "cipher": "",
+        "alpn": {3: "h2", 30: "h3"}.get(http_version, ""),
+        "bytes": str(size),
+    }
+    return Response(
+        status=int(resp.status_code),
+        headers=headers_map,
+        body=body,
+        url=meta["url"],
+        meta=meta,
+    )
+
+
+def _run_exe(
     url: str,
     *,
     out_path: Path | None = None,
@@ -200,10 +336,11 @@ def _run(
         cmd.append(url)
 
         try:
+            # --retry 会让 exe 最多跑 (retries + 1) 轮, 每轮都可能用满 timeout
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
-                timeout=timeout + 15,
+                timeout=timeout * (int(retries) + 1) + 15,
                 env=_env(),
             )
         except subprocess.TimeoutExpired as exc:
@@ -237,9 +374,11 @@ def _run(
         )
 
 
-def fetch(
+def _run(
     url: str,
     *,
+    backend: str = "auto",
+    out_path: Path | None = None,
     headers: Mapping[str, str] | None = None,
     ua: str | None = None,
     referer: str | None = None,
@@ -253,11 +392,33 @@ def fetch(
     proxy: str | None = None,
     insecure: bool = False,
     no_compress: bool = False,
+    impersonate: str | None = None,
 ) -> Response:
-    """请求 URL 并把正文读进内存。HTTP >= 400 不抛异常, 看 ``Response.status``。"""
-    return _run(
+    chosen = _pick_backend(backend)
+    if chosen == "curl_cffi":
+        try:
+            return _run_curl_cffi(
+                url,
+                out_path=out_path,
+                headers=headers,
+                ua=ua,
+                referer=referer,
+                cookie=cookie,
+                data=data,
+                timeout=timeout,
+                retries=retries,
+                profile=profile,
+                proxy=proxy,
+                insecure=insecure,
+                impersonate=impersonate,
+            )
+        except TlsClientError:
+            # auto 模式下 curl_cffi 失败 (如版本不匹配/网络异常) 再试独立 exe
+            if backend != "auto" or not _exe_available():
+                raise
+    return _run_exe(
         url,
-        out_path=None,
+        out_path=out_path,
         headers=headers,
         ua=ua,
         referer=referer,
@@ -274,8 +435,50 @@ def fetch(
     )
 
 
+def fetch(
+    url: str,
+    *,
+    backend: str = "auto",
+    headers: Mapping[str, str] | None = None,
+    ua: str | None = None,
+    referer: str | None = None,
+    cookie: str | None = None,
+    data: str | None = None,
+    timeout: float = 30,
+    connect_timeout: float | None = None,
+    retries: int = 0,
+    profile: str = "chrome",
+    http1: bool = False,
+    proxy: str | None = None,
+    insecure: bool = False,
+    no_compress: bool = False,
+    impersonate: str | None = None,
+) -> Response:
+    """请求 URL 并把正文读进内存。HTTP >= 400 不抛异常, 看 ``Response.status``。"""
+    return _run(
+        url,
+        backend=backend,
+        out_path=None,
+        headers=headers,
+        ua=ua,
+        referer=referer,
+        cookie=cookie,
+        data=data,
+        timeout=timeout,
+        connect_timeout=connect_timeout,
+        retries=retries,
+        profile=profile,
+        http1=http1,
+        proxy=proxy,
+        insecure=insecure,
+        no_compress=no_compress,
+        impersonate=impersonate,
+    )
+
+
 def download(url: str, path: str | Path, **kwargs) -> Response:
     """把响应正文直接流式写入 path (适合图片/视频等大文件)。"""
-    out_path = Path(path).expanduser()
+    # 转成绝对路径, 避免以后给 _run 加 cwd 时相对路径落到错误位置
+    out_path = Path(path).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     return _run(url, out_path=out_path, **kwargs)

@@ -9,6 +9,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
 
 from . import core
 from .core import (
@@ -26,7 +29,7 @@ from .core import (
     run_command,
     safe_name,
 )
-from .cookies import normalize_cookie_file
+from .cookies import load_cookie_dict, normalize_cookie_file
 from .downloader import _rate_text, _warn_preview_clips
 from .web import _browser_available, _browser_running
 
@@ -50,6 +53,122 @@ __all__ = [
     "ytdlp_command",
     "ensure_ytdlp",
 ]
+
+
+def _is_direct_http_media(url: str) -> bool:
+    """是否是可直接用 HTTP 客户端下载的媒体地址 (排除 m3u8 等播放列表)。"""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return not parsed.path.lower().endswith((".m3u8", ".m3u"))
+
+
+def _ffmpeg_media_command(
+    ffmpeg: str,
+    opts: DownloadOptions,
+    hdr_str: str | None,
+    input_arg: str,
+    output: Path,
+    *,
+    with_headers: bool,
+    audio_only: bool,
+    audio_format: str,
+    codec: str,
+    crf: int,
+    width: int | None,
+    height: int | None,
+    aac_adtstoasc: bool,
+) -> list[str]:
+    """拼出 ffmpeg 下载/转码命令; input_arg 可以是 URL 或本地临时文件。"""
+    cmd = [ffmpeg, "-y"]
+    if opts.ffmpeg_quiet:
+        cmd += ["-nostats", "-hide_banner"]
+    if with_headers and hdr_str:
+        cmd += ["-headers", hdr_str]
+    cmd += ["-i", input_arg]
+    if audio_only:
+        audio_codec = {
+            "mp3": "libmp3lame",
+            "m4a": "aac",
+            "wav": "pcm_s16le",
+            "flac": "flac",
+        }[audio_format]
+        cmd += ["-vn", "-c:a", audio_codec]
+        if audio_format == "mp3":
+            cmd += ["-q:a", "2"]
+    elif codec == "copy":
+        cmd += ["-c", "copy", "-movflags", "+faststart"]
+        if aac_adtstoasc:
+            cmd += ["-bsf:a", "aac_adtstoasc"]
+    else:
+        cmd += ["-c:v", codec, "-crf", str(crf), "-preset", "veryfast", "-c:a", "aac"]
+    if not audio_only:
+        if width and height:
+            cmd += ["-vf", f"scale={width}:{height}"]
+        elif width:
+            cmd += ["-vf", f"scale={width}:-2"]
+        elif height:
+            cmd += ["-vf", f"scale=-2:{height}"]
+    cmd += [str(output)]
+    return cmd
+
+
+def _fetch_media_to_temp(
+    url: str, out_dir: Path, opts: DownloadOptions
+) -> Path | None:
+    """用 requests + DoH 解析把媒体下到临时文件; 失败返回 None。
+
+    ffmpeg 使用自己的 DNS 解析, 无法继承 Python 侧的 DoH 补丁, 所以系统 DNS
+    解析不了 CDN 域名时先由 Python 下载, 再把本地文件交给 ffmpeg。
+    """
+    from .dns import doh_getaddrinfo
+
+    fd, name = tempfile.mkstemp(prefix=".crawler_media_", suffix=".bin", dir=str(out_dir))
+    os.close(fd)
+    dest = Path(name)
+    session = opts.session()
+    if opts.cookie_file:
+        cookie_dict = load_cookie_dict(opts.cookie_file)
+        if cookie_dict:
+            session.headers["Cookie"] = "; ".join(
+                f"{key}={value}" for key, value in cookie_dict.items()
+            )
+    done = False
+    try:
+        with doh_getaddrinfo():
+            with session.get(
+                url, stream=True, timeout=opts.timeout, allow_redirects=True
+            ) as resp:
+                if resp.status_code >= 400:
+                    log(f"[提示] HTTP 下载失败 (status={resp.status_code})。")
+                    return None
+                content_type = (
+                    (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                )
+                if content_type.startswith(("text/", "application/json", "application/xml")):
+                    log(f"[提示] 返回内容不是媒体 (Content-Type: {content_type})。")
+                    return None
+                with dest.open("wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=256 * 1024):
+                        if chunk:
+                            fh.write(chunk)
+        size = dest.stat().st_size
+        if size <= 0:
+            log("[提示] HTTP 下载内容为空。")
+            return None
+        log(f"[下载] HTTP 回退完成 ({human_size(size)})。")
+        done = True
+        return dest
+    except requests.RequestException as exc:
+        log(f"[提示] HTTP 下载失败: {exc}")
+        return None
+    finally:
+        session.close()
+        if not done:
+            dest.unlink(missing_ok=True)
 
 
 # ============================ 命令: video ============================
@@ -158,36 +277,38 @@ def video_download_urls(
             if audio_only:
                 ext = audio_format
             output = out_dir / f"{out_name}.{ext}"
-            base_cmd = [ffmpeg, "-y"]
-            if opts.ffmpeg_quiet:
-                base_cmd += ["-nostats", "-hide_banner"]
-            if hdr_str:
-                base_cmd += ["-headers", hdr_str]
-            base_cmd += ["-i", url]
-            if audio_only:
-                codec = {"mp3": "libmp3lame", "m4a": "aac", "wav": "pcm_s16le", "flac": "flac"}[
-                    audio_format
-                ]
-                base_cmd += ["-vn", "-c:a", codec]
-                if audio_format == "mp3":
-                    base_cmd += ["-q:a", "2"]
-            elif codec == "copy":
-                base_cmd += ["-c", "copy", "-movflags", "+faststart"]
-                if aac_adtstoasc:
-                    base_cmd += ["-bsf:a", "aac_adtstoasc"]
-            else:
-                base_cmd += ["-c:v", codec, "-crf", str(crf), "-preset", "veryfast", "-c:a", "aac"]
-            if not audio_only:
-                if width and height:
-                    base_cmd += ["-vf", f"scale={width}:{height}"]
-                elif width:
-                    base_cmd += ["-vf", f"scale={width}:-2"]
-                elif height:
-                    base_cmd += ["-vf", f"scale=-2:{height}"]
-            base_cmd += [str(output)]
-            cmd = base_cmd
+
+            def build(input_arg: str, with_headers: bool = True) -> list[str]:
+                return _ffmpeg_media_command(
+                    ffmpeg,
+                    opts,
+                    hdr_str,
+                    input_arg,
+                    output,
+                    with_headers=with_headers,
+                    audio_only=audio_only,
+                    audio_format=audio_format,
+                    codec=codec,
+                    crf=crf,
+                    width=width,
+                    height=height,
+                    aac_adtstoasc=aac_adtstoasc,
+                )
+
+            cmd = build(url)
         log(f"\n[下载视频] {url}")
         result = run_command(cmd)
+
+        # ffmpeg 用自己的 DNS 解析, 无法使用 Python 的 DoH 补丁。
+        # 直连失败时改用 requests 下载到临时文件, 再让 ffmpeg 处理本地文件。
+        if result.returncode != 0 and method != "yt-dlp" and _is_direct_http_media(url):
+            log("[提示] ffmpeg 直连失败, 改用 HTTP 客户端 (DoH 解析) 下载后转码 ...")
+            temp_file = _fetch_media_to_temp(url, out_dir, opts)
+            if temp_file is not None:
+                try:
+                    result = run_command(build(str(temp_file), with_headers=False))
+                finally:
+                    temp_file.unlink(missing_ok=True)
 
         # 站点要求 Cookie 时 (如抖音), 自动尝试从本机浏览器读取
         if result.returncode != 0 and method == "yt-dlp" and not opts.cookies_from_browser and not opts.cookie_file:

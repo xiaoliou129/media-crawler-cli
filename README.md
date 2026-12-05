@@ -104,6 +104,21 @@ python CrawlerTool.py config --ffmpeg "C:\path\to\ffmpeg.exe" --ffprobe "C:\path
 python CrawlerTool.py config
 ```
 
+## 下载失败自动回退
+
+部分网络环境下系统 DNS 解析不了抖音 CDN（如 `*.douyinvod.com`、`*.ydycdn.cn`），ffmpeg 会报 `Failed to resolve hostname`。工具会自动改为：
+
+1. 用 DNS over HTTPS 解析域名（默认 `223.5.5.5`，备用 `1.12.12.12` / `8.8.8.8` / `1.1.1.1`）；
+2. 用 HTTP 客户端流式下载到临时文件；
+3. 再交给 ffmpeg 转码，完成后删除临时文件。
+
+只影响当前进程，不修改系统 hosts 或 DNS 设置。触发时日志会出现：
+
+```text
+[提示] ffmpeg 直连失败, 改用 HTTP 客户端 (DoH 解析) 下载后转码 ...
+[下载] HTTP 回退完成 (31.0 MB)。
+```
+
 ## 快速开始
 
 ```bash
@@ -161,6 +176,7 @@ python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-fil
 - 主页批量用无头 Edge 渲染，会自动注入 Cookie 并滚动加载，不弹窗、不占用鼠标；`--douyin-limit` 控制数量，`--videos-only` / `--audio-only` 可跳过图文作品。
 - 主页作品超过 8 个时自动开启多线程并行下载（默认 4 个，`--douyin-workers N` 可调，`0` 为串行）。
 - 单个作品失败不会中断整批，最后会汇总成功数量。
+- 视频下载时若系统 DNS 解析不了 CDN，会自动走 DoH + HTTP 回退（见「下载失败自动回退」）。
 
 ## 常用参数
 
