@@ -20,6 +20,7 @@ __all__ = [
     "MODES",
     "backend_name",
     "available",
+    "browser_class",
     "download",
     "format_cookies",
     "get",
@@ -117,6 +118,22 @@ def format_cookies(cookies: Mapping[str, str] | None) -> str | None:
     try:
         return "; ".join(f"{name}={value}" for name, value in cookies.items() if name)
     except AttributeError:
+        return None
+
+
+def browser_class():
+    """加载 stealth.browser.Browser; 不可用时返回 None。"""
+    folder = _stealth_dir()
+    if folder is None:
+        return None
+    root = str(folder.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        from stealth.browser import Browser  # type: ignore[import-not-found]
+
+        return Browser
+    except Exception:  # noqa: BLE001
         return None
 
 

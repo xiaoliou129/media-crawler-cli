@@ -42,6 +42,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -78,6 +79,7 @@ struct Profile {
     const char* ua;
     const char* accept;
     const char* language;
+    bool chromium;  // 只有 Chromium 系才发 sec-ch-ua*
 };
 
 const Profile kChrome = {
@@ -94,6 +96,7 @@ const Profile kChrome = {
     "text/html,application/xhtml+xml,application/xml;q=0.9,"
     "image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
     "zh-CN,zh;q=0.9,en;q=0.8",
+    true,
 };
 
 const Profile kFirefox = {
@@ -110,6 +113,7 @@ const Profile kFirefox = {
     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
     "image/webp,image/png,image/svg+xml,*/*;q=0.8",
     "zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2",
+    false,
 };
 
 const Profile kSafari = {
@@ -126,13 +130,17 @@ const Profile kSafari = {
     "(KHTML, like Gecko) Version/18.5 Safari/605.1.15",
     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "zh-CN,zh;q=0.9",
+    false,
 };
 
-const Profile* profile_by_name(const std::string& name) {
+const Profile* profile_by_name(const std::string& name, bool* known) {
+    *known = true;
+    if (name == "chrome") return &kChrome;
     if (name == "firefox") return &kFirefox;
     if (name == "safari") return &kSafari;
     if (name == "none") return nullptr;
-    return &kChrome;
+    *known = false;
+    return nullptr;
 }
 
 struct Options {
@@ -154,6 +162,7 @@ struct Options {
     bool quiet = false;
     bool no_compress = false;
     bool head_only = false;
+    bool has_data = false;
     long timeout = 30;
     long connect_timeout = 0;
     long retries = 0;
@@ -188,6 +197,7 @@ TlsInfo read_tls_info(CURL* curl) {
 struct BodySink {
     std::string* buffer = nullptr;
     std::ofstream* file = nullptr;
+    std::string* file_path = nullptr;  // 供重定向时清空并重开
     long long written = 0;
 };
 
@@ -196,7 +206,22 @@ struct HeaderSink {
     std::string last;  // 最后一个响应块
     CURL* curl = nullptr;
     TlsInfo tls;       // 最后收到的响应块所在连接的 TLS 信息
+    BodySink* body = nullptr;
+    int responses = 0;
 };
+
+// 重定向会依次收到多个响应, 正文只保留最终那个; 否则 -i 会把中间响应体也拼进去。
+void reset_body(BodySink* sink) {
+    if (sink == nullptr) return;
+    sink->written = 0;
+    if (sink->file != nullptr && sink->file->is_open() && sink->file_path != nullptr) {
+        sink->file->close();
+        sink->file->clear();  // close 失败会置 failbit, 重开前要清除
+        sink->file->open(*sink->file_path, std::ios::binary | std::ios::trunc);
+    } else if (sink->buffer != nullptr) {
+        sink->buffer->clear();
+    }
+}
 
 size_t body_cb(char* data, size_t size, size_t nmemb, void* userp) {
     auto* sink = static_cast<BodySink*>(userp);
@@ -216,6 +241,8 @@ size_t header_cb(char* data, size_t size, size_t nmemb, void* userp) {
     const size_t len = size * nmemb;
     std::string line(data, len);
     if (line.rfind("HTTP/", 0) == 0) {
+        if (sink->responses > 0) reset_body(sink->body);  // 丢弃上一个响应的正文
+        ++sink->responses;
         sink->last.clear();  // 新响应开始 (含重定向)
         if (sink->curl != nullptr) {
             // 此刻连接活跃, 才能拿到当前连接的 SSL* (传输结束后 curl 可能已释放)。
@@ -305,6 +332,18 @@ void write_meta(const std::string& path, long status, const std::string& url,
 
 }  // namespace
 
+bool iequals(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char x = a[i];
+        char y = b[i];
+        if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
     Options opt;
 
@@ -338,6 +377,7 @@ int main(int argc, char** argv) {
             opt.cookie = next("--cookie");
         } else if (arg == "--data") {
             opt.data = next("--data");
+            opt.has_data = true;
         } else if (arg == "--profile") {
             opt.profile = next("--profile");
         } else if (arg == "--http1" || arg == "--http1.1") {
@@ -384,13 +424,22 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    const Profile* prof = profile_by_name(opt.profile);
+    bool known_profile = true;
+    const Profile* prof = profile_by_name(opt.profile, &known_profile);
+    if (!known_profile) {
+        std::cerr << "[错误] 未知 --profile: " << opt.profile
+                  << " (可选: chrome/firefox/safari/none)\n";
+        curl_easy_cleanup(curl);
+        curl_global_cleanup();
+        return 2;
+    }
     std::string body;
     HeaderSink header_sink;
     header_sink.curl = curl;
     std::ofstream out_file;
     std::string body_file_path;  // 正文实际写入的路径 (-i -o 时是临时文件)
     BodySink sink;
+    header_sink.body = &sink;
 
     if (!opt.out_path.empty() && !opt.head_only) {
         // --head 没有正文, 不创建 -o 文件。
@@ -404,6 +453,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         sink.file = &out_file;
+        sink.file_path = &body_file_path;
     } else {
         sink.buffer = &body;
     }
@@ -449,35 +499,68 @@ int main(int argc, char** argv) {
         curl_easy_setopt(curl, CURLOPT_SSL_EC_CURVES, prof->curves);
         if (opt.ua.empty()) opt.ua = prof->ua;
     }
-    if (!opt.ua.empty()) curl_easy_setopt(curl, CURLOPT_USERAGENT, opt.ua.c_str());
     if (!opt.proxy.empty()) curl_easy_setopt(curl, CURLOPT_PROXY, opt.proxy.c_str());
-    if (!opt.data.empty()) {
+    if (opt.has_data) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, opt.data.c_str());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(opt.data.size()));
     }
 
-    struct curl_slist* hdrs = nullptr;
+    std::vector<std::pair<std::string, std::string>> header_list;
+    auto set_header = [&header_list](const std::string& key, const std::string& value) {
+        for (auto& item : header_list) {
+            if (iequals(item.first, key)) {
+                item.second = value;  // 同名覆盖, 避免重复发送
+                return;
+            }
+        }
+        header_list.emplace_back(key, value);
+    };
     if (prof != nullptr) {
-        hdrs = curl_slist_append(hdrs, (std::string("Accept: ") + prof->accept).c_str());
-        hdrs = curl_slist_append(hdrs, (std::string("Accept-Language: ") + prof->language).c_str());
-        hdrs = curl_slist_append(hdrs, "Upgrade-Insecure-Requests: 1");
-        hdrs = curl_slist_append(hdrs, "Sec-Fetch-Dest: document");
-        hdrs = curl_slist_append(hdrs, "Sec-Fetch-Mode: navigate");
-        hdrs = curl_slist_append(hdrs, "Sec-Fetch-Site: none");
-        hdrs = curl_slist_append(hdrs, "Sec-Fetch-User: ?1");
-        hdrs = curl_slist_append(hdrs,
-            "sec-ch-ua: \"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\", "
-            "\"Google Chrome\";v=\"140\"");
-        hdrs = curl_slist_append(hdrs, "sec-ch-ua-mobile: ?0");
-        hdrs = curl_slist_append(hdrs, "sec-ch-ua-platform: \"Windows\"");
+        set_header("Accept", prof->accept);
+        set_header("Accept-Language", prof->language);
+        set_header("Upgrade-Insecure-Requests", "1");
+        set_header("Sec-Fetch-Dest", "document");
+        set_header("Sec-Fetch-Mode", "navigate");
+        set_header("Sec-Fetch-Site", "none");
+        set_header("Sec-Fetch-User", "?1");
+        if (prof->chromium) {
+            // 只有 Chromium 系才发 sec-ch-ua*, Firefox/Safari 发了反而露馅
+            set_header("sec-ch-ua",
+                       "\"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\", "
+                       "\"Google Chrome\";v=\"140\"");
+            set_header("sec-ch-ua-mobile", "?0");
+            set_header("sec-ch-ua-platform", "\"Windows\"");
+        }
     }
-    if (!opt.referer.empty())
-        hdrs = curl_slist_append(hdrs, (std::string("Referer: ") + opt.referer).c_str());
-    if (!opt.cookie.empty())
-        hdrs = curl_slist_append(hdrs, (std::string("Cookie: ") + opt.cookie).c_str());
-    for (const auto& h : opt.extra_headers) hdrs = curl_slist_append(hdrs, h.c_str());
+    if (!opt.referer.empty()) set_header("Referer", opt.referer);
+    if (!opt.cookie.empty()) set_header("Cookie", opt.cookie);
+    if (!opt.ua.empty()) set_header("User-Agent", opt.ua);
+
+    std::vector<std::string> raw_headers;  // 没有冒号的 -H 原样发送
+    for (const auto& h : opt.extra_headers) {
+        const auto pos = h.find(':');
+        if (pos == std::string::npos) {
+            raw_headers.push_back(h);
+            continue;
+        }
+        std::string key = h.substr(0, pos);
+        std::string value = h.substr(pos + 1);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+        const auto first = value.find_first_not_of(" \t");
+        value = first == std::string::npos ? std::string() : value.substr(first);
+        set_header(key, value);
+    }
+
+    struct curl_slist* hdrs = nullptr;
+    bool has_ua = false;
+    for (const auto& item : header_list) {
+        if (iequals(item.first, "User-Agent")) has_ua = true;
+        hdrs = curl_slist_append(hdrs, (item.first + ": " + item.second).c_str());
+    }
+    for (const auto& raw : raw_headers) hdrs = curl_slist_append(hdrs, raw.c_str());
     if (hdrs != nullptr) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    if (!has_ua) curl_easy_setopt(curl, CURLOPT_USERAGENT, "");  // 不要 libcurl 默认 UA
 
     CURLcode rc = CURLE_OK;
     long status = 0;
@@ -569,8 +652,8 @@ int main(int argc, char** argv) {
                 std::cerr << "[错误] 无法写入: " << opt.out_path << "\n";
                 rc = CURLE_WRITE_ERROR;
             } else {
-                out.write(header_sink.all.data(),
-                          static_cast<std::streamsize>(header_sink.all.size()));
+                out.write(header_sink.last.data(),
+                          static_cast<std::streamsize>(header_sink.last.size()));
                 std::ifstream in(body_file_path, std::ios::binary);
                 if (!in) {
                     std::cerr << "[错误] 无法读取临时正文: " << body_file_path << "\n";
@@ -590,7 +673,7 @@ int main(int argc, char** argv) {
         }
         // 普通 -o 已在回调里流式写入
     } else {
-        const std::string& payload = opt.include_headers ? header_sink.all : body;
+        const std::string& payload = opt.include_headers ? header_sink.last : body;
 #ifdef _WIN32
         _setmode(_fileno(stdout), _O_BINARY);
 #endif

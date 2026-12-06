@@ -193,6 +193,9 @@ __all__ = [
     "_wait_debug_target",
     "_DOUYIN_SCROLL_JS",
     "_stealth_script",
+    "_aweme_items_from_json",
+    "_douyin_user_videos_capture",
+    "_douyin_user_videos_dom",
     "douyin_user_videos_headless",
 ]
 
@@ -729,7 +732,7 @@ _DOUYIN_SCROLL_JS = """(() => {
 })()"""
 
 
-def douyin_user_videos_headless(
+def _douyin_user_videos_dom(
     sec_uid: str,
     *,
     limit: int = 0,
@@ -737,8 +740,10 @@ def douyin_user_videos_headless(
     cookie_file: str | None = None,
     cookie: str | None = None,
     stealth_js: bool = False,
+    headless: bool = True,
+    profile_dir: str | Path | None = None,
 ) -> list[dict[str, str]]:
-    """用无头 Edge + CDP 渲染并滚动抖音主页, 取出全部作品链接。
+    """用无头 Edge + CDP 渲染并滚动抖音主页, 从 DOM 里取作品链接 (兜底方案)。
 
     不弹窗口、不占用鼠标; 通过滚动触发懒加载, 直到数量稳定或达到 limit。
     需要 Cookie 才会加载完整列表 (未登录时抖音只返回首屏约 26 个)。
@@ -748,12 +753,11 @@ def douyin_user_videos_headless(
         log("[抖音] 未找到 Edge/Chrome, 无法用无头浏览器枚举主页。")
         return []
 
-    profile = Path(tempfile.mkdtemp(prefix="crawler_edge_"))
+    profile = Path(profile_dir) if profile_dir else Path(tempfile.mkdtemp(prefix="crawler_edge_"))
+    owned_profile = profile_dir is None
     port = _free_port()
     cmd = [
         browser,
-        "--headless=new",
-        "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
         "--remote-allow-origins=*",
@@ -762,6 +766,9 @@ def douyin_user_videos_headless(
         f"--remote-debugging-port={port}",
         "about:blank",
     ]
+    if headless:
+        cmd.insert(1, "--headless=new")
+        cmd.insert(2, "--disable-gpu")
     log("[抖音] 正在用无头 Edge 渲染主页并滚动加载 (不占用鼠标) ...")
     proc = subprocess.Popen(
         cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -784,6 +791,7 @@ def douyin_user_videos_headless(
             cookie_file, domains=("douyin", "snssdk", "bytedance")
         )
         cookies.update(_parse_cookie_string(cookie))
+        cookies = _browser_cookies(cookies)
         if cookies:
             try:
                 cdp.call("Network.enable")
@@ -849,7 +857,8 @@ def douyin_user_videos_headless(
                 proc.kill()
             except Exception:  # noqa: BLE001
                 pass
-        shutil.rmtree(profile, ignore_errors=True)
+        if owned_profile:
+            shutil.rmtree(profile, ignore_errors=True)
 
     if len(html) < 5000:
         log("[抖音] 无头浏览器没有返回页面内容 (可能被风控)。")
@@ -858,5 +867,216 @@ def douyin_user_videos_headless(
     videos = _douyin_links_from_html(html, limit)
     log(f"[抖音] 滚动加载后共识别 {len(videos)} 个作品。")
     return videos
+
+
+def _aweme_items_from_json(text: str) -> list[dict[str, str]]:
+    """从 aweme/post 接口 JSON 里提取作品 ID 与标题 (容错)。"""
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return []
+    queue: list[object] = [data]
+    index = 0
+    items: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    while index < len(queue):
+        node = queue[index]
+        index += 1
+        if isinstance(node, list):
+            queue.extend(node)
+            continue
+        if not isinstance(node, dict):
+            continue
+        queue.extend(
+            value for value in node.values() if isinstance(value, (dict, list))
+        )
+        aweme_id = str(node.get("aweme_id") or "")
+        if aweme_id.isdigit() and len(aweme_id) >= 6 and aweme_id not in seen_ids:
+            seen_ids.add(aweme_id)
+            items.append(
+                {
+                    "aweme_id": aweme_id,
+                    "title": str(node.get("desc") or f"douyin_{aweme_id}"),
+                }
+            )
+    return items
+
+
+_BROWSER_DROP_PREFIXES = (
+    "bd_ticket",
+    "bd-ticket",
+    "_bd_ticket",
+    "__security",
+    "UIFID",
+    "__ac_",
+)
+_BROWSER_DROP_NAMES = {
+    "s_v_web_id",
+    "web_sign_token",
+    "d_ticket",
+    "fpk1",
+    "fpk2",
+    "n_mh",
+}
+
+
+def _browser_cookies(cookies: dict[str, str] | None) -> dict[str, str]:
+    """过滤会触发抖音验证码的过期“安全/设备”Cookie。
+
+    导出的 cookie 里 bd_ticket_guard_client_web_domain / _bd_ticket_crypt_cookie
+    等需要和浏览器 localStorage 里的 client key 配对; 无头环境没有这些 key,
+    带上它们会被判定为环境异常并跳安全验证。实测去掉后主页可正常渲染。
+    """
+    if not cookies:
+        return {}
+    return {
+        name: value
+        for name, value in cookies.items()
+        if name not in _BROWSER_DROP_NAMES
+        and not name.startswith(_BROWSER_DROP_PREFIXES)
+    }
+
+
+def _default_profile_dir() -> Path:
+    """浏览器持久化配置目录: 复用登录态, 验证一次后后续无头也能用。"""
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return Path(base) / "CrawlerTool" / "browser-profile"
+
+
+def _douyin_user_videos_capture(
+    sec_uid: str,
+    browser_cls,
+    *,
+    limit: int = 0,
+    wait: float = 30.0,
+    cookies: dict[str, str] | None = None,
+    stealth_js: bool = False,
+    headless: bool = True,
+    profile_dir: str | Path | None = None,
+) -> list[dict[str, str]]:
+    """用无头浏览器拦截 /aweme/post 接口, 直接从 JSON 收集作品。"""
+    found: dict[str, dict[str, str]] = {}
+    seen_requests: set[str] = set()
+    deadline = time.time() + max(10.0, wait)
+    with browser_cls(
+        headless=headless,
+        stealth_js=True if stealth_js else None,
+        logger=log,
+        profile_dir=profile_dir,
+    ) as page:
+        safe_cookies = _browser_cookies(cookies)
+        if safe_cookies:
+            count = page.set_cookies(safe_cookies, domain=".douyin.com")
+            log(f"[抖音] 已向无头浏览器注入 {count} 个 Cookie (已过滤安全类)。")
+        page.goto(
+            f"https://www.douyin.com/user/{sec_uid}",
+            timeout=min(40.0, max(15.0, wait)),
+        )
+        log("[抖音] 正在拦截主页作品列表接口 (aweme/post) ...")
+        stable = 0
+        blocked = ""
+        blocked_rounds = 0
+        while time.time() < deadline:
+            blocked = page.challenge() if hasattr(page, "challenge") else ""
+            if blocked and not found:
+                blocked_rounds += 1
+                if blocked_rounds >= 2:
+                    break
+            else:
+                blocked_rounds = 0
+            payloads = page.capture("/aweme/post", json_only=True, seen=seen_requests)
+            before = len(found)
+            for entry in payloads:
+                for item in _aweme_items_from_json(entry.get("text") or ""):
+                    found.setdefault(item["aweme_id"], item)
+            if limit and len(found) >= limit:
+                break
+            if len(found) == before:
+                stable += 1
+                if stable >= 4 and found:
+                    break
+            else:
+                stable = 0
+                log(f"[抖音] 接口已返回 {len(found)} 个作品, 继续滚动 ...")
+            page.scroll(1, delay=1.0)
+            time.sleep(0.4)
+
+        if blocked:
+            log(f"[抖音] 主页可能要求安全验证 ({blocked})。")
+            log("       建议加 --browser-visible 手动完成验证 (会自动保存在 --browser-profile 目录), 或稍后重试/更换 IP。")
+
+        if not found:
+            log("[抖音] 接口没有返回作品, 尝试从 DOM 解析 ...")
+            for item in _douyin_links_from_html(page.html(), limit):
+                found.setdefault(item["aweme_id"], item)
+
+    videos = list(found.values())
+    if limit:
+        videos = videos[:limit]
+    return videos
+
+
+def douyin_user_videos_headless(
+    sec_uid: str,
+    *,
+    limit: int = 0,
+    wait: float = 30.0,
+    cookie_file: str | None = None,
+    cookie: str | None = None,
+    stealth_js: bool = False,
+    headless: bool = True,
+    profile_dir: str | Path | None = None,
+) -> list[dict[str, str]]:
+    """用无头浏览器枚举抖音主页作品。
+
+    优先拦截页面自己的 ``aweme/post`` 接口, 直接拿结构化 JSON (速度快、不受
+    DOM 改版影响); 失败时回退到滚动 + DOM 解析。
+
+    ``profile_dir`` 会持久保存登录态/验证结果, 方便验证一次后长期复用。
+    """
+    if profile_dir is None:
+        profile_dir = _default_profile_dir()
+    cookies = load_cookie_dict(
+        cookie_file, domains=("douyin", "snssdk", "bytedance")
+    )
+    cookies.update(_parse_cookie_string(cookie))
+
+    browser_cls = None
+    if stealth_bridge.normalize_mode("auto") != "off":
+        browser_cls = stealth_bridge.browser_class()
+    if browser_cls is not None:
+        try:
+            videos = _douyin_user_videos_capture(
+                sec_uid,
+                browser_cls,
+                limit=limit,
+                wait=wait,
+                cookies=cookies,
+                stealth_js=stealth_js,
+                headless=headless,
+                profile_dir=profile_dir,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"[抖音] 接口拦截模式失败: {exc}")
+            videos = []
+        if videos:
+            log(f"[抖音] 无头浏览器共捕获 {len(videos)} 个作品。")
+            return videos
+        log("[抖音] 接口模式未取到作品, 回退 DOM 解析 ...")
+    else:
+        log("[抖音] stealth.browser 不可用, 使用内置 DOM 解析。")
+
+    return _douyin_user_videos_dom(
+        sec_uid,
+        limit=limit,
+        wait=wait,
+        cookie_file=cookie_file,
+        cookie=cookie,
+        stealth_js=stealth_js,
+        headless=headless,
+        profile_dir=profile_dir,
+    )
 
 

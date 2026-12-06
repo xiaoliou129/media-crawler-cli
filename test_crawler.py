@@ -1320,6 +1320,109 @@ class TestDouyinProfile(unittest.TestCase):
         self.assertEqual(info["title"], "原神二创")
 
 
+class TestAwemeJson(unittest.TestCase):
+    def test_extracts_ids_and_titles(self):
+        payload = json.dumps(
+            {
+                "aweme_list": [
+                    {"aweme_id": "7715036932287237414", "desc": "hi"},
+                    {"aweme_id": "123", "desc": "too short"},
+                ]
+            }
+        )
+        self.assertEqual(
+            ct._aweme_items_from_json(payload),
+            [{"aweme_id": "7715036932287237414", "title": "hi"}],
+        )
+
+    def test_nested_payload_and_dedupe(self):
+        payload = json.dumps(
+            {
+                "data": {
+                    "item_list": [
+                        {"aweme_id": "7715036932287237414", "desc": ""},
+                        {"aweme_id": "7715036932287237414", "desc": "dup"},
+                    ]
+                }
+            }
+        )
+        items = ct._aweme_items_from_json(payload)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["aweme_id"], "7715036932287237414")
+
+    def test_invalid_payload(self):
+        self.assertEqual(ct._aweme_items_from_json("not json"), [])
+        self.assertEqual(ct._aweme_items_from_json(""), [])
+
+
+class TestHeadlessCapture(unittest.TestCase):
+    class FakePage:
+        def __init__(self, payloads):
+            self.payloads = list(payloads)
+            self.scrolls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def set_cookies(self, cookies, domain=""):
+            return len(cookies)
+
+        def goto(self, url, timeout=30):
+            self.url = url
+
+        def capture(self, pattern, json_only=True, seen=None):
+            return self.payloads.pop(0) if self.payloads else []
+
+        def scroll(self, times=1, delay=1.0):
+            self.scrolls += 1
+
+        def html(self):
+            return ""
+
+    def test_capture_mode_collects_and_trims_limit(self):
+        page = self.FakePage(
+            [
+                [
+                    {
+                        "text": json.dumps(
+                            {
+                                "aweme_list": [
+                                    {"aweme_id": "7715036932287237414", "desc": "a"},
+                                    {"aweme_id": "7715036932287237415", "desc": "b"},
+                                ]
+                            }
+                        )
+                    }
+                ]
+            ]
+        )
+        with mock.patch.object(stealth_mod, "normalize_mode", lambda mode: "auto"), \
+                mock.patch.object(stealth_mod, "browser_class", lambda: (lambda **kw: page)), \
+                mock.patch.object(core_mod, "log", lambda msg: None), \
+                mock.patch.object(ct.time, "sleep", lambda *a, **kw: None):
+            videos = ct.douyin_user_videos_headless("SEC", limit=1)
+        self.assertEqual([v["aweme_id"] for v in videos], ["7715036932287237414"])
+
+    def test_capture_failure_falls_back_to_dom(self):
+        with mock.patch.object(stealth_mod, "normalize_mode", lambda mode: "auto"), \
+                mock.patch.object(
+                    stealth_mod,
+                    "browser_class",
+                    lambda: mock.Mock(side_effect=RuntimeError("no browser")),
+                ), \
+                mock.patch.object(
+                    dy_mod,
+                    "_douyin_user_videos_dom",
+                    lambda *a, **kw: [{"aweme_id": "1", "title": "t"}],
+                ), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            videos = ct.douyin_user_videos_headless("SEC")
+        self.assertEqual(videos, [{"aweme_id": "1", "title": "t"}])
+
+
 class TestStealthBridge(unittest.TestCase):
     def test_normalize_mode_env_off(self):
         with mock.patch.dict(os.environ, {"CRAWLER_STEALTH": "off"}):

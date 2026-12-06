@@ -173,6 +173,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         cookie_file=url_opts.cookie_file,
                         cookie=url_opts.cookie,
                         stealth_js=getattr(args, "stealth_js", False),
+                        headless=not getattr(args, "browser_visible", False),
+                        profile_dir=getattr(args, "browser_profile", None),
                     )
                 if not videos:
                     log("[提示] 未取到主页作品列表: 抖音该接口需要签名, 无头浏览器也未拿到。")
@@ -364,6 +366,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--stealth-js",
         action="store_true",
         help="无头浏览器注入反检测 JS (实验, 可能影响抖音渲染)",
+    )
+    common.add_argument(
+        "--browser-visible",
+        action="store_true",
+        help="抖音主页枚举时显示浏览器窗口, 便于手动完成安全验证 (验证结果会保存到持久配置)",
+    )
+    common.add_argument(
+        "--browser-profile",
+        default=None,
+        metavar="DIR",
+        help="浏览器持久配置目录 (默认 LOCALAPPDATA/CrawlerTool/browser-profile)",
     )
 
     parser = argparse.ArgumentParser(

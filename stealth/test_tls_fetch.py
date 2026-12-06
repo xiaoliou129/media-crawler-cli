@@ -1,57 +1,121 @@
-"""tls_fetch 的离线测试 (不访问网络, 不需要 exe)。
+"""tls_fetch 离线单元测试 (不联网, 不依赖真实 exe / curl_cffi)。
 
-运行: python -m unittest discover -s stealth -p "test_*.py"
+运行:
+    python -m unittest stealth.test_tls_fetch -v
 """
 
 from __future__ import annotations
 
-import os
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 try:
     from stealth import tls_fetch
-except ImportError:  # 直接运行本文件时
+    from stealth import profiles
+except ImportError:  # 直接在 stealth/ 目录下运行
     import tls_fetch  # type: ignore[no-redef]
+    import profiles  # type: ignore[no-redef]
+
+
+HEADER_BLOCK = (
+    "HTTP/1.1 302 Found\r\n"
+    "Location: /next\r\n"
+    "Set-Cookie: a=1; Path=/\r\n"
+    "\r\n"
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/plain; charset=utf-8\r\n"
+    "Set-Cookie: b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT\r\n"
+    "X-Long: first\r\n"
+    "  second\r\n"
+    "\r\n"
+)
+
+
+class FakeCurlResponse:
+    def __init__(self, status_code=200, content=b"ok", headers=None, url="https://example.com/", version=3):
+        self.status_code = status_code
+        self.content = content
+        self.headers = headers if headers is not None else {"Content-Type": "text/plain"}
+        self.url = url
+        self.http_version = version
+
+    def iter_content(self, size):
+        for index in range(0, len(self.content), size):
+            yield self.content[index : index + size]
+
+
+class FakeCurlSession:
+    def __init__(self, response=None):
+        self.response = response or FakeCurlResponse()
+        self.calls = []
+        self.closed = False
+
+    def request(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return self.response
+
+    def close(self):
+        self.closed = True
+
+
+def fake_curl_module(session=None):
+    session = session or FakeCurlSession()
+    return types.SimpleNamespace(
+        request=lambda *a, **kw: session.request(*a, **kw),
+        Session=lambda: session,
+    )
 
 
 class TestParsing(unittest.TestCase):
-    def test_parse_headers(self):
-        raw = (
-            "HTTP/2 200 \r\n"
-            "Content-Type: text/html; charset=gbk\r\n"
-            "Set-Cookie: a=1\r\n"
-            "Set-Cookie: b=2\r\n"
-            "X-Long: first\r\n"
-            "  second\r\n"
-            "\r\n"
-        )
-        headers = tls_fetch._parse_headers(raw)
-        self.assertEqual(headers["content-type"], "text/html; charset=gbk")
-        self.assertEqual(headers["set-cookie"], "a=1, b=2")
+    def test_last_header_block_only(self):
+        with_redirect = HEADER_BLOCK
+        headers = tls_fetch._parse_headers(with_redirect)
+        # 只保留最终响应
+        self.assertEqual(headers["content-type"], "text/plain; charset=utf-8")
+        self.assertNotIn("location", headers)
         self.assertEqual(headers["x-long"], "first second")
 
+    def test_set_cookie_not_comma_joined(self):
+        headers = tls_fetch._parse_headers(HEADER_BLOCK)
+        self.assertEqual(headers["set-cookie"], "b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT")
+        multi = tls_fetch._merge_header_pairs(tls_fetch._parse_header_pairs(HEADER_BLOCK))
+        self.assertEqual(multi["set-cookie"], ["b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT"])
+
+    def test_header_pairs_keep_all_values(self):
+        raw = "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n"
+        multi = tls_fetch._merge_header_pairs(tls_fetch._parse_header_pairs(raw))
+        self.assertEqual(multi["set-cookie"], ["a=1", "b=2"])
+        resp = tls_fetch.Response(status=200, headers_multi=multi)
+        self.assertEqual(resp.cookies, ["a=1", "b=2"])
+
+    def test_http_version_names(self):
+        cases = {1: "http/1.0", 2: "http/1.1", 3: "h2", 30: "h3", 31: "h3"}
+        for value, name in cases.items():
+            self.assertEqual(tls_fetch._http_version_name(value), name)
+        self.assertEqual(tls_fetch._http_version_name("7"), "http/?(7)")
+
     def test_parse_meta(self):
-        meta = tls_fetch._parse_meta("status=200\nurl=https://x/?a=1\nbytes=5\n")
+        meta = tls_fetch._parse_meta("status=200\nurl=https://x/\ntls=TLSv1.3\n")
         self.assertEqual(meta["status"], "200")
-        self.assertEqual(meta["url"], "https://x/?a=1")
+        self.assertEqual(meta["tls"], "TLSv1.3")
 
-    def test_format_cookies(self):
+    def test_format_cookies_accepts_mapping_and_string(self):
         self.assertEqual(tls_fetch.format_cookies({"a": "1", "b": "2"}), "a=1; b=2")
-        self.assertEqual(tls_fetch.format_cookies({"a": "1", "": "x"}), "a=1")
+        self.assertEqual(tls_fetch.format_cookies("a=1; b=2"), "a=1; b=2")
+        self.assertIsNone(tls_fetch.format_cookies(None))
+        self.assertIsNone(tls_fetch.format_cookies({}))
 
-    def test_response_text_and_json(self):
-        resp = tls_fetch.Response(
-            status=200,
-            headers={"content-type": "application/json; charset=utf-8"},
-            body=b'{"a": 1}',
-        )
-        self.assertTrue(resp.ok)
-        self.assertEqual(resp.charset, "utf-8")
+    def test_response_text_and_json_with_bom(self):
+        resp = tls_fetch.Response(status=200, body='\ufeff{"a": 1}'.encode("utf-8"))
         self.assertEqual(resp.json(), {"a": 1})
+        self.assertTrue(resp.ok)
 
     def test_response_gbk(self):
         resp = tls_fetch.Response(
@@ -65,183 +129,260 @@ class TestParsing(unittest.TestCase):
         self.assertFalse(tls_fetch.Response(status=404).ok)
 
 
-class TestFetchCommand(unittest.TestCase):
-    def _fake_run(self, cmd, capture_output=True, timeout=None, env=None):
-        def arg(flag: str) -> str:
-            return cmd[cmd.index(flag) + 1]
-
-        Path(arg("-D")).write_text(
-            "HTTP/2 200 \r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
-            encoding="utf-8",
-        )
-        Path(arg("--meta")).write_text(
-            "status=200\nurl=https://example.com/\ncontent_type=text/html\n"
-            "http_version=h2\ntls=TLSv1.3\ncipher=C\nalpn=h2\nbytes=5\n",
-            encoding="utf-8",
-        )
-        Path(arg("-o")).write_bytes(b"hello")
-        return subprocess.CompletedProcess(cmd, 0, b"", b"[tls] h2 ...\n")
-
-    def test_fetch_builds_command_and_parses(self):
-        with mock.patch.object(tls_fetch, "exe_path", lambda: Path("tls_client.exe")), \
-                mock.patch.object(Path, "is_file", lambda self: True), \
-                mock.patch.object(tls_fetch.subprocess, "run", self._fake_run):
-            resp = tls_fetch.fetch(
-                "https://example.com/",
-                backend="exe",
-                headers={"X-A": "1"},
-                ua="UA/1",
-                cookie="a=1",
-                retries=2,
-                http1=True,
-                insecure=True,
-                no_compress=True,
-            )
-        self.assertEqual(resp.status, 200)
-        self.assertEqual(resp.body, b"hello")
-        self.assertEqual(resp.url, "https://example.com/")
-        self.assertEqual(resp.headers["content-type"], "text/html; charset=utf-8")
-        self.assertEqual(resp.meta["tls"], "TLSv1.3")
-
-    def test_download_streams_to_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "sub" / "a.webp"
-            with mock.patch.object(tls_fetch, "exe_path", lambda: Path("tls_client.exe")), \
-                    mock.patch.object(Path, "is_file", lambda self: True), \
-                    mock.patch.object(tls_fetch.subprocess, "run", self._fake_run):
-                resp = tls_fetch.download("https://x/a.webp", out, backend="exe")
-            self.assertEqual(out.read_bytes(), b"hello")
-            self.assertEqual(resp.status, 200)
-            self.assertEqual(resp.body, b"")
-
-    def test_subprocess_timeout_scales_with_retries(self):
-        seen = {}
-
-        def fake_run(cmd, capture_output=True, timeout=None, env=None):
-            seen["timeout"] = timeout
-            return self._fake_run(
-                cmd, capture_output=capture_output, timeout=timeout, env=env
-            )
-
-        with mock.patch.object(tls_fetch, "exe_path", lambda: Path("tls_client.exe")), \
-                mock.patch.object(Path, "is_file", lambda self: True), \
-                mock.patch.object(tls_fetch.subprocess, "run", fake_run):
-            tls_fetch.fetch("https://x/", timeout=30, retries=2, backend="exe")
-        self.assertEqual(seen["timeout"], 30 * 3 + 15)
-
-    def test_download_resolves_relative_path(self):
-        cwd = os.getcwd()
-        with tempfile.TemporaryDirectory() as tmp:
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(tls_fetch, "exe_path", lambda: Path("tls_client.exe")), \
-                        mock.patch.object(Path, "is_file", lambda self: True), \
-                        mock.patch.object(tls_fetch.subprocess, "run", self._fake_run):
-                    tls_fetch.download("https://x/a.webp", "a.webp", backend="exe")
-                self.assertTrue((Path(tmp) / "a.webp").is_file())
-            finally:
-                os.chdir(cwd)
-
-    def test_network_error_raises(self):
-        def fake_run(cmd, capture_output=True, timeout=None, env=None):
-            return subprocess.CompletedProcess(cmd, 2, b"", b"[error] boom\n")
-
-        with mock.patch.object(tls_fetch, "exe_path", lambda: Path("tls_client.exe")), \
-                mock.patch.object(Path, "is_file", lambda self: True), \
-                mock.patch.object(tls_fetch.subprocess, "run", fake_run):
-            with self.assertRaises(tls_fetch.TlsClientError) as ctx:
-                tls_fetch.fetch("https://x/", backend="exe")
-        self.assertIn("boom", str(ctx.exception))
-
-    def test_missing_exe_raises(self):
-        with mock.patch.object(tls_fetch, "exe_path", lambda: Path("nope.exe")):
-            with self.assertRaises(tls_fetch.TlsClientError):
-                tls_fetch.fetch("https://x/", backend="exe")
-
-
-class TestCurlCffiBackend(unittest.TestCase):
-    class FakeResponse:
-        def __init__(self, content=b"hello", status_code=200, http_version=3):
-            self.status_code = status_code
-            self.headers = {"Content-Type": "text/html; charset=utf-8"}
-            self.url = "https://example.com/"
-            self.http_version = http_version
-            self.content = content
-
-        def iter_content(self, size):
-            yield self.content
-
-    def test_fetch_uses_curl_cffi(self):
-        fake = mock.MagicMock()
-        fake.request.return_value = self.FakeResponse()
-        with mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: fake):
-            resp = tls_fetch.fetch(
-                "https://example.com/",
-                backend="curl_cffi",
-                ua="UA/1",
-                cookie="a=1",
-                referer="https://example.com/",
-            )
-        self.assertEqual(resp.status, 200)
-        self.assertEqual(resp.body, b"hello")
-        self.assertEqual(resp.meta["tls"], "curl_cffi")
-        self.assertEqual(resp.meta["http_version"], "h2")
-        kwargs = fake.request.call_args.kwargs
-        self.assertEqual(kwargs["impersonate"], "chrome136")
-        self.assertEqual(kwargs["headers"]["User-Agent"], "UA/1")
-        self.assertEqual(kwargs["headers"]["Cookie"], "a=1")
-        self.assertEqual(kwargs["headers"]["Referer"], "https://example.com/")
-
-    def test_impersonate_override(self):
-        fake = mock.MagicMock()
-        fake.request.return_value = self.FakeResponse()
-        with mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: fake):
-            tls_fetch.fetch("https://example.com/", backend="curl_cffi", impersonate="chrome124")
-        self.assertEqual(fake.request.call_args.kwargs["impersonate"], "chrome124")
-
-    def test_auto_falls_back_to_exe(self):
-        fake = mock.MagicMock()
-        fake.request.side_effect = RuntimeError("tls failed")
-        exe_case = TestFetchCommand()
-        with mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: fake), \
-                mock.patch.object(tls_fetch, "exe_path", lambda: Path("tls_client.exe")), \
-                mock.patch.object(Path, "is_file", lambda self: True), \
-                mock.patch.object(tls_fetch.subprocess, "run", exe_case._fake_run), \
-                mock.patch.object(tls_fetch, "curl_cffi_available", lambda: True), \
-                mock.patch.object(tls_fetch, "_exe_available", lambda: True):
-            resp = tls_fetch.fetch("https://example.com/", backend="auto")
-        self.assertEqual(resp.body, b"hello")
-        self.assertEqual(resp.meta["tls"], "TLSv1.3")
-
-    def test_download_uses_curl_cffi_stream(self):
-        fake = mock.MagicMock()
-        fake.request.return_value = self.FakeResponse(content=b"abc")
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "a.bin"
-            with mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: fake):
-                resp = tls_fetch.download("https://x/a.bin", out, backend="curl_cffi")
-            self.assertEqual(out.read_bytes(), b"abc")
-        self.assertEqual(resp.meta["bytes"], "3")
-        self.assertTrue(fake.request.call_args.kwargs["stream"])
-
-    def test_curl_cffi_error_wrapped(self):
-        fake = mock.MagicMock()
-        fake.request.side_effect = RuntimeError("boom")
-        with mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: fake):
-            with self.assertRaises(tls_fetch.TlsClientError) as ctx:
-                tls_fetch.fetch("https://x/", backend="curl_cffi")
-        self.assertIn("boom", str(ctx.exception))
-
-    def test_pick_backend_invalid(self):
-        with self.assertRaises(ValueError):
-            tls_fetch._pick_backend("nope")
-
-    def test_pick_backend_auto_prefers_curl_cffi(self):
+class TestBackendPick(unittest.TestCase):
+    def test_pick_backend(self):
         with mock.patch.object(tls_fetch, "curl_cffi_available", lambda: True):
             self.assertEqual(tls_fetch._pick_backend("auto"), "curl_cffi")
         with mock.patch.object(tls_fetch, "curl_cffi_available", lambda: False):
             self.assertEqual(tls_fetch._pick_backend("auto"), "exe")
+        with self.assertRaises(ValueError):
+            tls_fetch._pick_backend("nope")
+
+    def test_profiles(self):
+        self.assertEqual(profiles.resolve_impersonate("chrome"), "chrome136")
+        self.assertEqual(profiles.resolve_impersonate("chrome", "chrome120"), "chrome120")
+        self.assertEqual(profiles.connect_timeout(30), 10.0)
+        self.assertEqual(profiles.connect_timeout(3), 3.0)
+        self.assertEqual(profiles.connect_timeout(30, 2.5), 2.5)
+        self.assertIn("sec-ch-ua", profiles.profile_headers("chrome"))
+        self.assertNotIn("sec-ch-ua", profiles.profile_headers("firefox"))
+
+
+class TestExeBackend(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.exe = Path(self.tmp.name) / "tls_client.exe"
+        self.exe.write_bytes(b"fake")
+        patcher = mock.patch.object(tls_fetch, "exe_path", lambda: self.exe)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _fake_run(self, recorder=None, rc=0, stderr=b"", body=b"hello"):
+        def run(cmd, capture_output, timeout, env):
+            if recorder is not None:
+                recorder["cmd"] = list(cmd)
+                recorder["timeout"] = timeout
+            args = list(cmd)
+            header_file = Path(args[args.index("-D") + 1])
+            meta_file = Path(args[args.index("--meta") + 1])
+            header_file.write_text(HEADER_BLOCK, encoding="utf-8")
+            meta_file.write_text(
+                "status=200\nurl=https://example.com/final\ncontent_type=text/plain\n"
+                "http_version=3\nbytes=5\n",
+                encoding="utf-8",
+            )
+            if "-o" in args:
+                Path(args[args.index("-o") + 1]).write_bytes(body)
+            return subprocess.CompletedProcess(cmd, rc, b"", stderr)
+
+        return run
+
+    def test_fetch_parses_headers_and_body(self):
+        with mock.patch.object(tls_fetch.subprocess, "run", self._fake_run()):
+            resp = tls_fetch.fetch("https://example.com/", backend="exe")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.body, b"hello")
+        self.assertEqual(resp.meta["http_version"], "h2")
+        self.assertEqual(resp.url, "https://example.com/final")
+        self.assertIn("b=2", resp.headers["set-cookie"])
+
+    def test_profile_and_connect_timeout_in_command(self):
+        recorder = {}
+        with mock.patch.object(tls_fetch.subprocess, "run", self._fake_run(recorder)):
+            tls_fetch.fetch(
+                "https://example.com/",
+                backend="exe",
+                profile="firefox",
+                timeout=40,
+                connect_timeout=3,
+            )
+        cmd = recorder["cmd"]
+        self.assertEqual(cmd[cmd.index("--profile") + 1], "firefox")
+        self.assertEqual(cmd[cmd.index("--connect-timeout") + 1], "3")
+
+    def test_headers_and_ua_sent_once(self):
+        recorder = {}
+        with mock.patch.object(tls_fetch.subprocess, "run", self._fake_run(recorder)):
+            tls_fetch.fetch(
+                "https://example.com/",
+                backend="exe",
+                headers={"User-Agent": "Custom/1"},
+                ua="Other/2",
+                cookie={"a": "1"},
+            )
+        cmd = recorder["cmd"]
+        pairs = [cmd[i + 1] for i, item in enumerate(cmd) if item == "-H"]
+        self.assertEqual(pairs, ["User-Agent: Custom/1", "Cookie: a=1"])
+        self.assertNotIn("--ua", cmd)
+        self.assertNotIn("--cookie", cmd)
+
+    def test_timeout_scales_with_retries(self):
+        recorder = {}
+        with mock.patch.object(tls_fetch.subprocess, "run", self._fake_run(recorder)):
+            tls_fetch._run_exe("https://example.com/", timeout=30, retries=2)
+        self.assertEqual(recorder["timeout"], 30 * 3 + 15)
+
+    def test_error_returncode_raises(self):
+        with mock.patch.object(tls_fetch.subprocess, "run", self._fake_run(rc=2, stderr=b"boom")):
+            with self.assertRaises(tls_fetch.TlsClientError) as ctx:
+                tls_fetch.fetch("https://example.com/", backend="exe")
+        self.assertEqual(ctx.exception.returncode, 2)
+        self.assertIn("boom", str(ctx.exception))
+
+    def test_missing_exe_raises(self):
+        self.exe.unlink()
+        with self.assertRaises(tls_fetch.TlsClientError):
+            tls_fetch.fetch("https://example.com/", backend="exe")
+
+    def test_empty_data_sends_post(self):
+        recorder = {}
+        with mock.patch.object(tls_fetch.subprocess, "run", self._fake_run(recorder)):
+            tls_fetch.fetch("https://example.com/", backend="exe", data="")
+        self.assertIn("--data", recorder["cmd"])
+        self.assertEqual(recorder["cmd"][recorder["cmd"].index("--data") + 1], "")
+
+
+class TestDownloadAtomic(unittest.TestCase):
+    def test_success_replaces_target(self):
+        target = Path(tempfile.mkdtemp()) / "sub" / "file.bin"
+
+        def fake_run(url, *, out_path=None, **kwargs):
+            out_path.write_bytes(b"payload")
+            return tls_fetch.Response(status=200)
+
+        with mock.patch.object(tls_fetch, "_run", fake_run):
+            tls_fetch.download("https://example.com/a.bin", target)
+        self.assertEqual(target.read_bytes(), b"payload")
+        self.assertFalse(target.with_name(".file.bin.part").exists())
+
+    def test_failure_leaves_no_partial_file(self):
+        target = Path(tempfile.mkdtemp()) / "file.bin"
+
+        def fake_run(url, *, out_path=None, **kwargs):
+            out_path.write_bytes(b"partial")
+            raise tls_fetch.TlsClientError("network down")
+
+        with mock.patch.object(tls_fetch, "_run", fake_run):
+            with self.assertRaises(tls_fetch.TlsClientError):
+                tls_fetch.download("https://example.com/a.bin", target)
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_name(".file.bin.part").exists())
+
+
+class TestRetryPolicy(unittest.TestCase):
+    def test_retries_on_503_then_succeeds(self):
+        responses = [tls_fetch.Response(status=503), tls_fetch.Response(status=200, body=b"ok")]
+        with mock.patch.object(tls_fetch, "_pick_backend", lambda backend: "exe"), \
+                mock.patch.object(tls_fetch, "_run_exe_capture", side_effect=responses), \
+                mock.patch.object(tls_fetch, "_sleep_backoff", lambda attempt: None):
+            resp = tls_fetch.fetch("https://example.com/", backend="exe", retries=2)
+        self.assertEqual(resp.status, 200)
+
+    def test_retries_network_error(self):
+        sequence = [tls_fetch.TlsClientError("Connection reset by peer"), tls_fetch.Response(status=200)]
+        with mock.patch.object(tls_fetch, "_pick_backend", lambda backend: "exe"), \
+                mock.patch.object(tls_fetch, "_run_exe_capture", side_effect=sequence), \
+                mock.patch.object(tls_fetch, "_sleep_backoff", lambda attempt: None):
+            resp = tls_fetch.fetch("https://example.com/", backend="exe", retries=1)
+        self.assertEqual(resp.status, 200)
+
+    def test_does_not_retry_non_network_error(self):
+        fake = mock.Mock(side_effect=tls_fetch.TlsClientError("unknown certificate"))
+        with mock.patch.object(tls_fetch, "_pick_backend", lambda backend: "exe"), \
+                mock.patch.object(tls_fetch, "_run_exe_capture", fake):
+            with self.assertRaises(tls_fetch.TlsClientError):
+                tls_fetch.fetch("https://example.com/", backend="exe", retries=3)
+        self.assertEqual(fake.call_count, 1)
+
+    def test_auto_falls_back_to_exe(self):
+        with mock.patch.object(tls_fetch, "_pick_backend", lambda backend: "curl_cffi"), \
+                mock.patch.object(tls_fetch, "_run_curl_cffi",
+                                  side_effect=tls_fetch.TlsClientError("ssl handshake failed")), \
+                mock.patch.object(tls_fetch, "_exe_available", lambda: True), \
+                mock.patch.object(tls_fetch, "_run_exe_capture",
+                                  lambda *a, **kw: tls_fetch.Response(status=200, body=b"exe")):
+            resp = tls_fetch.fetch("https://example.com/", backend="auto")
+        self.assertEqual(resp.body, b"exe")
+
+
+class TestCurlCffiBackend(unittest.TestCase):
+    def _patch_module(self):
+        session = FakeCurlSession()
+        module = fake_curl_module(session)
+        patcher = mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: module)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return session
+
+    def test_fetch_uses_impersonate_and_timeout_tuple(self):
+        session = self._patch_module()
+        resp = tls_fetch.fetch("https://example.com/", backend="curl_cffi", timeout=40)
+        self.assertEqual(resp.status, 200)
+        args, kwargs = session.calls[0]
+        self.assertEqual(args[0], "GET")
+        self.assertEqual(kwargs["timeout"], (10.0, 40.0))
+        self.assertEqual(kwargs["impersonate"], "chrome136")
+
+    def test_impersonate_override_and_flags(self):
+        session = self._patch_module()
+        tls_fetch.fetch(
+            "https://example.com/",
+            backend="curl_cffi",
+            profile="firefox",
+            impersonate="firefox120",
+            http1=True,
+            no_compress=True,
+        )
+        _, kwargs = session.calls[0]
+        self.assertEqual(kwargs["impersonate"], "firefox120")
+        self.assertEqual(kwargs["http_version"], "v1.1")
+        self.assertIsNone(kwargs["accept_encoding"])
+
+    def test_download_streams_to_atomic_part(self):
+        session = self._patch_module()
+        target = Path(tempfile.mkdtemp()) / "f.bin"
+        tls_fetch.download("https://example.com/f.bin", target, backend="curl_cffi")
+        self.assertEqual(target.read_bytes(), b"ok")
+        self.assertTrue(session.calls[0][1]["stream"])
+        self.assertFalse(target.with_name(".f.bin.part").exists())
+
+    def test_curl_error_wrapped(self):
+        session = self._patch_module()
+
+        def boom(*a, **kw):
+            raise RuntimeError("curl failed")
+
+        session.request = boom
+        with self.assertRaises(tls_fetch.TlsClientError):
+            tls_fetch.fetch("https://example.com/", backend="curl_cffi")
+
+
+class TestSession(unittest.TestCase):
+    def test_unknown_profile_rejected(self):
+        with self.assertRaises(ValueError):
+            tls_fetch.Session(profile="netscape")
+
+    def test_reuses_client_and_closes(self):
+        session = FakeCurlSession()
+        module = fake_curl_module(session)
+        with mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: module):
+            client = tls_fetch.Session(profile="chrome")
+            client.fetch("https://example.com/a")
+            client.fetch("https://example.com/b")
+            self.assertEqual(len(session.calls), 2)
+            client.close()
+        self.assertTrue(session.closed)
+
+    def test_session_download_atomic(self):
+        session = FakeCurlSession()
+        module = fake_curl_module(session)
+        target = Path(tempfile.mkdtemp()) / "out.bin"
+        with mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: module):
+            with tls_fetch.Session(profile="chrome") as client:
+                client.download("https://example.com/x", target)
+        self.assertEqual(target.read_bytes(), b"ok")
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

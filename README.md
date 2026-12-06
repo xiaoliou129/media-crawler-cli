@@ -191,6 +191,10 @@ python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-fil
 | `--retries` | 失败重试次数，默认 3 |
 | `--ua` | 自定义 User-Agent |
 | `--speed-limit` | 限速，如 `500K` / `2M` / `1.5MB` |
+| `--stealth` | TLS 指纹后端：`auto` / `curl_cffi` / `exe` / `off` |
+| `--stealth-js` | 无头浏览器注入反检测 JS（默认关） |
+| `--browser-visible` | 显示无头浏览器窗口，便于手动完成验证 |
+| `--browser-profile DIR` | 浏览器配置目录（复用 Cookie/登录态，默认 `%LOCALAPPDATA%\CrawlerTool\browser-profile`） |
 | `--dry-run` | 只分析，不下载 |
 
 ## TLS 指纹与反检测（可选）
@@ -212,8 +216,12 @@ CrawlerTool.py auto "https://..." --stealth off
 生效范围：抖音分享页解析、网页图片抓取、图片下载、ffmpeg 失败后的 HTTP 回退。
 任何一步失败都会自动回退 `requests`，不会让原本能下的任务失败。
 
-抖音主页无头渲染可加 `--stealth-js` 注入 `stealth/stealth.js`（默认关闭；
-实测注入后抖音主页可能渲染出 0 个作品，仅在需要时开启）。
+抖音主页枚举使用内置无头浏览器（`stealth/browser.py`，纯 CDP，无需 Playwright）：
+优先拦截页面自己的 `/aweme/post` JSON，失败回退 DOM 解析。
+`--stealth-js` 可注入 `stealth/stealth.js` 增强反检测（默认关闭）。
+
+被抖音要求安全验证时，可加 `--browser-visible` 弹出窗口手动完成一次验证，
+登录态与验证结果会保存在 `--browser-profile` 目录里供后续复用。
 
 设置环境变量 `CRAWLER_STEALTH=off` 可全局强制关闭，测试即用此方式避免联网。
 

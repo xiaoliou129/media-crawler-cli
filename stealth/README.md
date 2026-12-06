@@ -1,9 +1,11 @@
 # stealth —— 反爬识别辅助
 
-独立目录，不影响主程序运行；目前包含两部分：
+独立目录，主程序通过 `crawler/stealth.py` 桥接层按需加载；不可用或出错时自动回退
+`requests`，不影响原有功能。目前包含三部分：
 
 1. **`tls_client.exe`**：用 msys2 g++ 编译的 TLS 指纹客户端，模拟 Chrome 的 TLS 套件/曲线与请求头。
-2. **`stealth.js`**：无头 Edge/Chromium 的反检测注入脚本（独立工具，**暂未接入主程序**）。
+2. **`tls_fetch.py`**：Python 封装，支持 `curl_cffi` / `exe` 双后端、自动回退、重试与原子下载。
+3. **`stealth.js`**：无头 Edge/Chromium 的反检测注入脚本（主程序用 `--stealth-js` 开启，默认关闭）。
 
 ---
 
@@ -102,6 +104,42 @@ resp = fetch(url, backend="exe")                 # 强制用自编译客户端
 `safari → safari184`。**不要用 `"chrome"`**：curl_cffi 会把它解析成最新版（146），
 B 站等站点会直接返回风控灰页（1374 B）；固定 `chrome136` 实测返回完整首页。
 
+常用参数：
+
+```python
+resp = fetch(
+    url,
+    headers={"X-Client": "demo"},   # 与内置头合并，同名不重复追加
+    cookie={"a": "1"},              # 也接受 "a=1; b=2" 字符串
+    data="",                        # 空字符串也会发 POST
+    timeout=30,                     # 总超时
+    connect_timeout=5,              # 不传则 max(1, min(timeout, 10))
+    retries=2,                      # 网络错误 / 429 5xx 自动退避重试
+    retry_statuses=(503,),          # 覆盖默认可重试状态码
+    profile="firefox",              # chrome / firefox / safari / none
+    http1=True, no_compress=True,
+)
+```
+
+`download(url, path)` 是**原子写**：先写 `.<name>.part`，成功才 `os.replace`；
+失败会删除临时文件，不会留下半截文件。
+
+需要复用连接时用 `Session`：
+
+```python
+with Session(profile="chrome", backend="auto") as s:
+    s.fetch("https://a/")
+    s.fetch("https://b/")
+    s.download("https://c/x.jpg", "x.jpg")
+```
+
+`Response` 行为：
+
+- `resp.headers` 是合并后的 dict；多值头（`Set-Cookie`）用换行分隔，
+  完整列表看 `resp.headers_multi["set-cookie"]` 或 `resp.cookies`。
+- `resp.text` / `resp.json()` 按 charset 解码，`json()` 会去掉 UTF-8 BOM。
+- HTTP ≥ 400 不抛异常；网络/TLS 失败抛 `TlsClientError`。
+
 抖音分享页需要移动端 UA，否则会跳到桌面首页：
 
 ```python
@@ -119,7 +157,8 @@ resp = fetch("https://www.iesdouyin.com/share/video/<id>/", ua=MOBILE, cookie=co
 python -m unittest stealth.test_tls_fetch -v
 ```
 
-19 个离线用例（参数拼装、头/元数据解析、charset、超时余量、路径解析、错误处理、
+31 个离线用例（参数拼装、最后响应头/obs-fold、多值 `Set-Cookie`、`http_version` 映射、
+charset 与 BOM、超时余量、路径解析、错误处理、原子下载、重试策略、`Session` 复用、
 curl_cffi 后端与 auto 回退），不需要网络和 exe。
 
 ### 实测指纹（本机 2026-12，`tls.browserleaks.com/json`）
@@ -171,12 +210,15 @@ exe 仍然不一致的部分（OpenSSL 限制）：
 `stealth.js` 只做低风险的三件事（避免过度伪造反而暴露）：
 
 - 删除 `navigator.webdriver`（并让属性读取返回 `undefined`）
-- 补齐 `window.chrome` / `chrome.runtime`
+- 补齐 `window.chrome`：`runtime`（含 `connect/sendMessage/getManifest` 与 `onMessage` 等事件对象）、
+  `app`（`InstallState`/`RunningState`/`getDetails`）、`csi`、`loadTimes`；伪造函数带 `[native code]` 的 `toString`
 - `navigator.languages` 缺失时补 `zh-CN,zh,en`
 
-接入方式：**暂未接入主程序**。`crawler/` 保持拆分后的可用版本，不加载 `stealth.js`。
+接入方式：主程序 `CrawlerTool.py auto <抖音主页> --stealth-js` 时，
+`crawler/douyin.py::_stealth_script()` 读取本文件并通过
+`Page.addScriptToEvaluateOnNewDocument` 注入；**默认关闭**。
 
-如果以后要手动试验，可在无头浏览器里这样注入：
+手动试验：
 
 ```python
 cdp.call("Page.addScriptToEvaluateOnNewDocument", source=js)
@@ -188,7 +230,55 @@ cdp.call("Page.addScriptToEvaluateOnNewDocument", source=js)
 
 ---
 
-## 三、注意
+## 三、无头浏览器
+
+`browser.py` 用标准库直接说 CDP，驱动本机 Edge/Chrome，无 selenium/playwright 依赖。
+
+```python
+from stealth.browser import Browser
+
+with Browser(headless=True, stealth_js=True) as page:
+    page.goto('https://example.com/')
+    page.wait_for("document.querySelector('h1')")
+    print(page.title(), page.challenge())
+    page.screenshot('shot.png', full_page=True)
+```
+
+能力：
+
+- `goto/evaluate/html/title/scroll`、`wait_for(表达式)`
+- `click(selector)`、`fill(selector, value)`、`type_text()`、`press('Enter')`、`screenshot()`
+- Cookie 注入：`set_cookies({...}, domain='.douyin.com')`
+- 网络拦截：`capture('/aweme/post', json_only=True)` / `wait_capture(...)`，
+  直接拿页面 XHR 的 JSON 正文，省去 DOM 解析和签名
+- 默认使用桌面 Chrome UA（含 `userAgentMetadata`），可用 `set_user_agent()` 覆盖
+- `challenge()` 检测验证码/安全验证页（iframe 或页面文案，按可见性判断）
+- `profile_dir=...` 复用持久浏览器配置（Cookie/localStorage）；默认建临时目录，关闭即删
+- `disable_gpu=False` + `extra_args=[...]` 可开启 GPU/自定义 Chromium 参数
+- `screenshot()` 截图、`json_items` 解析常见列表字段
+
+主程序接入：抖音主页枚举优先走网络拦截（`crawler/douyin.py::_douyin_user_videos_capture`），
+取不到时回退 DOM 解析。被抖音验证码拦截时会打印提示而不是干等。
+
+命令行相关：
+
+```bat
+--browser-visible                 显示浏览器窗口（方便手动过验证）
+--browser-profile DIR             持久化配置目录（默认 %LOCALAPPDATA%\CrawlerTool\browser-profile）
+--stealth-js                      注入 stealth.js（默认关）
+```
+
+注入抖音主页前会自动过滤过期、环境相关的安全 Cookie（`bd_ticket*`、`UIFID*`、
+`s_v_web_id`、`web_sign_token`、`__ac_*` 等），这些 Cookie 与新的浏览器 profile 不匹配时
+反而会触发验证页。
+
+> 实测：同一出口 IP 请求过多后，抖音主页会返回滑块/无感验证页（`rc-verifycenter`），
+> 此时 `/aweme/post` 不会发出，任何无头方案都拿不到列表。用真实浏览器完成验证、
+> 换 IP 或等待冷却后再试；单个作品的 App detail 接口不受影响。
+
+---
+
+## 四、注意
 
 - 这两个组件只提高通过率，不保证 100% 不被识别。
 - 请遵守目标站点的 robots/服务条款，控制请求频率。

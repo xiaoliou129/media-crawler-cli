@@ -1,5 +1,34 @@
 # 更新日志
 
+## 2026-12-06
+
+### 修复
+- `tls_fetch._run_curl_cffi` 重试时 `written` 不再跨次累加; `download()` 改为原子写 (`.part` + `os.replace`, 失败清理临时文件)。
+- `tls_client.exe`: `--profile firefox/safari` 不再发送 Chrome 的 `sec-ch-ua*`; 未知 `--profile` 直接报错退出 (退出码 2)。
+- `-H` 与内置头同名时只发送一次 (大小写不敏感覆盖); `-i` 跟随重定向时只输出最终响应的头与正文。
+- `_http_version_name` 修正 `1 -> http/1.0`; `Response.json()` 兼容 UTF-8 BOM。
+- curl_cffi 后端不再忽略 `http1` / `connect_timeout` / `no_compress`。
+- `cookie` 参数同时接受 Mapping 与字符串; 多值响应头 (`Set-Cookie`) 不再被逗号合并。
+- `--data` 传空字符串时现在会发送空 POST。
+- 重试策略区分网络错误与状态码, 指数退避, 支持 `retry_statuses` 覆盖; `connect_timeout` 默认 `max(1, min(timeout, 10))`。
+
+### 新增
+- `stealth/profiles.py`: 指纹常量 (UA/请求头/impersonate/连接超时) 集中管理。
+- `tls_fetch.Session`: 复用 curl_cffi 连接。
+- `stealth/stealth.js`: 补全 `chrome.runtime` / `chrome.app` / `chrome.csi` / `chrome.loadTimes`, 伪造函数带 native `toString`。
+
+### 新增（无头浏览器）
+- `stealth/browser.py`: 纯标准库 CDP 无头浏览器, 支持 `goto/evaluate/html/scroll`、`wait_for`、`click/fill/type_text/press`、`screenshot`、Cookie 注入、网络响应拦截 (`capture`/`wait_capture`)、桌面 Chrome UA 覆盖与 `challenge()` 验证码检测。
+- 抖音主页枚举优先拦截 `/aweme/post` 的 JSON 正文 (`_aweme_items_from_json`), 失败回退 DOM 解析; 命中验证码时直接提示, 不再长时间空等。
+- 无头浏览器支持持久化 `profile_dir` (关闭不删除)、`disable_gpu=False` 与 `extra_args` 自定义 Chromium 参数。
+- 注入抖音主页前过滤过期/环境相关的安全 Cookie (`bd_ticket*`、`UIFID*`、`s_v_web_id`、`web_sign_token`、`__ac_*` 等), 避免新 profile 与旧 Cookie 不匹配触发验证页。
+- 新增 `--browser-visible` (显示窗口手动过验证) 与 `--browser-profile DIR` (持久配置目录)。
+- `challenge()` 改为按元素可见性判断, 不可见的验证码容器不再误报。
+- 新增 `stealth/test_browser.py` 13 个离线用例 (用 stub CDP 验证交互、验证码检测与启动选项)。
+
+### 测试
+- `stealth/test_tls_fetch.py` 重写为 31 个离线用例 (最后响应头、多值 Set-Cookie、原子下载、重试策略、Session)。
+
 ## 2026-12-05
 
 ### 新增
