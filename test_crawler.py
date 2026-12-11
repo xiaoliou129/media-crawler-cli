@@ -22,6 +22,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import CrawlerTool as ct  # noqa: E402
+import crawler.bilibili as bili_mod  # noqa: E402
 import crawler.cli as cli_mod  # noqa: E402
 import crawler.core as core_mod  # noqa: E402
 import crawler.cookies as ck_mod  # noqa: E402
@@ -1476,6 +1477,225 @@ class TestStealthBridge(unittest.TestCase):
         args = ct.build_parser().parse_args(["auto", "https://example.com/"])
         opts = core_mod.DownloadOptions.from_args(args)
         self.assertEqual(opts.stealth, "auto")
+
+
+class TestBilibili(unittest.TestCase):
+    def _view(self):
+        return {
+            "title": "单视频标题",
+            "pages": [{"page": 1, "part": "正片"}],
+        }
+
+    def test_parse_url_variants(self):
+        info = bili_mod.parse_url("https://www.bilibili.com/video/BV1nrCizAE1Z?p=2")
+        self.assertEqual(info["kind"], "video")
+        self.assertEqual(info["bvid"], "BV1nrCizAE1Z")
+        self.assertEqual(info["page"], 2)
+        self.assertEqual(bili_mod.parse_url("https://b23.tv/abcd")["kind"], "short")
+        info = bili_mod.parse_url(
+            "https://space.bilibili.com/123/channel/collectiondetail?sid=456"
+        )
+        self.assertEqual(info["kind"], "collection")
+        self.assertEqual(info["mid"], "123")
+        self.assertEqual(info["sid"], "456")
+        self.assertIsNone(bili_mod.parse_url("https://example.com/video/BV1nrCizAE1Z"))
+        self.assertTrue(bili_mod.is_bilibili("https://b23.tv/abcd"))
+        self.assertFalse(bili_mod.is_bilibili("https://example.com/"))
+
+    def test_collection_flag_optional_count(self):
+        parser = ct.build_parser()
+        base = ["auto", "https://www.bilibili.com/video/BV1EVC7zzEFw"]
+        self.assertIsNone(parser.parse_args(base).collection)
+        self.assertEqual(parser.parse_args(base + ["--collection"]).collection, 0)
+        self.assertEqual(parser.parse_args(base + ["--collection", "5"]).collection, 5)
+
+    def test_view_collection(self):
+        payload = {
+            "title": "当前视频",
+            "ugc_season": {
+                "id": 1,
+                "title": "搞笑合集",
+                "sections": [
+                    {
+                        "episodes": [
+                            {"bvid": "BV1YBwpzkERw", "title": "第一集"},
+                            {"bvid": "BV1nrCizAE1Z", "title": "第二集"},
+                        ]
+                    }
+                ],
+            },
+        }
+        info = bili_mod._videos_from_view(payload, "BV1YBwpzkERw")
+        self.assertEqual(info["kind"], "collection")
+        self.assertEqual(info["title"], "搞笑合集")
+        self.assertEqual([v["index"] for v in info["videos"]], [1, 2])
+        self.assertEqual(
+            info["videos"][0]["url"], "https://www.bilibili.com/video/BV1YBwpzkERw"
+        )
+        self.assertEqual(info["videos"][1]["title"], "第二集")
+
+    def test_view_multi_parts(self):
+        payload = {
+            "title": "多 P 视频",
+            "pages": [
+                {"page": 1, "part": "中文"},
+                {"page": 2, "part": "English"},
+            ],
+        }
+        info = bili_mod._videos_from_view(payload, "BV1nrCizAE1Z")
+        self.assertEqual(info["kind"], "multi")
+        self.assertEqual([v["title"] for v in info["videos"]], ["中文", "English"])
+        self.assertIn("?p=2", info["videos"][1]["url"])
+
+    def test_view_single(self):
+        info = bili_mod._videos_from_view(self._view(), "BV1nrCizAE1Z")
+        self.assertEqual(info["kind"], "single")
+        self.assertEqual(len(info["videos"]), 1)
+
+    def test_videos_from_season(self):
+        payload = {
+            "meta": {"season_id": 456, "name": "合集·测试"},
+            "page": {"total": 2},
+            "archives": [
+                {"bvid": "BV1YBwpzkERw", "title": "A"},
+                {"bvid": "BV1nrCizAE1Z", "title": "B"},
+            ],
+        }
+        info = bili_mod._videos_from_season(payload, "456")
+        self.assertEqual(info["kind"], "collection")
+        self.assertEqual(info["title"], "合集·测试")
+        self.assertEqual(len(info["videos"]), 2)
+
+    def test_expand_collection_page(self):
+        payload = {
+            "meta": {"season_id": 456, "name": "合集名"},
+            "page": {"total": 3},
+            "archives": [
+                {"bvid": "BV1YBwpzkERw", "title": "A"},
+                {"bvid": "BV1nrCizAE1Z", "title": "B"},
+                {"bvid": "BV1EVC7zzEFw", "title": "C"},
+            ],
+        }
+        with mock.patch.object(bili_mod, "_get_json", lambda *a, **kw: payload):
+            info = bili_mod.expand(
+                "https://space.bilibili.com/123/channel/collectiondetail?sid=456",
+                object(),
+                5,
+                limit=2,
+            )
+        self.assertEqual(info["kind"], "collection")
+        self.assertEqual(len(info["videos"]), 2)
+
+    def test_expand_single_video(self):
+        with mock.patch.object(bili_mod, "_get_json", lambda *a, **kw: self._view()):
+            info = bili_mod.expand(
+                "https://www.bilibili.com/video/BV1nrCizAE1Z", object(), 5
+            )
+        self.assertEqual(info["kind"], "single")
+        self.assertEqual(info["videos"][0]["bvid"], "BV1nrCizAE1Z")
+
+    def test_expand_single_inside_collection(self):
+        payload = {
+            "title": "当前视频",
+            "ugc_season": {
+                "title": "搞笑合集",
+                "sections": [
+                    {
+                        "episodes": [
+                            {"bvid": "BV1YBwpzkERw", "title": "第一集"},
+                            {"bvid": "BV1nrCizAE1Z", "title": "第二集"},
+                        ]
+                    }
+                ],
+            },
+        }
+        with mock.patch.object(bili_mod, "_get_json", lambda *a, **kw: payload):
+            info = bili_mod.expand(
+                "https://www.bilibili.com/video/BV1nrCizAE1Z",
+                object(),
+                5,
+                expand_season=False,
+            )
+        self.assertEqual(info["kind"], "single")
+        self.assertEqual(len(info["videos"]), 1)
+        self.assertEqual(info["videos"][0]["bvid"], "BV1nrCizAE1Z")
+        self.assertEqual(info["videos"][0]["title"], "第二集")
+
+    def test_expand_multi_parts_default_first(self):
+        payload = {
+            "title": "多 P 视频",
+            "pages": [{"page": 1, "part": "中文"}, {"page": 2, "part": "English"}],
+        }
+        with mock.patch.object(bili_mod, "_get_json", lambda *a, **kw: payload):
+            info = bili_mod.expand(
+                "https://www.bilibili.com/video/BV1nrCizAE1Z",
+                object(),
+                5,
+                expand_season=False,
+            )
+        self.assertEqual(info["kind"], "single")
+        self.assertEqual(info["videos"][0]["title"], "中文")
+
+    def test_expand_multi_parts_explicit_page(self):
+        payload = {
+            "title": "多 P 视频",
+            "pages": [{"page": 1, "part": "中文"}, {"page": 2, "part": "English"}],
+        }
+        with mock.patch.object(bili_mod, "_get_json", lambda *a, **kw: payload):
+            info = bili_mod.expand(
+                "https://www.bilibili.com/video/BV1nrCizAE1Z?p=2",
+                object(),
+                5,
+                expand_season=False,
+            )
+        self.assertEqual(info["kind"], "single")
+        self.assertEqual(info["videos"][0]["title"], "English")
+
+    def test_download_collection_layout_and_stats(self):
+        info = {
+            "kind": "collection",
+            "title": "搞笑合集",
+            "videos": [
+                {"index": 1, "bvid": "BV1", "title": "第一集", "url": "https://x/1"},
+                {"index": 2, "bvid": "BV2", "title": "第二集", "url": "https://x/2"},
+            ],
+        }
+        opts = core_mod.DownloadOptions(out_dir=Path(tempfile.mkdtemp()))
+        calls = []
+
+        def fake_download(urls, item_opts, **kwargs):
+            calls.append((urls, item_opts.out_dir, kwargs.get("name")))
+            return core_mod.DownloadResult(ok=True, succeeded=1)
+
+        with mock.patch.object(bili_mod, "video_download_urls", fake_download):
+            result = bili_mod.download_collection(info, opts, workers=1)
+        self.assertEqual(result.succeeded, 2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(Path(calls[0][1]).name, "搞笑合集")
+        self.assertEqual(calls[0][2], "01 - 第一集")
+        self.assertEqual(calls[1][2], "02 - 第二集")
+
+    def test_download_collection_counts_failures(self):
+        info = {
+            "kind": "collection",
+            "title": "合集",
+            "videos": [
+                {"index": 1, "bvid": "BV1", "title": "A", "url": "https://x/1"},
+                {"index": 2, "bvid": "BV2", "title": "B", "url": "https://x/2"},
+            ],
+        }
+        opts = core_mod.DownloadOptions(out_dir=Path(tempfile.mkdtemp()))
+
+        def fake_download(urls, item_opts, **kwargs):
+            if urls[0].endswith("/2"):
+                raise RuntimeError("boom")
+            return core_mod.DownloadResult(ok=True, succeeded=1)
+
+        with mock.patch.object(bili_mod, "video_download_urls", fake_download):
+            result = bili_mod.download_collection(info, opts, workers=1)
+        self.assertEqual(result.succeeded, 1)
+        self.assertEqual(result.failed, 1)
+        self.assertFalse(result.ok)
 
 
 if __name__ == "__main__":

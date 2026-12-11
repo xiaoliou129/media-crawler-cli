@@ -15,7 +15,7 @@ import shutil
 import sys
 from collections import namedtuple
 from PyQt6.QtCore import Qt, pyqtSignal, QProcess, QProcessEnvironment
-from PyQt6.QtGui import QTextCursor
+from PyQt6.QtGui import QTextCursor, QIntValidator
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox,
@@ -26,6 +26,11 @@ APP_TITLE = "CrawlerTool 图形外壳(完整参数UI版)"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TOOL = os.path.join(HERE, "CrawlerTool.py")
 STATE_FILE = os.path.join(HERE, ".crawler_gui_state_v2.json")
+
+# 顶层 argparse 全局参数（必须出现在子命令之前）
+GLOBAL_FLAGS = {"--debug", "--version"}
+# 在 GUI 中无意义甚至会挂住子进程的参数（QProcess 的 stdin 未关闭，--wait 会阻塞）
+IGNORED_IN_GUI = {"--wait"}
 
 URL_RE = re.compile(
     r'https?://[^\s<>"\'`()\[\]{}（）【】「」『』《》，。；;、]+',
@@ -94,6 +99,8 @@ COMMANDS = {
             Field("audio_quality", "音频质量", "text", "--audio-quality", "0", ""),
             Field("playlist", "下载播放列表", "check", "--playlist", False, ""),
             Field("douyin_limit", "抖音主页下载上限", "number", "--douyin-limit", 0, "0全部"),
+            Field("douyin_workers", "抖音并行数", "number", "--douyin-workers", 4, "并发下载线程"),
+            Field("collection", "B站合集数量", "opt_number", "--collection", "", "留空=只下当前视频；0=全部；N=前N个"),
             Field("images_only", "仅处理图片", "check", "--images-only", False, ""),
             Field("videos_only", "仅处理视频", "check", "--videos-only", False, ""),
         ],
@@ -189,6 +196,12 @@ NET_FIELDS = [
     Field("retries", "重试次数", "number", "--retries", 3, ""),
     Field("ua", "User-Agent", "text", "--ua", "", "留空使用内置UA"),
     Field("speed_limit", "下载限速", "text", "--speed-limit", "", "2M / 500K"),
+    Field("cookie", "Cookie字符串", "text", "--cookie", "", "name=value; ..."),
+    Field("header", "自定义请求头", "text", "-H", "", "如 Referer: https://x.com"),
+    Field("stealth", "TLS指纹后端", "choice", "--stealth", "", "/auto/curl_cffi/exe/off"),
+    Field("stealth_js", "无头浏览器反检测JS", "check", "--stealth-js", False, "实验性, 可能影响渲染"),
+    Field("browser_visible", "显示浏览器窗口", "check", "--browser-visible", False, "手动过安全验证用"),
+    Field("browser_profile", "浏览器配置目录", "dir", "--browser-profile", "", "留空用默认目录"),
 ]
 
 
@@ -221,13 +234,15 @@ def split_args(s: str):
     return out
 
 
-def quote_path(p: str) -> str:
-    """对含空格/引号的本地路径做简单包裹，用于 merge 多行拼接。"""
-    if not p:
-        return p
-    if any(ch in p for ch in ' \t"'):
-        return '"' + p.replace('"', '\\"') + '"'
-    return p
+def format_cmd_for_log(args) -> str:
+    """生成可读的命令行字符串（含空格参数自动加引号），仅用于日志展示。"""
+    def q(s: str) -> str:
+        if s == "":
+            return '""'
+        if any(ch in s for ch in " \t"):
+            return '"' + s.replace('"', '\\"') + '"'
+        return s
+    return " ".join(q(a) for a in args)
 
 
 class UrlTextEdit(QPlainTextEdit):
@@ -458,7 +473,9 @@ class CrawlerWindow(QMainWindow):
         extra = QHBoxLayout()
         extra.addWidget(QLabel("兜底附加参数："))
         self.extra_edit = QLineEdit()
-        self.extra_edit.setPlaceholderText("极少冷门参数在这里手写，例如 --debug")
+        self.extra_edit.setPlaceholderText(
+            "全局参数 --debug/--version 会自动前移；其余如 --foo 会追加到子命令末尾"
+        )
         extra.addWidget(self.extra_edit, 1)
         root.addLayout(extra)
 
@@ -551,6 +568,12 @@ class CrawlerWindow(QMainWindow):
                 w.setValue(int(f.default or 0))
             h.addWidget(w)
             h.addStretch()
+        elif f.kind == "opt_number":
+            w = QLineEdit()
+            w.setValidator(QIntValidator(0, 99999, w))
+            w.setText(str(val or ""))
+            w.setPlaceholderText(f.hint or "")
+            h.addWidget(w, 1)
         elif f.kind in ("file", "dir", "save"):
             w = QLineEdit()
             w.setText(str(val or ""))
@@ -667,16 +690,28 @@ class CrawlerWindow(QMainWindow):
         values = self._collect_values()
         net_vals = self._collect_net_values()
         values.pop("url", None)
+        info = COMMANDS[sub]
         bulk = (sub == "video" and action == "merge")
 
+        # 拆分兜底参数：全局参数前移，其余后置；GUI 无意义的丢弃
+        extra_tokens = split_args(self.extra_edit.text())
+        global_tokens, local_tokens = [], []
+        for t in extra_tokens:
+            if t in IGNORED_IN_GUI:
+                continue
+            if t in GLOBAL_FLAGS:
+                global_tokens.append(t)
+            else:
+                local_tokens.append(t)
+
         def build_arg_list(positional_items):
-            args = [tool, sub]
+            # 顶层全局参数必须在子命令之前（argparse 约束）
+            args = [tool] + global_tokens + [sub]
             if sub == "video":
                 args.append(action)
             pos = list(positional_items)
             opts = []
 
-            info = COMMANDS[sub]
             for f in info["fields"]:
                 if f.key == "url" or not f.flag:
                     continue
@@ -702,6 +737,10 @@ class CrawlerWindow(QMainWindow):
 
             for nf in NET_FIELDS:
                 nv = net_vals.get(nf.key)
+                if nf.kind == "check":
+                    if bool(nv):
+                        opts.append(nf.flag)
+                    continue
                 if nv is None or nv == "":
                     continue
                 if nf.kind == "number" and int(nv) == int(nf.default):
@@ -709,12 +748,12 @@ class CrawlerWindow(QMainWindow):
                 opts.extend([nf.flag, str(nv)])
 
             args += pos + opts
-            args += split_args(self.extra_edit.text())
+            args += local_tokens
             return args
 
+        # merge 子命令：每个文件是独立的 argv 位置参数（不是拼成一串）
         if bulk:
-            joined = " ".join(quote_path(e) for e in entries)
-            return [build_arg_list([joined])]
+            return [build_arg_list(entries)] if entries else []
         if entries:
             return [build_arg_list([e]) for e in entries]
         return [build_arg_list([])]
@@ -726,7 +765,22 @@ class CrawlerWindow(QMainWindow):
         if not os.path.isfile(tool):
             QMessageBox.critical(self, "找不到内核", f"未找到CrawlerTool.py：\n{tool}")
             return
+
+        # 校验：命令有 url 字段时，必须至少填一个条目
+        sub = self.cmd_combo.currentText()
+        info = COMMANDS[sub]
+        need_input = any(f.kind == "url" for f in info["fields"])
+        url_w = self.field_widgets.get("url")
+        if need_input and isinstance(url_w, MultiUrlEdit):
+            url_w.clean_now()
+            if not url_w.entries():
+                QMessageBox.warning(self, "缺少输入", "请至少输入一个网址或本地文件路径")
+                return
+
         tasks = self._build_task_list()
+        if not tasks:
+            QMessageBox.warning(self, "无任务", "没有可执行的命令（请检查输入）")
+            return
         self._queue = tasks
         self._total = len(tasks)
         self._index = 0
@@ -744,7 +798,7 @@ class CrawlerWindow(QMainWindow):
         self._index += 1
         prefix = f"[{self._index}/{self._total}] " if self._total > 1 else ""
         self.append_log("\n" + "=" * 75)
-        self.append_log(prefix + "$ " + " ".join([python_exe()] + args))
+        self.append_log(prefix + "$ " + format_cmd_for_log([python_exe()] + args))
         self.status_label.setText(f"运行中 {self._index}/{self._total}" if self._total > 1 else "运行中…")
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)

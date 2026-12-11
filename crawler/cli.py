@@ -33,6 +33,7 @@ from .douyin import (
 )
 from .downloader import cmd_file, parse_rate
 from .images import cmd_images
+from . import bilibili
 from .media import (
     cmd_music,
     cmd_video,
@@ -146,6 +147,47 @@ def cmd_auto(args: argparse.Namespace) -> None:
         music_site = _is_music_site(info["final_url"]) and args.method != "ffmpeg"
         if music_site and not args.images_only:
             log("       [音乐] 检测到音乐站点, 将按音频下载 (含标签/封面)")
+
+        # bilibili 合集 / 多 P: 展开后逐个用 yt-dlp 下载
+        if not args.images_only and bilibili.is_bilibili(info["final_url"]):
+            collection = None
+            collection_count = getattr(args, "collection", None)
+            collection_mode = collection_count is not None
+            expand_limit = (collection_count or 0) if collection_mode else args.limit
+            try:
+                collection = bilibili.expand(
+                    info["final_url"],
+                    session,
+                    args.timeout,
+                    stealth=getattr(args, "stealth", "auto"),
+                    limit=expand_limit,
+                    expand_season=collection_mode,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log(f"[bilibili] 合集解析失败: {exc}")
+            if collection and collection["kind"] in ("collection", "multi"):
+                videos = collection["videos"]
+                log(
+                    f"       [bilibili] {'合集' if collection['kind'] == 'collection' else '多 P'}"
+                    f"「{collection['title']}」共 {len(videos)} 个视频"
+                )
+                if args.dry_run:
+                    for video in videos:
+                        log(f"         {video['index']:02d}. {video['title']}  {video['url']}")
+                    continue
+                ensure_ytdlp()
+                result = bilibili.download_collection(
+                    collection,
+                    url_opts,
+                    workers=max(1, int(getattr(args, "workers", 1) or 1)),
+                    audio_only=args.audio_only,
+                    audio_format=args.audio_format,
+                    fmt=getattr(args, "fmt", None),
+                )
+                log(f"[bilibili] 合集下载完成: 成功 {result.succeeded}, 失败 {result.failed}")
+                continue
+            if collection and collection["kind"] == "single":
+                log(f"       [bilibili] 单个视频: {collection['title']}")
 
         # 抖音主页: 批量下载该用户的作品
         if _is_douyin(info["final_url"]) and not args.images_only:
@@ -430,6 +472,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--audio-format", choices=["mp3", "m4a", "wav", "flac"], default="mp3", help="音频格式")
     p_auto.add_argument("--audio-quality", default="0", help="音乐质量: 0 最好, 或 320K/192K (默认 0)")
     p_auto.add_argument("--playlist", action="store_true", help="音乐站点下载整个播放列表/专辑")
+    p_auto.add_argument(
+        "--collection",
+        nargs="?",
+        type=int,
+        const=0,
+        default=None,
+        metavar="N",
+        help="B 站: 加此参数才按合集/多 P 下载, N 为数量 (0 或省略 N = 全部; 默认只下当前视频)",
+    )
     p_auto.add_argument(
         "--douyin-limit", type=int, default=0,
         help="抖音主页批量下载数量 (0 或留空 = 全部; 无头浏览器会自动滚动加载, 需提供 Cookie)",

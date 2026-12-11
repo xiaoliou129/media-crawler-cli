@@ -178,6 +178,40 @@ python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-fil
 - 单个作品失败不会中断整批，最后会汇总成功数量。
 - 视频下载时若系统 DNS 解析不了 CDN，会自动走 DoH + HTTP 回退（见「下载失败自动回退」）。
 
+## Bilibili 合集
+
+支持三种链接：单个视频、多 P 视频、UP 主合集，也能自动跟随 `b23.tv` 短链。
+
+```bat
+# 合集页（推荐，一次下载全部）
+python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiondetail?sid=<sid>"
+
+# 合集里的任意一集：默认只下这一集
+python CrawlerTool.py auto "https://www.bilibili.com/video/BV1xxxxxxxxx"
+
+# 想把合集一起下，加 --collection N（N 为下载数量，省略 N 或填 0 = 全部）
+python CrawlerTool.py auto "https://www.bilibili.com/video/BV1xxxxxxxxx" --collection 10
+python CrawlerTool.py auto "https://www.bilibili.com/video/BV1xxxxxxxxx" --collection 0
+
+# 多 P 视频：默认只下第 1 P；?p=2 指定第 2 P；--collection 下载全部 P
+python CrawlerTool.py auto "https://www.bilibili.com/video/BV1xxxxxxxxx?p=2"
+
+# 先看会下哪些，不实际下载
+python CrawlerTool.py auto "https://www.bilibili.com/video/BV1xxxxxxxxx" --dry-run
+
+# 并发下载 3 个分集
+python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiondetail?sid=<sid>" -n 3
+```
+
+说明：
+
+- 输出目录为 `<合集标题>/01 - 分集标题.mp4`，按合集顺序编号。
+- 只用公开接口读取列表（`view` / `seasons_archives_list`），不需要登录；清晰度受账号权限限制，未登录通常最高 720P。
+- 默认只下载链接指向的那一个视频，即使它属于合集/多 P 也不自动展开。
+- 加 `--collection N` 才按合集/多 P 下载，N 为下载数量：省略 N 或 `N=0` 表示全部。合集页链接本身总是展开。
+- 单个视频（非合集、非多 P）保持原有行为，直接交给 yt-dlp。
+- `--limit N` 可只取前 N 个分集（未加 `--collection` 时生效），`--dry-run` 只打印列表。
+
 ## 常用参数
 
 | 参数 | 说明 |
