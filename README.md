@@ -210,6 +210,7 @@ python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiond
 - 默认只下载链接指向的那一个视频，即使它属于合集/多 P 也不自动展开。
 - 加 `--collection N` 才按合集/多 P 下载，N 为下载数量：省略 N 或 `N=0` 表示全部。合集页链接本身总是展开。
 - 单个视频（非合集、非多 P）保持原有行为，直接交给 yt-dlp。
+- CDN 节点不可用（例如 PCDN 节点拒绝连接）导致 yt-dlp 失败时，会自动改用 `playurl` 接口返回的备用 CDN 地址下载并合并，不会因为某个节点失效就整体失败。
 - `--limit N` 可只取前 N 个分集（未加 `--collection` 时生效），`--dry-run` 只打印列表。
 
 ## 常用参数

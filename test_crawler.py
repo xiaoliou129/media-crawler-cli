@@ -1698,5 +1698,51 @@ class TestBilibili(unittest.TestCase):
         self.assertFalse(result.ok)
 
 
+class TestBilibiliFallback(unittest.TestCase):
+    def test_stream_urls_dedup(self):
+        stream = {"baseUrl": "https://a/1", "backupUrl": ["https://b/2", "https://a/1"]}
+        self.assertEqual(bili_mod._stream_urls(stream), ["https://a/1", "https://b/2"])
+
+    def test_pick_video_prefers_avc(self):
+        dash = {
+            "video": [
+                {"id": 120, "codecs": "hev1.1.6", "bandwidth": 900, "baseUrl": "https://h"},
+                {"id": 80, "codecs": "avc1.640028", "bandwidth": 500, "baseUrl": "https://a"},
+            ]
+        }
+        picked = bili_mod._pick_video_stream(dash)
+        self.assertEqual(picked["baseUrl"], "https://a")
+        self.assertIsNone(bili_mod._pick_video_stream({}))
+
+    def test_pick_audio_highest_bandwidth(self):
+        dash = {
+            "audio": [
+                {"bandwidth": 100, "baseUrl": "https://1"},
+                {"bandwidth": 300, "baseUrl": "https://3"},
+            ]
+        }
+        self.assertEqual(bili_mod._pick_audio_stream(dash)["baseUrl"], "https://3")
+        self.assertIsNone(bili_mod._pick_audio_stream({}))
+
+    def test_download_one_falls_back_to_api(self):
+        item = {"bvid": "BV1xx", "page": 1, "title": "t", "url": "https://www.bilibili.com/video/BV1xx"}
+        with mock.patch.object(
+            bili_mod, "video_download_urls", return_value=core_mod.DownloadResult(False, 0, 1)
+        ), mock.patch.object(bili_mod, "_download_via_api", return_value=True) as api:
+            result = bili_mod._download_one(item, mock.Mock())
+        self.assertTrue(result.ok)
+        self.assertEqual((result.succeeded, result.failed), (1, 0))
+        api.assert_called_once()
+
+    def test_download_one_keeps_ytdlp_result(self):
+        item = {"bvid": "BV1xx", "page": 1, "title": "t", "url": "https://www.bilibili.com/video/BV1xx"}
+        with mock.patch.object(
+            bili_mod, "video_download_urls", return_value=core_mod.DownloadResult(True, 1, 0)
+        ), mock.patch.object(bili_mod, "_download_via_api") as api:
+            result = bili_mod._download_one(item, mock.Mock())
+        self.assertTrue(result.ok)
+        api.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

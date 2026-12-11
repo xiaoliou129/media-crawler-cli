@@ -188,6 +188,18 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 continue
             if collection and collection["kind"] == "single":
                 log(f"       [bilibili] 单个视频: {collection['title']}")
+                if not args.dry_run:
+                    ensure_ytdlp()
+                    single = bilibili.download_single(
+                        collection,
+                        url_opts,
+                        name=args.name,
+                        audio_only=args.audio_only,
+                        audio_format=args.audio_format,
+                        fmt=getattr(args, "fmt", None),
+                    )
+                    log(f"[bilibili] 下载完成: 成功 {single.succeeded}, 失败 {single.failed}")
+                    continue
 
         # 抖音主页: 批量下载该用户的作品
         if _is_douyin(info["final_url"]) and not args.images_only:

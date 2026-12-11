@@ -3,6 +3,8 @@
 ## 2026-12-11
 
 ### 新增
+- B 站 CDN 回退: yt-dlp 失败时改用 `playurl` 接口的 `baseUrl` + `backupUrl` 依次下载音视频, 再用 ffmpeg 合并; 绕开连接被拒绝的 PCDN 节点 (如 `mcdn.bilivideo.cn`)。
+- `crawler/bilibili.py` 新增 `download_single`, 单视频也走同样的回退链路; `TestBilibiliFallback` 新增 5 个离线用例, 总数 112 → 117。
 - 新增 `crawler/bilibili.py`: 解析 B 站单视频、多 P 视频与 UP 主合集, 支持 `b23.tv` 短链。
 - `auto` 命令自动识别合集/多 P: 用公开接口展开列表后逐个下载, 输出到 `<合集标题>/01 - 分集标题.mp4`; `--dry-run` 只列清单, `-n` 可并发, `--limit` 可截断。
 - 合集列表接口走 `stealth` 桥接 (优先 curl_cffi), 失败自动回退 requests; 无需登录即可读取列表。

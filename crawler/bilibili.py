@@ -11,21 +11,24 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
 from . import core
-from .core import DownloadOptions, DownloadResult, safe_name
+from .core import DownloadOptions, DownloadResult, resolve_bin, run_command, safe_name
+from .cookies import load_cookie_dict
 from .media import video_download_urls
 
 __all__ = [
     "BilibiliError",
     "download_collection",
+    "download_single",
     "expand",
     "is_bilibili",
     "parse_url",
@@ -114,11 +117,19 @@ def _get_json(
     session: requests.Session,
     timeout: float,
     stealth: str = "auto",
+    *,
+    params: dict[str, Any] | None = None,
+    cookie: str | None = None,
 ) -> dict[str, Any]:
     """请求 bilibili 接口, 优先 TLS 指纹后端, 失败回退 requests。"""
     from . import stealth as stealth_bridge
 
+    if params:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}{urlencode(params)}"
     headers = _session_headers()
+    if cookie:
+        headers["Cookie"] = cookie
     data: Any = None
     if stealth and stealth_bridge.normalize_mode(stealth) != "off":
         resp = stealth_bridge.get(url, headers=headers, timeout=timeout, backend=stealth)
@@ -366,6 +377,248 @@ def expand(
     return info
 
 
+_API_PLAYURL = "https://api.bilibili.com/x/player/playurl"
+
+
+def _opts_cookie(opts: DownloadOptions) -> str:
+    """拼出 opts 里的 Cookie 头。"""
+    parts = []
+    if opts.cookie:
+        parts.append(opts.cookie.strip().rstrip(";"))
+    if opts.cookie_file:
+        try:
+            cookies = load_cookie_dict(opts.cookie_file, domains=("bilibili",))
+        except Exception:  # noqa: BLE001
+            cookies = {}
+        if cookies:
+            parts.append("; ".join(f"{key}={value}" for key, value in cookies.items()))
+    return "; ".join(part for part in parts if part)
+
+
+def _pick_video_stream(dash: dict[str, Any]) -> dict[str, Any] | None:
+    """挑一个视频流: 优先 AVC (兼容性好), 再按清晰度。"""
+    streams = [item for item in (dash.get("video") or []) if item.get("baseUrl") or item.get("base_url")]
+    if not streams:
+        return None
+
+    def score(item: dict[str, Any]) -> tuple[int, int, int]:
+        codec = str(item.get("codecs") or "")
+        return (
+            1 if codec.startswith("avc1") else 0,
+            int(item.get("id") or 0),
+            int(item.get("bandwidth") or 0),
+        )
+
+    return max(streams, key=score)
+
+
+def _pick_audio_stream(dash: dict[str, Any]) -> dict[str, Any] | None:
+    """挑音质最高的音频流。"""
+    streams = [item for item in (dash.get("audio") or []) if item.get("baseUrl") or item.get("base_url")]
+    if not streams:
+        return None
+    return max(streams, key=lambda item: int(item.get("bandwidth") or 0))
+
+
+def _stream_urls(stream: dict[str, Any] | None) -> list[str]:
+    """返回主地址 + 备用地址 (去重保序)。"""
+    if not stream:
+        return []
+    raw = [stream.get("baseUrl") or stream.get("base_url") or ""]
+    raw += list(stream.get("backupUrl") or stream.get("backup_url") or [])
+    result: list[str] = []
+    for url in raw:
+        text = str(url or "")
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
+def _download_stream(
+    urls: list[str],
+    dest: Path,
+    opts: DownloadOptions,
+    headers: dict[str, str],
+    cookie: str,
+) -> bool:
+    """依次尝试多个 CDN 地址下载到 dest; 成功返回 True。"""
+    from . import stealth as stealth_bridge
+
+    for url in urls:
+        resp = stealth_bridge.download(
+            url,
+            dest,
+            headers=headers,
+            cookie=cookie or None,
+            timeout=opts.timeout,
+            backend=opts.stealth,
+        )
+        if resp is not None and resp.status < 400 and dest.is_file() and dest.stat().st_size > 0:
+            return True
+    session = opts.session()
+    fallback_headers = dict(headers)
+    if cookie:
+        fallback_headers["Cookie"] = cookie
+    for url in urls:
+        try:
+            with session.get(url, headers=fallback_headers, stream=True, timeout=opts.timeout) as r:
+                if r.status_code >= 400:
+                    continue
+                with open(dest, "wb") as fh:
+                    for chunk in r.iter_content(256 * 1024):
+                        if chunk:
+                            fh.write(chunk)
+            if dest.is_file() and dest.stat().st_size > 0:
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def _mux_av(
+    video_path: Path,
+    audio_path: Path | None,
+    output: Path,
+    opts: DownloadOptions,
+) -> bool:
+    """用 ffmpeg 把分离的音视频合并成 mp4。"""
+    ffmpeg = resolve_bin("ffmpeg")
+    if not ffmpeg:
+        return False
+    cmd = [ffmpeg, "-y"]
+    if opts.ffmpeg_quiet:
+        cmd += ["-loglevel", "error"]
+    cmd += ["-i", str(video_path)]
+    if audio_path is not None:
+        cmd += ["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"]
+    cmd += ["-c", "copy", "-movflags", "+faststart", str(output)]
+    return run_command(cmd).returncode == 0 and output.is_file() and output.stat().st_size > 0
+
+
+def _download_via_api(
+    bvid: str,
+    page: int,
+    opts: DownloadOptions,
+    *,
+    name: str | None = None,
+    audio_only: bool = False,
+    audio_format: str = "mp3",
+    **kwargs: Any,
+) -> bool:
+    """yt-dlp 失败时, 直接用 playurl 接口的 CDN 地址下载并合并。
+
+    B 站会给每个流多个 CDN 地址, 其中 PCDN (mcdn.bilivideo.cn) 在部分网络下
+    会被拒绝连接; yt-dlp 只用 baseUrl, 这里会依次尝试 baseUrl 与 backupUrl。
+    """
+    session = opts.session()
+    cookie = _opts_cookie(opts)
+    stealth = str(getattr(opts, "stealth", "auto") or "auto")
+    view = _get_json(
+        _API_VIEW.format(bvid=bvid),
+        session,
+        opts.timeout,
+        stealth,
+        cookie=cookie or None,
+    )
+    pages = view.get("pages") or []
+    chosen = pages[0] if pages else {}
+    for item in pages:
+        if int(item.get("page") or 0) == int(page or 1):
+            chosen = item
+            break
+    cid = str(chosen.get("cid") or "")
+    title = str(view.get("title") or bvid)
+    if not cid:
+        return False
+    data = _get_json(
+        _API_PLAYURL,
+        session,
+        opts.timeout,
+        stealth,
+        params={"bvid": bvid, "cid": cid, "fnval": 4048, "fourk": 1},
+        cookie=cookie or None,
+    )
+    dash = data.get("dash") or {}
+    out_dir = Path(opts.out_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = safe_name(name or title, bvid)
+    headers = {
+        "User-Agent": _BROWSER_UA,
+        "Referer": f"https://www.bilibili.com/video/{bvid}/",
+    }
+    headers.update(dict(getattr(opts, "headers", None) or {}))
+    with tempfile.TemporaryDirectory(prefix=".bili_", dir=str(out_dir)) as tmp:
+        tmpdir = Path(tmp)
+        audio_stream = _pick_audio_stream(dash)
+        if audio_only:
+            if audio_stream is None:
+                return False
+            audio_path = tmpdir / "audio.m4s"
+            if not _download_stream(_stream_urls(audio_stream), audio_path, opts, headers, cookie):
+                return False
+            return bool(
+                video_download_urls(
+                    [str(audio_path)],
+                    opts,
+                    method="ffmpeg",
+                    name=stem,
+                    audio_only=True,
+                    audio_format=audio_format,
+                )
+            )
+        video_stream = _pick_video_stream(dash)
+        if video_stream is None:
+            return False
+        video_path = tmpdir / "video.m4s"
+        if not _download_stream(_stream_urls(video_stream), video_path, opts, headers, cookie):
+            return False
+        audio_path: Path | None = None
+        if audio_stream is not None:
+            candidate = tmpdir / "audio.m4s"
+            if _download_stream(_stream_urls(audio_stream), candidate, opts, headers, cookie):
+                audio_path = candidate
+        return _mux_av(video_path, audio_path, out_dir / f"{stem}.mp4", opts)
+
+
+def _download_one(
+    item: dict[str, Any],
+    opts: DownloadOptions,
+    *,
+    name: str | None = None,
+    **kwargs: Any,
+) -> DownloadResult:
+    """先走 yt-dlp; 失败且能拿到 bvid 时改用接口直链。"""
+    result = video_download_urls([str(item["url"])], opts, method="yt-dlp", name=name, **kwargs)
+    if result:
+        return result
+    bvid = str(item.get("bvid") or "")
+    if not bvid:
+        return result
+    core.log(f"[bilibili] yt-dlp 失败, 改用接口 CDN 直链重试: {bvid}")
+    ok = _download_via_api(
+        bvid,
+        int(item.get("page") or 1),
+        opts,
+        name=name or str(item.get("title") or ""),
+        **kwargs,
+    )
+    return DownloadResult(ok=ok, succeeded=1 if ok else 0, failed=0 if ok else 1)
+
+
+def download_single(
+    info: dict[str, Any],
+    opts: DownloadOptions,
+    *,
+    name: str | None = None,
+    **kwargs: Any,
+) -> DownloadResult:
+    """下载单个视频 (含 yt-dlp 失败后的接口直链回退)。"""
+    videos = info.get("videos") or []
+    if not videos:
+        return DownloadResult(ok=False, succeeded=0, failed=0)
+    return _download_one(videos[0], opts, name=name, **kwargs)
+
+
 def download_collection(
     info: dict[str, Any],
     opts: DownloadOptions,
@@ -386,10 +639,9 @@ def download_collection(
         index = int(item.get("index") or 0)
         name = f"{index:02d} - {safe_name(str(item.get('title') or item.get('bvid') or 'video'), 'video')}"
         try:
-            sub = video_download_urls(
-                [str(item["url"])],
+            sub = _download_one(
+                item,
                 replace(opts, out_dir=root),
-                method="yt-dlp",
                 name=name,
                 **kwargs,
             )
