@@ -3,13 +3,39 @@
 
 用法:
     python -m PyInstaller --noconfirm --clean CrawlerTool.spec
-或直接双击 打包.bat
 
 说明:
-- 只打包 CrawlerTool.py 本体和 Python 依赖, 不打 yt-dlp / ffmpeg;
-  需要时把 yt-dlp.exe、ffmpeg.exe 放到 CrawlerTool.exe 同目录即可。
-- 配置文件和 ffmpeg 路径记录保存在 exe 同目录的 crawler_tool_config.json。
+- 单文件 exe 内已包含 Python 依赖、stealth 组件、tls_client.exe 及其 DLL、
+  CA 证书, 以及 build_assets/ 下的 ffmpeg.exe / ffprobe.exe / yt-dlp.exe
+  (存在才会打入), 运行时由 PyInstaller 解压到临时目录 (_MEIPASS),
+  主程序通过 core.BUNDLE_DIR 自动找到它们, 无需另外安装。
+- build_assets 里的文件体积较大, 不进 git; 发布前放到该目录即可。
 """
+
+from pathlib import Path
+
+ROOT = Path(SPECPATH)
+STEALTH = ROOT / "stealth"
+ASSETS = ROOT / "build_assets"
+
+datas = []
+for name in ("stealth.js", "tls_fetch.py", "profiles.py", "browser.py", "ca-bundle.crt"):
+    path = STEALTH / name
+    if path.is_file():
+        datas.append((str(path), "stealth"))
+
+binaries = []
+for path in sorted(STEALTH.glob("*.dll")):
+    binaries.append((str(path), "stealth"))
+tls_exe = STEALTH / "tls_client.exe"
+if tls_exe.is_file():
+    binaries.append((str(tls_exe), "stealth"))
+
+# 外部可执行依赖 (静态 ffmpeg / yt-dlp), 打进 _MEIPASS 根目录
+for name in ("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe"):
+    path = ASSETS / name
+    if path.is_file():
+        binaries.append((str(path), "."))
 
 hiddenimports = []
 try:  # requests 的可选加速模块, 有就带上
@@ -22,8 +48,8 @@ except Exception:  # noqa: BLE001
 a = Analysis(
     ["CrawlerTool.py"],
     pathex=[],
-    binaries=[],
-    datas=[],
+    binaries=binaries,
+    datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

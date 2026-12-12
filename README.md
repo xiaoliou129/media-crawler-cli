@@ -4,6 +4,17 @@
 
 > **免责声明**：本项目仅供个人学习网络协议、研究 HTTP 与媒体处理技术使用。请勿用于商业用途、批量抓取或侵犯他人版权。使用本工具产生的任何后果由使用者自行承担，作者不对任何滥用行为负责。
 
+## 下载即用版
+
+到 [Releases](https://github.com/xiaoliou129/media-crawler-cli/releases) 下载 `CrawlerTool.exe` 即可直接运行，无需安装 Python 或其它组件。
+
+单文件里已经包含 Python 运行时、requests/yt-dlp 等依赖、静态 ffmpeg/ffprobe、stealth TLS 客户端及其 DLL 和 CA 证书。首次启动时会解压到临时目录，体积较大、启动稍慢属于正常现象。
+
+```bat
+CrawlerTool.exe --help
+CrawlerTool.exe auto "https://www.bilibili.com/video/BV..."
+```
+
 ## 功能
 
 - **auto** 自动分析网址，判断是文件、图片、视频/音频还是网页媒体，自动选择下载策略

@@ -1,5 +1,10 @@
 # 更新日志
 
+## 2026-12-12
+
+### 发布
+- 发布 v1.5.0 Windows 单文件版 CrawlerTool.exe: 内置 Python 运行时与全部依赖, 包含静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书, 下载后可直接运行, 无需安装 Python 或其它组件。
+
 ## 2026-12-11
 
 ### 新增
