@@ -1,11 +1,12 @@
 # stealth —— 反爬识别辅助
 
 独立目录，主程序通过 `crawler/stealth.py` 桥接层按需加载；不可用或出错时自动回退
-`requests`，不影响原有功能。目前包含三部分：
+`requests`，不影响原有功能。目前包含四部分：
 
 1. **`tls_client.exe`**：用 msys2 g++ 编译的 TLS 指纹客户端，模拟 Chrome 的 TLS 套件/曲线与请求头。
 2. **`tls_fetch.py`**：Python 封装，支持 `curl_cffi` / `exe` 双后端、自动回退、重试与原子下载。
 3. **`stealth.js`**：无头 Edge/Chromium 的反检测注入脚本（主程序用 `--stealth-js` 开启，默认关闭）。
+4. **`browser.py` / `fingerprint.py`**：纯标准库 CDP 无头浏览器，以及一致的设备指纹（UA/UA-CH、屏幕、时区、WebGL、硬件）。
 
 ---
 
@@ -203,6 +204,15 @@ exe 仍然不一致的部分（OpenSSL 限制）：
 
 > 本机装有 FastGithub，会把部分域名劫持到本地 MITM，测指纹时请直连目标站。
 
+### 保持 Cookie 的会话
+
+`tls_fetch.Session` 会在多次请求间保留 Cookie：curl_cffi 后端用自身 Cookie 池；
+exe 后端没有连接池，库会手动解析 `Set-Cookie` 并在下一次请求带上。
+
+抖音单作品就是靠这个：分享页第一次请求由服务端下发匿名 `ttwid`，同一会话再请求一次，
+SSR 才会返回 `_ROUTER_DATA.videoInfoRes.item_list`。主程序入口是
+`crawler/stealth.py::session()`，因此单个作品不需要用户提供 Cookie。
+
 ---
 
 ## 二、反检测 JS
@@ -260,6 +270,11 @@ with Browser(headless=True, stealth_js=True) as page:
 主程序接入：抖音主页枚举优先走网络拦截（`crawler/douyin.py::_douyin_user_videos_capture`），
 取不到时回退 DOM 解析。被抖音验证码拦截时会打印提示而不是干等。
 
+单作品同理：分享页拿不到数据时，`crawler/douyin.py::_douyin_detail_headless` 会打开
+`https://www.douyin.com/video/<id>`，用 `wait_capture("aweme/v1/web/aweme/detail")`
+捕获页面**自己签名**的请求（`a_bogus` / `msToken` 由页面里的 `webmssdk` 计算）。
+这样无需复制或维护混淆的签名算法，SDK 更新后也不用改代码；代价是需要启动一次无头浏览器。
+
 命令行相关：
 
 ```bat
@@ -278,7 +293,61 @@ with Browser(headless=True, stealth_js=True) as page:
 
 ---
 
-## 四、注意
+## 四、设备指纹
+
+`fingerprint.py` 的参考对象是 [Camoufox](https://github.com/daijro/camoufox)（一个打过补丁的
+Firefox）。它的核心结论不是"加噪声"，而是**整台设备前后一致**：UA、UA-CH、platform、
+屏幕、硬件、时区、WebGL 如果互相矛盾，比不伪装更容易被判定为机器人。
+
+一台虚拟设备的字段：
+
+| 类别 | 内容 |
+|---|---|
+| 系统 | Windows / macOS / Linux 三套（UA、`navigator.platform`、oscpu 风格） |
+| Client Hints | `brands`、`fullVersionList`、`platform`、`architecture`、`bitness`、`wow64` |
+| 屏幕 | 分辨率、可用区域、`devicePixelRatio`、色深；`matchMedia` 的 width/resolution 同步 |
+| 硬件 | `hardwareConcurrency`、`deviceMemory` |
+| 语言/时区 | `languages`、`Intl` 时区、locale |
+| GPU | WebGL/WebGL2 的 vendor/renderer 与常见 `MAX_*` 参数 |
+| 其它 | plugins、mimeTypes、`navigator.webdriver`、touch 点数、权限查询 |
+
+```python
+from stealth.browser import Browser
+
+# 默认 fingerprint="auto"（跟随本机系统），相同 seed 得到同一台设备
+with Browser(headless=True, fingerprint="windows", fingerprint_seed=7) as page:
+    page.goto("https://example.com/")
+    print(page.identity.webgl_renderer)
+```
+
+命令行：
+
+```bat
+--fingerprint auto|windows|macos|linux|off    默认 auto
+```
+
+- `auto` 跟随宿主系统，避免"Windows 机器声称自己是 Mac"这种矛盾。
+- `off` 关闭，只保留原来的 UA 覆盖（仍会去掉 HeadlessChrome 标记）。
+- 图形界面里对应"设备指纹"下拉框，留空表示不传、由 CLI 默认值接管。
+
+### 与 Camoufox 的差异
+
+- Camoufox 在 Firefox C++ 层改写字段；这里通过 CDP + 页面脚本实现。
+  时区/locale 用 `Emulation.setTimezoneOverride` / `setLocaleOverride` 原生覆盖，
+  其余字段由 `Page.addScriptToEvaluateOnNewDocument` 注入。
+- **Canvas / Audio 不做噪声**。Camoufox 明确说明噪声本身就是罕见指纹，真实浏览器
+  不会在 `toDataURL()` 的像素里加扰动；本实现同样只覆盖 API 返回值。
+- **字体不伪造**。Camoufox 会打包目标系统的整套字体；这里跟随宿主系统字体，
+  因此默认 `auto` 才自洽。强行声称 macOS 字体列表会与文本测量结果冲突。
+- **WebRTC 不改写**。srflx 候选暴露的公网 IP 与 HTTP 出口相同，对爬虫不是额外泄漏，
+  改写 SDP 反而容易破坏视频站点。
+
+> 指纹不能解决所有问题：抖音主页的滑块/无感验证是服务端按 IP/账号风险下发的，
+> 浏览器侧再一致也只能降低触发概率。遇到验证页仍应 `--browser-visible` 手动过一次。
+
+---
+
+## 五、注意
 
 - 这两个组件只提高通过率，不保证 100% 不被识别。
 - 请遵守目标站点的 robots/服务条款，控制请求频率。

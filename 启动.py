@@ -202,6 +202,7 @@ NET_FIELDS = [
     Field("stealth_js", "无头浏览器反检测JS", "check", "--stealth-js", False, "实验性, 可能影响渲染"),
     Field("browser_visible", "显示浏览器窗口", "check", "--browser-visible", False, "手动过安全验证用"),
     Field("browser_profile", "浏览器配置目录", "dir", "--browser-profile", "", "留空用默认目录"),
+    Field("fingerprint", "设备指纹", "choice", "--fingerprint", "", "/auto/windows/macos/linux/off"),
 ]
 
 

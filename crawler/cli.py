@@ -205,22 +205,24 @@ def cmd_auto(args: argparse.Namespace) -> None:
         if _is_douyin(info["final_url"]) and not args.images_only:
             sec_uid = douyin_sec_uid(info["final_url"])
             if sec_uid:
-                if not url_opts.cookie_file and not url_opts.cookie:
-                    log("[提示] 抖音需要 Cookie, 当前没有任何可用 Cookie。")
-                    log("       请加 --cookies-file <浏览器导出的 JSON 或 cookies.txt>, 或 --cookie '...'")
-                    continue
                 limit = max(0, int(getattr(args, "douyin_limit", 0) or 0))
+                has_cookie = bool(url_opts.cookie_file or url_opts.cookie)
                 log(f"       [抖音] 主页批量下载 (数量: {'全部' if not limit else limit})")
-                videos = douyin_user_videos(
-                    sec_uid,
-                    session,
-                    cookie_file=url_opts.cookie_file,
-                    cookie=url_opts.cookie,
-                    timeout=args.timeout,
-                    limit=limit,
-                )
+                videos = []
+                if has_cookie:
+                    videos = douyin_user_videos(
+                        sec_uid,
+                        session,
+                        cookie_file=url_opts.cookie_file,
+                        cookie=url_opts.cookie,
+                        timeout=args.timeout,
+                        limit=limit,
+                    )
                 if not videos:
-                    log("[抖音] 接口被限制, 改用无头 Edge 渲染主页 ...")
+                    if has_cookie:
+                        log("[抖音] 接口被限制, 改用无头 Edge 渲染主页 ...")
+                    else:
+                        log("[抖音] 未提供 Cookie, 直接用无头 Edge 渲染主页 ...")
                     videos = douyin_user_videos_headless(
                         sec_uid,
                         limit=limit,
@@ -229,10 +231,12 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         stealth_js=getattr(args, "stealth_js", False),
                         headless=not getattr(args, "browser_visible", False),
                         profile_dir=getattr(args, "browser_profile", None),
+                        fingerprint=getattr(args, "fingerprint", "auto"),
                     )
                 if not videos:
-                    log("[提示] 未取到主页作品列表: 抖音该接口需要签名, 无头浏览器也未拿到。")
-                    log("       可把主页里要下载的视频链接一起粘贴给 auto (支持一次多个网址)。")
+                    log("[提示] 未取到主页作品列表: 接口需要签名, 无头浏览器也未拿到。")
+                    log("       被安全验证拦截时加 --browser-visible 手动完成一次验证后重试。")
+                    log("       也可把主页里要下载的视频链接一起粘贴给 auto (支持一次多个网址)。")
                     continue
                 log(f"[抖音] 共 {len(videos)} 个作品")
                 if args.dry_run:
@@ -259,22 +263,33 @@ def cmd_auto(args: argparse.Namespace) -> None:
         # 抖音网页接口需要 a_bogus / x-secsdk 签名, 优先用移动端分享页解析
         douyin_info = None
         if _is_douyin(info["final_url"]) and kind in ("page", "video") and not args.images_only:
-            if not url_opts.cookie_file and not url_opts.cookie:
-                log("[提示] 抖音需要 Cookie, 当前没有任何可用 Cookie。")
-                log("       请加 --cookies-file <浏览器导出的 JSON 或 cookies.txt>, 或 --cookie '...'")
-            else:
-                douyin_info = douyin_extract(
-                    info["final_url"],
-                    session,
-                    cookie_file=url_opts.cookie_file,
-                    cookie=url_opts.cookie,
-                    timeout=args.timeout,
-                    stealth=getattr(args, "stealth", "auto"),
-                )
-                if douyin_info:
-                    log(f"       [抖音] 已解析: {douyin_info['title']}")
+            stealth_mode = getattr(args, "stealth", "auto")
+            anonymous = not url_opts.cookie_file and not url_opts.cookie
+            if anonymous and stealth_mode != "off":
+                log("       [抖音] 未提供 Cookie, 先尝试匿名解析分享页 ...")
+            douyin_info = douyin_extract(
+                info["final_url"],
+                session,
+                cookie_file=url_opts.cookie_file,
+                cookie=url_opts.cookie,
+                timeout=args.timeout,
+                stealth=stealth_mode,
+                headless=not getattr(args, "browser_visible", False),
+                profile_dir=getattr(args, "browser_profile", None),
+                fingerprint=getattr(args, "fingerprint", "auto"),
+            )
+            if douyin_info:
+                log(f"       [抖音] 已解析: {douyin_info['title']}")
+            elif anonymous:
+                if stealth_mode == "off":
+                    log("[提示] 匿名解析需要 stealth, 当前是 --stealth off。")
+                    log("       去掉 --stealth off, 或加 --cookies-file / --cookie 后重试。")
                 else:
-                    log("[提示] 抖音分享页解析失败, 尝试 yt-dlp ...")
+                    log("[提示] 匿名解析失败 (作品可能被风控, 或该作品需要 Cookie)。")
+                    log("       稍后重试, 或加 --cookies-file <JSON 或 cookies.txt> / --cookie '...'。")
+                continue
+            else:
+                log("[提示] 抖音分享页解析失败, 尝试 yt-dlp ...")
 
         # auto: 音乐/视频站优先用 yt-dlp, 其余走 ffmpeg 直链
         method = args.method
@@ -431,6 +446,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="DIR",
         help="浏览器持久配置目录 (默认 LOCALAPPDATA/CrawlerTool/browser-profile)",
+    )
+    common.add_argument(
+        "--fingerprint",
+        choices=("auto", "windows", "macos", "linux", "off"),
+        default="auto",
+        help="无头浏览器设备指纹: auto(跟随本机系统)/windows/macos/linux/off",
     )
 
     parser = argparse.ArgumentParser(

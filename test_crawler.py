@@ -1321,6 +1321,266 @@ class TestDouyinProfile(unittest.TestCase):
         self.assertEqual(info["title"], "原神二创")
 
 
+def _share_payload(items):
+    return json.dumps(
+        {"loaderData": {"video_(id)/page": {"videoInfoRes": {"item_list": items}}}}
+    )
+
+
+def _share_html(items):
+    return "<html><script>window._ROUTER_DATA = " + _share_payload(items) + ";</script></html>"
+
+
+class _FakePage:
+    def __init__(self, text, url):
+        self.text = text
+        self.url = url
+
+
+class _FakeStealthSession:
+    """按顺序返回预置响应, 并记录每次 fetch 的地址。"""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+        self.closed = False
+
+    def fetch(self, url, headers=None):
+        self.calls.append((url, dict(headers or {})))
+        if not self.responses:
+            raise AssertionError(f"unexpected fetch: {url}")
+        return self.responses.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+class TestDouyinAnonymousShare(unittest.TestCase):
+    def _patch_time(self):
+        return (
+            mock.patch.object(dy_mod.time, "monotonic", lambda: 1000.0),
+            mock.patch.object(dy_mod.time, "sleep", lambda *a, **kw: None),
+        )
+
+    def test_items_from_share_html(self):
+        item = {"desc": "标题", "video": {"play_addr": {"url_list": ["https://v/1"]}}}
+        self.assertEqual(dy_mod._items_from_share_html(_share_html([item])), [item])
+        self.assertEqual(dy_mod._items_from_share_html("<html>no data</html>"), [])
+        self.assertEqual(dy_mod._items_from_share_html("_ROUTER_DATA = {bad"), [])
+        self.assertEqual(dy_mod._items_from_share_html(""), [])
+
+    def test_anonymous_retries_same_session(self):
+        """干净地址第一次只落 ttwid (items=0), 第二次同一会话才拿到数据。"""
+        item = {"desc": "匿名作品"}
+        clean_url = "https://www.iesdouyin.com/share/video/7716118809911790863/"
+        client = _FakeStealthSession([
+            _FakePage(_share_html([]), clean_url),                # 第 1 次: 空
+            _FakePage(_share_html([item]), clean_url),            # 第 2 次: 命中
+        ])
+        sleep_a, sleep_b = self._patch_time()
+        with mock.patch.object(dy_mod.stealth_bridge, "session", lambda **kw: client), \
+                sleep_a, sleep_b:
+            items = dy_mod._anonymous_share_items(
+                "https://v.douyin.com/5cyz01tZ1PU/",
+                "7716118809911790863",
+                10.0,
+                "auto",
+            )
+        self.assertEqual(items, [item])
+        self.assertEqual([call[0] for call in client.calls], [clean_url, clean_url])
+        self.assertEqual(client.calls[0][1]["Referer"], "https://www.douyin.com/")
+        self.assertTrue(client.closed)
+
+    def test_anonymous_falls_back_to_short_link(self):
+        """干净地址无效时, 再跳短链, 并用跳转后带 share_sign 的地址重试。"""
+        item = {"desc": "短链作品"}
+        clean_url = "https://www.iesdouyin.com/share/video/7716118809911790863/"
+        final_url = "https://www.iesdouyin.com/share/video/7716118809911790863/?share_sign=abc"
+        client = _FakeStealthSession([
+            _FakePage(_share_html([]), clean_url),
+            _FakePage(_share_html([]), clean_url),
+            _FakePage("<html>redirect</html>", final_url),        # 短链跳转
+            _FakePage(_share_html([item]), final_url),            # 最终地址命中
+        ])
+        sleep_a, sleep_b = self._patch_time()
+        with mock.patch.object(dy_mod.stealth_bridge, "session", lambda **kw: client), \
+                sleep_a, sleep_b:
+            items = dy_mod._anonymous_share_items(
+                "https://v.douyin.com/5cyz01tZ1PU/",
+                "7716118809911790863",
+                10.0,
+                "auto",
+            )
+        self.assertEqual(items, [item])
+        self.assertEqual(
+            [call[0] for call in client.calls],
+            [clean_url, clean_url, "https://v.douyin.com/5cyz01tZ1PU/", final_url],
+        )
+
+    def test_anonymous_without_session_returns_empty(self):
+        with mock.patch.object(dy_mod.stealth_bridge, "session", lambda **kw: None):
+            items = dy_mod._anonymous_share_items(
+                "https://v.douyin.com/5cyz01tZ1PU/", "7716118809911790863", 10.0, "off"
+            )
+        self.assertEqual(items, [])
+
+    def test_extract_uses_anonymous_when_no_cookie(self):
+        item = {
+            "desc": "匿名标题",
+            "author": {"nickname": "作者"},
+            "video": {"play_addr": {"uri": "v1", "url_list": ["https://v/play"]}},
+        }
+        with mock.patch.object(dy_mod, "load_cookie_dict", lambda *a, **kw: {}), \
+                mock.patch.object(dy_mod, "_parse_cookie_string", lambda value: {}), \
+                mock.patch.object(dy_mod, "_douyin_detail_api", lambda *a, **kw: None), \
+                mock.patch.object(dy_mod, "_anonymous_share_items", lambda *a, **kw: [item]), \
+                mock.patch.object(dy_mod, "_share_items",
+                                  lambda *a, **kw: self.fail("不应回退到 Cookie 路径")), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            info = ct.douyin_extract(
+                "https://www.iesdouyin.com/share/video/7716118809911790863/",
+                object(),
+            )
+        self.assertIsNotNone(info)
+        self.assertEqual(info["title"], "匿名标题")
+        self.assertEqual(info["author"], "作者")
+
+    def test_extract_skips_anonymous_when_cookie_given(self):
+        item = {"desc": "Cookie 标题", "video": {"play_addr": {"url_list": ["https://v/2"]}}}
+        with mock.patch.object(dy_mod, "load_cookie_dict", lambda *a, **kw: {}), \
+                mock.patch.object(dy_mod, "_parse_cookie_string", lambda value: {"sid": "x"}), \
+                mock.patch.object(dy_mod, "_douyin_detail_api", lambda *a, **kw: None), \
+                mock.patch.object(dy_mod, "_anonymous_share_items",
+                                  lambda *a, **kw: self.fail("有 Cookie 时不应走匿名路径")), \
+                mock.patch.object(dy_mod, "_share_items", lambda *a, **kw: [item]), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            info = ct.douyin_extract(
+                "https://www.iesdouyin.com/share/video/7716118809911790863/",
+                object(),
+                cookie="sid=x",
+            )
+        self.assertIsNotNone(info)
+        self.assertEqual(info["title"], "Cookie 标题")
+
+
+class _FakeCapturePage:
+    def __init__(self, hits):
+        self.hits = hits
+        self.goto_url = ""
+
+    def goto(self, url, *a, **kw):
+        self.goto_url = url
+
+    def wait_capture(self, pattern, *a, **kw):
+        self.pattern = pattern
+        return self.hits
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestDouyinHeadlessDetail(unittest.TestCase):
+    def test_capture_returns_matching_detail(self):
+        detail = {
+            "aweme_id": "7716118809911790863",
+            "desc": "无头标题",
+            "author": {"nickname": "作者"},
+            "video": {"play_addr": {"uri": "v1", "url_list": ["https://v/1"]}},
+        }
+        hits = [{"json": {"aweme_detail": detail}, "status": 200}]
+        page = _FakeCapturePage(hits)
+        seen = {}
+
+        class _Browser:
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+
+            def __enter__(self):
+                return page
+
+            def __exit__(self, *exc):
+                return False
+
+        with mock.patch.object(dy_mod.stealth_bridge, "browser_class", lambda: _Browser), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            got = dy_mod._douyin_detail_headless("7716118809911790863", timeout=5)
+
+        self.assertEqual(got, detail)
+        self.assertEqual(page.goto_url, "https://www.douyin.com/video/7716118809911790863")
+        self.assertIn("aweme/v1/web/aweme/detail", page.pattern)
+        self.assertTrue(seen["headless"])
+        self.assertEqual(seen["fingerprint"], "auto")
+
+    def test_capture_ignores_other_video(self):
+        hits = [{"json": {"aweme_detail": {"aweme_id": "999", "desc": "other"}}}]
+        page = _FakeCapturePage(hits)
+
+        class _Browser:
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return page
+
+            def __exit__(self, *exc):
+                return False
+
+        with mock.patch.object(dy_mod.stealth_bridge, "browser_class", lambda: _Browser), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            self.assertIsNone(dy_mod._douyin_detail_headless("7716118809911790863", timeout=5))
+
+    def test_extract_falls_back_to_headless(self):
+        detail = {
+            "aweme_id": "7716118809911790863",
+            "desc": "无头兜底",
+            "author": {"nickname": "作者"},
+            "video": {"play_addr": {"uri": "v1", "url_list": ["https://v/1"]}},
+        }
+        called = []
+
+        def fake_headless(aweme_id, **kwargs):
+            called.append((aweme_id, kwargs))
+            return detail
+
+        with mock.patch.object(dy_mod, "load_cookie_dict", lambda *a, **kw: {}), \
+                mock.patch.object(dy_mod, "_parse_cookie_string", lambda value: {}), \
+                mock.patch.object(dy_mod, "_anonymous_share_items", lambda *a, **kw: []), \
+                mock.patch.object(dy_mod, "_share_items", lambda *a, **kw: []), \
+                mock.patch.object(dy_mod, "_douyin_detail_headless", fake_headless), \
+                mock.patch.object(dy_mod.stealth_bridge, "normalize_mode", lambda mode: "auto"), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            info = ct.douyin_extract(
+                "https://www.iesdouyin.com/share/video/7716118809911790863/",
+                object(),
+                headless=True,
+            )
+
+        self.assertIsNotNone(info)
+        self.assertEqual(info["title"], "无头兜底")
+        self.assertEqual(called[0][0], "7716118809911790863")
+        self.assertTrue(called[0][1]["headless"])
+
+    def test_extract_skips_headless_when_stealth_off(self):
+        called = []
+        with mock.patch.object(dy_mod, "load_cookie_dict", lambda *a, **kw: {}), \
+                mock.patch.object(dy_mod, "_parse_cookie_string", lambda value: {}), \
+                mock.patch.object(dy_mod, "_anonymous_share_items", lambda *a, **kw: []), \
+                mock.patch.object(dy_mod, "_share_items", lambda *a, **kw: []), \
+                mock.patch.object(dy_mod, "_douyin_detail_headless",
+                                  lambda *a, **kw: called.append(a) or None), \
+                mock.patch.object(dy_mod.stealth_bridge, "normalize_mode", lambda mode: "off"), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            info = ct.douyin_extract(
+                "https://www.iesdouyin.com/share/video/7716118809911790863/",
+                object(),
+            )
+        self.assertIsNone(info)
+        self.assertEqual(called, [])
+
+
 class TestAwemeJson(unittest.TestCase):
     def test_extracts_ids_and_titles(self):
         payload = json.dumps(

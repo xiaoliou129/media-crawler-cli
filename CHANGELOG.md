@@ -2,8 +2,16 @@
 
 ## 2026-12-12
 
+### 新增
+- 新增 `stealth/fingerprint.py`: 生成前后一致的 Windows/macOS/Linux 设备身份 (UA/UA-CH、屏幕、硬件、时区、locale、WebGL、plugins), 参考 Camoufox 的思路; Canvas/Audio 不做噪声、字体跟随宿主系统。
+- 无头浏览器 `Browser` 默认 `fingerprint="auto"` (跟随本机系统), 通过 CDP 覆盖时区/locale/设备尺寸/UA, 并注入 `Page.addScriptToEvaluateOnNewDocument` 脚本; `--fingerprint auto|windows|macos|linux|off` 可切换, 图形界面新增"设备指纹"下拉框。
+- 抖音单作品默认不再要求 Cookie: 新增 `stealth_bridge.session` (会保持 Cookie 的 stealth 会话), 分享页首次请求由服务端下发匿名 `ttwid`, 同一会话重试即可拿到 `_ROUTER_DATA` 里的作品数据, 无需逆向 `a_bogus`/`X-Bogus`; `tls_fetch.Session` 的 exe 后端会手动累积 `Set-Cookie`。
+- 新增通用兜底: 分享页拿不到数据时, 用无头 Edge 打开视频页并捕获页面自己签名的 `aweme/v1/web/aweme/detail` 接口 (`_douyin_detail_headless`), 无需 Cookie、也无需复制/逆向 `a_bogus` 混淆代码; 单作品 CLI 已接线 `--browser-visible` / `--browser-profile` / `--fingerprint`。
+- CLI 单作品解析失败前不再直接落入必然 403 的 yt-dlp; 主页批量不再强制 Cookie, 无 Cookie 时直接用无头 Edge 渲染, 被验证拦截时提示 `--browser-visible`。
+- 单文件打包包含 `fingerprint.py`; 新增 `stealth/test_fingerprint.py` 12 个离线用例, `stealth/test_browser.py` 增 4 个指纹用例, `test_crawler.py` 增 6 个匿名分享页 + 4 个无头详情用例, `stealth/test_tls_fetch.py` 增 4 个 Cookie 用例 (stealth 合计 64, 主程序 127)。
+
 ### 发布
-- 发布 v1.5.0 Windows 单文件版 CrawlerTool.exe: 内置 Python 运行时与全部依赖, 包含静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书, 下载后可直接运行, 无需安装 Python 或其它组件。
+- 发布 v1.5.1 Windows 单文件版 CrawlerTool.exe: 内置 Python 运行时与全部依赖, 包含静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书、设备指纹与无头浏览器, 下载后可直接运行, 无需安装 Python 或其它组件。
 
 ## 2026-12-11
 

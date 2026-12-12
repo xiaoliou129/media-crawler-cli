@@ -216,6 +216,31 @@ def _cookie_header(cookie: Mapping[str, str] | str | None) -> str | None:
     return format_cookies(cookie)
 
 
+def _cookie_map(cookie: Mapping[str, str] | str | None) -> dict[str, str]:
+    """把 Mapping / Cookie 头字符串转成 {name: value}, 便于合并 Set-Cookie。"""
+    if not cookie:
+        return {}
+    if isinstance(cookie, Mapping):
+        return {str(key): str(value) for key, value in cookie.items() if key}
+    jar: dict[str, str] = {}
+    for part in str(cookie).split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            jar[name] = value
+    return jar
+
+
+def _merge_set_cookie(cookie: Mapping[str, str] | str | None, values: Sequence[str]) -> dict[str, str]:
+    """把响应的 Set-Cookie 原始值合并进现有 Cookie。"""
+    jar = _cookie_map(cookie)
+    for raw in values:
+        first = str(raw).split(";", 1)[0].strip()
+        name, sep, value = first.partition("=")
+        if sep and name.strip():
+            jar[name.strip()] = value.strip()
+    return jar
+
+
 def _last_header_block(raw: str) -> str:
     """只保留最后一个响应块 (去掉 100-continue / 重定向留下的中间头)。"""
     lines = raw.splitlines(keepends=True)
@@ -795,7 +820,14 @@ class Session:
         kwargs.update(overrides)
         chosen = _pick_backend(kwargs["backend"])
         client = self._curl_client() if chosen == "curl_cffi" else None
-        return _run(url, out_path=out_path, client=client, **kwargs)
+        if client is None and self.cookie and not overrides.get("cookie"):
+            # exe 后端没有连接池/Cookie 池, 显式带上已累积的 Cookie
+            kwargs["cookie"] = self.cookie
+        resp = _run(url, out_path=out_path, client=client, **kwargs)
+        if client is None and resp.cookies:
+            # 手动吸收 Set-Cookie, 让后续请求能复用 (例如抖音的 ttwid)
+            self.cookie = _merge_set_cookie(self.cookie, resp.cookies)
+        return resp
 
     def fetch(self, url: str, **kwargs) -> Response:
         return self._call(url, out_path=None, overrides=dict(kwargs))

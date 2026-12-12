@@ -384,5 +384,55 @@ class TestSession(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"ok")
 
 
+class TestSessionCookieJar(unittest.TestCase):
+    def test_merge_set_cookie(self):
+        jar = tls_fetch._merge_set_cookie(
+            "a=1; b=2",
+            [
+                "ttwid=abc; Path=/; Domain=.douyin.com; HttpOnly",
+                "  __ac_nonce = n1 ; Path=/",
+                "ttwid=def; Max-Age=3600",
+                "novalue",
+            ],
+        )
+        self.assertEqual(jar, {"a": "1", "b": "2", "ttwid": "def", "__ac_nonce": "n1"})
+
+    def test_merge_from_mapping(self):
+        jar = tls_fetch._merge_set_cookie({"ttwid": "old"}, ["ttwid=new"])
+        self.assertEqual(jar, {"ttwid": "new"})
+
+    def test_exe_backend_reuses_set_cookie(self):
+        calls = []
+
+        def fake_run(url, **kwargs):
+            calls.append((url, kwargs))
+            cookies = ["ttwid=abc; Path=/"] if len(calls) == 1 else []
+            return types.SimpleNamespace(cookies=cookies, status=200, body=b"{}")
+
+        session = tls_fetch.Session(profile="chrome", backend="exe")
+        with mock.patch.object(tls_fetch, "_pick_backend", lambda value: "exe"), \
+                mock.patch.object(tls_fetch, "_run", fake_run):
+            session.fetch("https://www.douyin.com/a")
+            session.fetch("https://www.iesdouyin.com/b")
+
+        self.assertIsNone(calls[0][1]["cookie"])
+        self.assertEqual(calls[1][1]["cookie"], {"ttwid": "abc"})
+        self.assertEqual(session.cookie, {"ttwid": "abc"})
+
+    def test_explicit_cookie_override_wins(self):
+        calls = []
+
+        def fake_run(url, **kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(cookies=[], status=200, body=b"{}")
+
+        session = tls_fetch.Session(profile="chrome", backend="exe", cookie={"a": "1"})
+        with mock.patch.object(tls_fetch, "_pick_backend", lambda value: "exe"), \
+                mock.patch.object(tls_fetch, "_run", fake_run):
+            session.fetch("https://example.com/", cookie={"b": "2"})
+
+        self.assertEqual(calls[0]["cookie"], {"b": "2"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

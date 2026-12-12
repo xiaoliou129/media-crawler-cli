@@ -11,8 +11,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 try:
+    from stealth import fingerprint as fingerprint_mod
     from stealth.browser import Browser
 except ImportError:  # 直接在 stealth/ 目录下运行
+    import fingerprint as fingerprint_mod  # type: ignore[no-redef]
     from browser import Browser  # type: ignore[no-redef]
 
 
@@ -110,6 +112,66 @@ class TestChallenge(unittest.TestCase):
     def test_normal_page_returns_empty(self):
         browser = make_browser([""])
         self.assertEqual(browser.challenge(), "")
+
+
+class TestFingerprintApply(unittest.TestCase):
+    def _browser(self):
+        browser = make_browser()
+        browser.log = lambda _msg: None
+        browser.user_agent = None
+        browser.language = "zh-CN,zh;q=0.9,en;q=0.8"
+        browser.width = 1400
+        browser.height = 1000
+        return browser
+
+    def test_apply_fingerprint_calls_cdp(self):
+        browser = self._browser()
+        fp = fingerprint_mod.generate("windows", seed=3)
+        browser._apply_fingerprint(fp)
+
+        calls = {method: params for method, params in browser.cdp.calls}
+        self.assertEqual(calls["Emulation.setTimezoneOverride"]["timezoneId"], fp.timezone)
+        self.assertEqual(calls["Emulation.setLocaleOverride"]["locale"], fp.locale)
+
+        metrics = calls["Emulation.setDeviceMetricsOverride"]
+        self.assertEqual(metrics["width"], 1400)
+        self.assertEqual(metrics["height"], 1000)
+        self.assertEqual(metrics["screenWidth"], fp.screen_width)
+        self.assertEqual(metrics["screenHeight"], fp.screen_height)
+        self.assertEqual(metrics["deviceScaleFactor"], fp.device_scale_factor)
+        self.assertFalse(metrics["mobile"])
+
+        ua = calls["Network.setUserAgentOverride"]
+        self.assertEqual(ua["userAgent"], fp.user_agent)
+        self.assertEqual(ua["platform"], fp.platform)
+        self.assertEqual(ua["userAgentMetadata"]["platform"], fp.ua_platform)
+        self.assertEqual(ua["acceptLanguage"], fp.accept_language)
+        self.assertEqual(browser.language, fp.accept_language)
+
+    def test_explicit_user_agent_wins(self):
+        browser = self._browser()
+        browser.user_agent = "Mozilla/5.0 Custom"
+        browser._apply_fingerprint(fingerprint_mod.generate("macos", seed=1))
+        ua = next(
+            params
+            for method, params in browser.cdp.calls
+            if method == "Network.setUserAgentOverride"
+        )
+        self.assertEqual(ua["userAgent"], "Mozilla/5.0 Custom")
+        self.assertEqual(ua["userAgentMetadata"]["platform"], "macOS")
+
+    def test_inject_fingerprint_script(self):
+        browser = self._browser()
+        fp = fingerprint_mod.generate("linux", seed=2)
+        browser._inject_fingerprint(fp)
+        method, params = browser.cdp.calls[0]
+        self.assertEqual(method, "Page.addScriptToEvaluateOnNewDocument")
+        self.assertIn("userAgentData", params["source"])
+        self.assertNotIn("__FP_JSON__", params["source"])
+
+    def test_default_fingerprint_is_auto(self):
+        self.assertEqual(Browser().fingerprint, "auto")
+        self.assertIsNone(Browser().identity)
 
 
 class TestOptions(unittest.TestCase):

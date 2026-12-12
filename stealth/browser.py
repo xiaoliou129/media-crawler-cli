@@ -28,6 +28,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 from urllib.parse import urlparse
 
+try:  # 作为 stealth.browser 导入
+    from . import fingerprint as fingerprint_mod
+except ImportError:  # 直接按文件导入 (测试/脚本)
+    import fingerprint as fingerprint_mod  # type: ignore[no-redef]
+
 __all__ = ["Browser", "BrowserError", "find_browser", "json_items"]
 
 _DEBUG_HOST = "127.0.0.1"
@@ -374,6 +379,8 @@ class Browser:
         disable_gpu: bool = True,
         extra_args: list[str] | None = None,
         profile_dir: str | Path | None = None,
+        fingerprint: Any = "auto",
+        fingerprint_seed: int | None = None,
         logger: Callable[[str], None] | None = None,
     ):
         self.executable = browser or find_browser()
@@ -388,6 +395,9 @@ class Browser:
         self.extra_args = list(extra_args or [])
         self.profile_dir = Path(profile_dir).expanduser().resolve() if profile_dir else None
         self._owned_profile = profile_dir is None
+        self.fingerprint = fingerprint
+        self.fingerprint_seed = fingerprint_seed
+        self.identity: fingerprint_mod.Fingerprint | None = None
         self.log = logger or (lambda _msg: None)
         self.proc: subprocess.Popen | None = None
         self.cdp: _Cdp | None = None
@@ -432,24 +442,83 @@ class Browser:
             self.cdp.call("Network.enable")
         except BrowserError:
             pass
+
+        identity = None
+        try:
+            identity = fingerprint_mod.resolve(self.fingerprint, seed=self.fingerprint_seed)
+        except ValueError as exc:
+            self.log(f"[浏览器] 指纹配置无效, 改用默认 UA: {exc}")
+        self.identity = identity
+
+        if identity is None:
+            try:
+                self.cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    width=self.width,
+                    height=self.height,
+                    deviceScaleFactor=1,
+                    mobile=False,
+                )
+            except BrowserError:
+                pass
+            if self.user_agent:
+                self.set_user_agent(self.user_agent)
+            else:
+                # headless UA 自带 HeadlessChrome/HeadlessEdg 标记, 默认覆盖
+                self.set_user_agent(_DESKTOP_UA)
+        else:
+            self._apply_fingerprint(identity)
+
+        self._inject_stealth()
+        if identity is not None:
+            self._inject_fingerprint(identity)
+        self._started = True
+        return self
+
+    # ------------------------------------------------------------------ 指纹
+    def _apply_fingerprint(self, fp: fingerprint_mod.Fingerprint) -> None:
+        """把身份里能由 CDP 原生覆盖的部分先设好, 其余交给注入脚本。"""
+        try:
+            self.cdp.call("Emulation.setTimezoneOverride", timezoneId=fp.timezone)
+        except BrowserError as exc:
+            self.log(f"[浏览器] 时区覆盖失败: {exc}")
+        try:
+            self.cdp.call("Emulation.setLocaleOverride", locale=fp.locale)
+        except BrowserError:
+            pass
         try:
             self.cdp.call(
                 "Emulation.setDeviceMetricsOverride",
                 width=self.width,
                 height=self.height,
-                deviceScaleFactor=1,
+                deviceScaleFactor=fp.device_scale_factor,
                 mobile=False,
+                screenWidth=fp.screen_width,
+                screenHeight=fp.screen_height,
             )
         except BrowserError:
             pass
-        if self.user_agent:
-            self.set_user_agent(self.user_agent)
-        else:
-            # headless UA 自带 HeadlessChrome/HeadlessEdg 标记, 默认覆盖
-            self.set_user_agent(_DESKTOP_UA)
-        self._inject_stealth()
-        self._started = True
-        return self
+        self.language = fp.accept_language
+        self.set_user_agent(
+            self.user_agent or fp.user_agent,
+            ua_metadata=fp.ua_metadata,
+            platform=fp.platform,
+        )
+        self.log(
+            f"[浏览器] 设备指纹: {fp.os_name} "
+            f"{fp.screen_width}x{fp.screen_height}@{fp.device_scale_factor:g} "
+            f"({fp.webgl_vendor})"
+        )
+
+    def _inject_fingerprint(self, fp: fingerprint_mod.Fingerprint) -> None:
+        try:
+            self.cdp.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                source=fp.to_js(),
+            )
+            self.log("[浏览器] 已注入设备指纹脚本")
+        except BrowserError as exc:
+            self.log(f"[浏览器] 指纹脚本注入失败: {exc}")
 
     def _inject_stealth(self) -> None:
         if not self.stealth_js:
@@ -497,13 +566,22 @@ class Browser:
         self.close()
 
     # ------------------------------------------------------------------ 页面
-    def set_user_agent(self, user_agent: str, *, metadata: bool = True) -> None:
+    def set_user_agent(
+        self,
+        user_agent: str,
+        *,
+        metadata: bool = True,
+        ua_metadata: dict[str, Any] | None = None,
+        platform: str | None = None,
+    ) -> None:
         params: dict[str, Any] = {
             "userAgent": user_agent,
             "acceptLanguage": self.language,
         }
         if metadata:
-            params["userAgentMetadata"] = _UA_METADATA
+            params["userAgentMetadata"] = ua_metadata or _UA_METADATA
+        if platform:
+            params["platform"] = platform
         self.cdp.call("Network.setUserAgentOverride", **params)
 
     def set_cookies(

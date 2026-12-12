@@ -168,10 +168,14 @@ python CrawlerTool.py video info D:\v\movie.mp4
 
 ```bash
 # 视频 / 图文（可直接粘贴整段分享口令，会自动取出其中的短链）
+# 单个作品不需要 Cookie：程序用匿名会话访问分享页，靠服务端下发的 ttwid 取数据
+python CrawlerTool.py "7.48 复制打开抖音... https://v.douyin.com/xxxx/ ..." -o D:\douyin
+
+# 也可以显式带上 Cookie（作品被风控时更稳）
 python CrawlerTool.py "7.48 复制打开抖音... https://v.douyin.com/xxxx/ ..." --cookies-file douyin.json -o D:\douyin
 
-# 已知作品链接
-python CrawlerTool.py "https://www.douyin.com/video/7704881215769155441" --cookies-file douyin.json
+# 已知作品链接（同样不需要 Cookie）
+python CrawlerTool.py "https://www.douyin.com/video/7704881215769155441"
 
 # 主页批量（0 或留空 = 全部）
 python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-file douyin.json --douyin-limit 40
@@ -182,9 +186,10 @@ python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-fil
 
 说明：
 
-- 抖音必须提供 Cookie（`--cookies-file` 或 `--cookie`），否则解析不到作品信息。
+- 单个作品默认无需 Cookie：先走匿名分享页（服务端下发 `ttwid`，同一会话重试即可拿数据）；分享页拿不到时，自动用无头 Edge 打开视频页，捕获页面**自己签名**的 `aweme/v1/web/aweme/detail` 接口（不复制/不逆向混淆的 `a_bogus` 代码）。`--stealth off` 时这两级都不可用，会回退到 Cookie / yt-dlp。
+- 作品被风控或需要更高权限时，仍建议提供 Cookie（`--cookies-file` 或 `--cookie`）。
 - 图文作品会按标题建目录，图片按 `001.webp`、`002.webp` 顺序命名，优先选择无水印地址。
-- 主页批量用无头 Edge 渲染，会自动注入 Cookie 并滚动加载，不弹窗、不占用鼠标；`--douyin-limit` 控制数量，`--videos-only` / `--audio-only` 可跳过图文作品。
+- 主页批量不强制 Cookie：有 Cookie 先走接口；没有或接口失败时，用无头 Edge 渲染主页并滚动加载，不弹窗、不占用鼠标。被安全验证拦截时加 `--browser-visible` 手动过一次（结果保存在 `--browser-profile`）。`--douyin-limit` 控制数量，`--videos-only` / `--audio-only` 可跳过图文作品。
 - 主页作品超过 8 个时自动开启多线程并行下载（默认 4 个，`--douyin-workers N` 可调，`0` 为串行）。
 - 单个作品失败不会中断整批，最后会汇总成功数量。
 - 视频下载时若系统 DNS 解析不了 CDN，会自动走 DoH + HTTP 回退（见「下载失败自动回退」）。
@@ -241,6 +246,7 @@ python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiond
 | `--stealth-js` | 无头浏览器注入反检测 JS（默认关） |
 | `--browser-visible` | 显示无头浏览器窗口，便于手动完成验证 |
 | `--browser-profile DIR` | 浏览器配置目录（复用 Cookie/登录态，默认 `%LOCALAPPDATA%\CrawlerTool\browser-profile`） |
+| `--fingerprint` | 设备指纹：`auto`（默认，跟随本机系统）/ `windows` / `macos` / `linux` / `off` |
 | `--dry-run` | 只分析，不下载 |
 
 ## TLS 指纹与反检测（可选）
@@ -275,7 +281,7 @@ CrawlerTool.py auto "https://..." --stealth off
 
 部分站点（例如需要登录才能访问的内容）需要用户自己提供 Cookie。本工具不内置任何账号信息，也不会自动上传 Cookie。
 
-- 抖音等自研解析的站点：用 `--cookies-file`（浏览器导出的 JSON 或 `cookies.txt`）或 `--cookie "name=value; ..."`
+- 抖音等自研解析的站点：单个作品会先尝试匿名解析（分享页自动下发 `ttwid`）；失败时可用 `--cookies-file`（浏览器导出的 JSON 或 `cookies.txt`）或 `--cookie "name=value; ..."`；主页批量仍需 Cookie
 - yt-dlp 相关命令（视频站 / 音乐）：可用 `--cookies-from-browser edge`（需先完全退出浏览器），或同样用 `--cookies-file`
 
 

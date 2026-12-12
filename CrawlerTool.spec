@@ -19,7 +19,7 @@ STEALTH = ROOT / "stealth"
 ASSETS = ROOT / "build_assets"
 
 datas = []
-for name in ("stealth.js", "tls_fetch.py", "profiles.py", "browser.py", "ca-bundle.crt"):
+for name in ("stealth.js", "tls_fetch.py", "profiles.py", "browser.py", "fingerprint.py", "ca-bundle.crt"):
     path = STEALTH / name
     if path.is_file():
         datas.append((str(path), "stealth"))

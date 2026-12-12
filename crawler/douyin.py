@@ -175,9 +175,201 @@ def _douyin_info_from_detail(aweme_id: str, detail: dict) -> dict | None:
     }
 
 
+def _follow_share_url(
+    url: str,
+    session: requests.Session,
+    timeout: float,
+    stealth: str = "auto",
+) -> str:
+    """跟随短链跳转, 保留 iesdouyin 分享页 URL 上的 mid/did/iid/share_sign 等参数。
+
+    抖音的 SSR 只有在这些分享参数存在时才会下发 videoInfoRes.item_list；
+    把它们丢掉、只保留作品 ID 去拼干净地址, 匿名访问时就会拿到空数据。
+    """
+    if re.search(r"iesdouyin\.com/share/(?:video|note)/\d{6,}", url):
+        return url
+    headers = {"User-Agent": _MOBILE_UA}
+    resp = stealth_bridge.get(url, headers=headers, timeout=timeout, backend=stealth)
+    if resp is not None and resp.status < 400 and resp.url:
+        final = str(resp.url)
+        if final:
+            return final
+    try:
+        r = session.get(
+            url, headers=headers, allow_redirects=True, timeout=timeout, stream=True
+        )
+        final = r.url
+        r.close()
+        return final or url
+    except Exception:  # noqa: BLE001
+        return url
+
+
+def _items_from_share_html(html: str) -> list[dict]:
+    """从分享页 HTML 的 _ROUTER_DATA 里取出作品列表, 失败返回空表。"""
+    marker = html.find("_ROUTER_DATA")
+    if marker < 0:
+        return []
+    start = html.find("{", marker)
+    if start < 0:
+        return []
+    try:
+        data, _ = json.JSONDecoder().raw_decode(html[start:])
+    except Exception:  # noqa: BLE001
+        return []
+    page = (data.get("loaderData") or {}).get("video_(id)/page") or {}
+    items = (page.get("videoInfoRes") or {}).get("item_list") or []
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _share_items(
+    urls: list[str],
+    session: requests.Session,
+    headers: dict[str, str],
+    cookies: dict[str, str] | None,
+    timeout: float,
+    stealth: str,
+) -> list[dict]:
+    """按顺序尝试多个分享页地址, 返回第一个带作品数据的 item_list。"""
+    for page_url in urls:
+        html = ""
+        for attempt in range(2):
+            html = _share_page_html(page_url, session, headers, cookies, timeout, stealth)
+            if html:
+                break
+            if attempt == 0:
+                time.sleep(2.0)
+        items = _items_from_share_html(html) if html else []
+        if items:
+            return items
+    return []
+
+
+def _anonymous_share_items(
+    url: str,
+    aweme_id: str,
+    timeout: float,
+    stealth: str,
+) -> list[dict]:
+    """无 Cookie 时用保持 Cookie 的 stealth 会话解析分享页。
+
+    抖音会在短链跳转的 Set-Cookie 里下发 ``ttwid``; 在同一个会话里带着它
+    再请求分享页, SSR 才会渲染 ``videoInfoRes.item_list``。而 ``stealth_bridge.get``
+    每次都是全新连接、丢掉 Cookie, 所以匿名请求干净地址时拿到的是空列表。
+    """
+    global _SHARE_LAST
+    client = stealth_bridge.session(
+        backend=stealth,
+        headers={"User-Agent": _MOBILE_UA},
+        timeout=timeout,
+    )
+    if client is None:
+        return []
+
+    def _fetch(page_url: str):
+        global _SHARE_LAST
+        with _SHARE_LOCK:
+            wait = _SHARE_LAST + _SHARE_MIN_INTERVAL - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                return client.fetch(
+                    page_url, headers={"Referer": "https://www.douyin.com/"}
+                )
+            finally:
+                _SHARE_LAST = time.monotonic()
+
+    try:
+        # 先试干净地址: 新会话第一次请求落下 ttwid, 第二次 SSR 才带数据,
+        # 常见情况两次请求即可, 比先跳短链更省一次往返。
+        clean_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
+        candidates: list[str] = [clean_url]
+        if url and url not in candidates:
+            candidates.append(url)
+
+        # 每个地址最多试两次; 短链跳转后若拿到带 share_sign 的地址,
+        # 追加到候选末尾再试 (部分受限作品需要这些参数)。
+        last_status = 0
+        last_size = 0
+        for page_url in candidates:
+            for _attempt in range(2):
+                page = _fetch(page_url)
+                last_status = int(getattr(page, "status", 0) or 0)
+                last_size = len(page.text or "")
+                items = _items_from_share_html(page.text or "")
+                if items:
+                    return items
+                if (
+                    page.url
+                    and page.url != page_url
+                    and "iesdouyin.com/share/" in page.url
+                    and page.url not in candidates
+                ):
+                    # 短链已跳到真实分享页, 不必重复请求短链, 直接处理新地址
+                    candidates.append(page.url)
+                    break
+        log(f"[抖音] 匿名分享页未返回数据 (最后响应 {last_status} / {last_size}B)。")
+        return []
+    except Exception as exc:  # noqa: BLE001
+        log(f"[抖音] 匿名解析分享页失败: {exc}")
+        return []
+    finally:
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _douyin_detail_headless(
+    aweme_id: str,
+    *,
+    headless: bool = True,
+    timeout: float = 15.0,
+    profile_dir: str | Path | None = None,
+    fingerprint: str = "auto",
+) -> dict | None:
+    """用无头浏览器打开作品页, 捕获页面自己发出的 web detail 接口。
+
+    这条路径最通用: 页面会执行抖音自己的 ``webmssdk`` 生成 ``a_bogus``/``msToken``,
+    我们只读取它已经签好名的响应, 不需要复制或逆向混淆代码, 也不需要 Cookie。
+    """
+    browser_cls = stealth_bridge.browser_class()
+    if browser_cls is None:
+        log("[抖音] 无头浏览器不可用, 跳过接口捕获。")
+        return None
+    try:
+        with browser_cls(
+            headless=headless,
+            logger=log,
+            profile_dir=profile_dir,
+            fingerprint=fingerprint,
+        ) as page:
+            page.goto(f"https://www.douyin.com/video/{aweme_id}")
+            hits = page.wait_capture(
+                "aweme/v1/web/aweme/detail",
+                json_only=True,
+                timeout=max(5.0, timeout),
+            )
+            for hit in hits:
+                detail = (hit.get("json") or {}).get("aweme_detail")
+                if isinstance(detail, dict):
+                    if not detail.get("aweme_id") or str(detail["aweme_id"]) == aweme_id:
+                        return detail
+            log("[抖音] 无头浏览器未捕获到作品接口 (可能触发了安全验证)。")
+            return None
+    except Exception as exc:  # noqa: BLE001
+        log(f"[抖音] 无头详情解析失败: {exc}")
+        return None
+
+
 __all__ = [
     "_douyin_aweme_id",
     "douyin_extract",
+    "_follow_share_url",
+    "_items_from_share_html",
+    "_anonymous_share_items",
+    "_douyin_detail_headless",
+    "_share_items",
     "_IMAGE_SUFFIXES",
     "_image_suffix",
     "douyin_save_images",
@@ -228,12 +420,18 @@ def douyin_extract(
     cookie: str | None = None,
     timeout: float = 30.0,
     stealth: str = "auto",
+    headless: bool = True,
+    profile_dir: str | Path | None = None,
+    fingerprint: str = "auto",
 ) -> dict | None:
-    """通过移动端分享页解析抖音视频 (需要 Cookie), 返回标题与播放地址。
+    """通过移动端分享页解析抖音视频, 优先匿名解析。
 
     抖音网页版 detail 接口需要 a_bogus / x-secsdk 签名, 但移动端分享页
     `iesdouyin.com/share/video/<id>/` 的 _ROUTER_DATA 里仍带有 play_addr,
     再用 aweme.snssdk.com 的 play 接口换取无水印 CDN 地址。
+
+    没有 Cookie 时先走匿名会话: 短链跳转会让服务端下发 ``ttwid``, 同一会话
+    再请求分享页就能拿到 SSR 数据, 不需要逆向签名。
     """
     aweme_id = _douyin_aweme_id(url, session, timeout)
     if not aweme_id:
@@ -243,49 +441,50 @@ def douyin_extract(
     cookies = load_cookie_dict(cookie_file, domains=("douyin", "snssdk", "bytedance"))
     cookies.update(_parse_cookie_string(cookie))
 
-    # 首选 App 接口: 不需要签名, 直接返回无水印 CDN 地址, 也不会触发分享页的 argus 风控
-    detail = _douyin_detail_api(
-        aweme_id, session, cookies=cookies, timeout=timeout, stealth=stealth
-    )
+    # App 接口在没有 Cookie 时只返回空 body, 跳过可少发 6 次请求
+    detail = None
+    if cookies:
+        detail = _douyin_detail_api(
+            aweme_id, session, cookies=cookies, timeout=timeout, stealth=stealth
+        )
     if detail:
         info = _douyin_info_from_detail(aweme_id, detail)
         if info:
             return info
         log("[抖音] App 接口返回的数据不完整, 改用分享页解析 ...")
 
-    share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
     share_headers = {"User-Agent": _MOBILE_UA, "Referer": "https://www.douyin.com/"}
-    html = ""
-    for attempt in range(3):
-        html = _share_page_html(share_url, session, share_headers, cookies, timeout, stealth)
-        if html and "_ROUTER_DATA" in html:
-            break
-        html = ""
-        if attempt < 2:
-            wait = 2.0 * (attempt + 1)
-            log(f"[抖音] 分享页被风控, {wait:.0f} 秒后重试 ({attempt + 1}/2) ...")
-            time.sleep(wait)
-    if not html:
-        log("[抖音] 分享页仍被风控 (argus 验证页), 跳过该作品。")
-        return None
-    marker = html.find("_ROUTER_DATA")
-    if marker < 0:
-        log("[抖音] 分享页结构已变化, 未找到 _ROUTER_DATA。")
-        return None
-    start = html.find("{", marker)
-    if start < 0:
-        log("[抖音] 分享页数据格式异常。")
-        return None
-    try:
-        data, _ = json.JSONDecoder().raw_decode(html[start:])
-    except Exception as exc:  # noqa: BLE001
-        log(f"[抖音] 解析分享页数据失败: {exc}")
-        return None
+    items: list[dict] = []
+    if not cookies:
+        items = _anonymous_share_items(url, aweme_id, timeout, stealth)
 
-    page = (data.get("loaderData") or {}).get("video_(id)/page") or {}
-    items = (page.get("videoInfoRes") or {}).get("item_list") or []
     if not items:
-        log("[抖音] 分享页没有返回视频信息: Cookie 缺失或已失效。")
+        candidates: list[str] = []
+        resolved = _follow_share_url(url, session, timeout, stealth)
+        if re.search(r"iesdouyin\.com/share/(?:video|note)/\d{6,}", resolved or ""):
+            candidates.append(resolved)
+        clean_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
+        if clean_url not in candidates:
+            candidates.append(clean_url)
+
+        items = _share_items(
+            candidates, session, share_headers, cookies or None, timeout, stealth
+        )
+    if not items and not cookies and headless and stealth_bridge.normalize_mode(stealth) != "off":
+        log("[抖音] 分享页未返回数据, 改用无头浏览器读取接口 ...")
+        detail = _douyin_detail_headless(
+            aweme_id,
+            headless=headless,
+            timeout=min(20.0, max(8.0, timeout / 2)),
+            profile_dir=profile_dir,
+            fingerprint=fingerprint,
+        )
+        if detail:
+            info = _douyin_info_from_detail(aweme_id, detail)
+            if info:
+                return info
+    if not items:
+        log("[抖音] 分享页没有返回视频信息 (可能被风控, 或该作品需要 Cookie), 已跳过。")
         return None
 
     item = items[0]
@@ -378,6 +577,8 @@ def douyin_download_item(
         cookie_file=cookie_file,
         cookie=cookie,
         timeout=timeout,
+        # 批量下载可能多线程并发, 这里不再为每个作品启动无头浏览器
+        headless=False,
     )
     if not detail:
         return "fail", f"[跳过] {label} 解析失败: {item['title']}"
@@ -955,6 +1156,7 @@ def _douyin_user_videos_capture(
     stealth_js: bool = False,
     headless: bool = True,
     profile_dir: str | Path | None = None,
+    fingerprint: str = "auto",
 ) -> list[dict[str, str]]:
     """用无头浏览器拦截 /aweme/post 接口, 直接从 JSON 收集作品。"""
     found: dict[str, dict[str, str]] = {}
@@ -965,6 +1167,7 @@ def _douyin_user_videos_capture(
         stealth_js=True if stealth_js else None,
         logger=log,
         profile_dir=profile_dir,
+        fingerprint=fingerprint,
     ) as page:
         safe_cookies = _browser_cookies(cookies)
         if safe_cookies:
@@ -1028,6 +1231,7 @@ def douyin_user_videos_headless(
     stealth_js: bool = False,
     headless: bool = True,
     profile_dir: str | Path | None = None,
+    fingerprint: str = "auto",
 ) -> list[dict[str, str]]:
     """用无头浏览器枚举抖音主页作品。
 
@@ -1057,6 +1261,7 @@ def douyin_user_videos_headless(
                 stealth_js=stealth_js,
                 headless=headless,
                 profile_dir=profile_dir,
+                fingerprint=fingerprint,
             )
         except Exception as exc:  # noqa: BLE001
             log(f"[抖音] 接口拦截模式失败: {exc}")

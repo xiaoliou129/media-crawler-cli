@@ -25,6 +25,7 @@ __all__ = [
     "format_cookies",
     "get",
     "normalize_mode",
+    "session",
 ]
 
 MODES = ("auto", "curl_cffi", "exe", "off")
@@ -164,6 +165,40 @@ def get(
         )
     except Exception as exc:  # noqa: BLE001
         core.log(f"[stealth] 请求失败, 回退 requests: {exc}")
+        return None
+
+
+def session(
+    *,
+    backend: str | None = "auto",
+    headers: Mapping[str, str] | None = None,
+    timeout: float = 30.0,
+    impersonate: str | None = None,
+):
+    """返回一个会保持 Cookie 的 stealth 会话; 不可用时返回 None。
+
+    抖音分享页的 ``ttwid`` 是短链跳转时通过 Set-Cookie 下发的, 必须在
+    同一会话里带上去请求分享页, SSR 才会渲染 ``videoInfoRes.item_list``。
+    ``tls_fetch.Session`` 在 curl_cffi 后端复用连接与 Cookie 池。
+    """
+    mode = normalize_mode(backend)
+    if mode == "off":
+        return None
+    module = _load_module()
+    if module is None:
+        return None
+    factory = getattr(module, "Session", None)
+    if factory is None:
+        return None
+    try:
+        return factory(
+            backend=mode,
+            headers=dict(headers or {}),
+            timeout=timeout,
+            impersonate=impersonate,
+        )
+    except Exception as exc:  # noqa: BLE001
+        core.log(f"[stealth] 会话初始化失败: {exc}")
         return None
 
 
