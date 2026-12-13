@@ -31,6 +31,11 @@ tls_exe = STEALTH / "tls_client.exe"
 if tls_exe.is_file():
     binaries.append((str(tls_exe), "stealth"))
 
+# 原生加速模块 (native/build.bat 产物, 存在才会打入)
+native_exe = ROOT / "native" / "fastmedia.exe"
+if native_exe.is_file():
+    binaries.append((str(native_exe), "native"))
+
 # 外部可执行依赖 (静态 ffmpeg / yt-dlp), 打进 _MEIPASS 根目录
 for name in ("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe"):
     path = ASSETS / name

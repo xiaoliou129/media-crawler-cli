@@ -31,6 +31,7 @@ import crawler.douyin as dy_mod  # noqa: E402
 import crawler.downloader as dl_mod  # noqa: E402
 import crawler.images as img_mod  # noqa: E402
 import crawler.media as media_mod  # noqa: E402
+import crawler.native as native_mod  # noqa: E402
 import crawler.stealth as stealth_mod  # noqa: E402
 import crawler.web as web_mod  # noqa: E402
 
@@ -2002,6 +2003,144 @@ class TestBilibiliFallback(unittest.TestCase):
             result = bili_mod._download_one(item, mock.Mock())
         self.assertTrue(result.ok)
         api.assert_not_called()
+
+
+# ============================ 原生加速模块 ============================
+class TestNative(unittest.TestCase):
+    EXTS = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"}
+
+    HTML = (
+        '<img src="a.jpg">'
+        '<img src="/b.png" data-src="lazy.webp" srcset="s1.jpg 1x, s2.jpg 2x">'
+        '<img src="data:image/png;base64,xx">'
+        '<img src="javascript:void(0)">'
+        '<img src="a.jpg?x=1&amp;y=2">'
+        '<img src="&#106;.jpg">'
+        '<img src="&hellip;.jpg">'
+        '<IMG SRC="A.JPG">'
+        '<img src="a.jpg" src="b.jpg">'
+        '<img src="../up.jpg">'
+        '<img src="//cdn.example.com/x.jpg">'
+        "<script>var x = \"<img src='evil.jpg'>\";</script>"
+        "<!-- <img src='hidden.jpg'> -->"
+        '<video src="v.mp4"><source src="s.m3u8"></video>'
+        '<p>https:\\/\\/cdn.example.com\\/v.mp4</p>'
+    )
+
+    BASES = (
+        "https://example.com/page",
+        "https://example.com/dir/page.html",
+        "http://example.com/a/b/c?q=1#frag",
+        "file:///C:/tmp/dir/page.html",
+    )
+
+    def test_missing_exe_falls_back(self):
+        big = self.HTML + " " * native_mod.MIN_HTML_CHARS
+        with mock.patch.object(native_mod, "exe_path", return_value=None):
+            self.assertIsNone(native_mod.extract_images(big, "https://x/", self.EXTS))
+            self.assertIsNone(native_mod.extract_videos(big, "https://x/"))
+            self.assertIsNone(native_mod.names_from_urls(["https://x/a.jpg"] * 5000))
+            self.assertEqual(
+                img_mod.extract_image_urls(big, "https://x/", self.EXTS)[0],
+                "https://x/a.jpg",
+            )
+            self.assertIn(
+                "https://x/v.mp4", web_mod.extract_video_urls(big, "https://x/")
+            )
+
+    def test_broken_exe_returns_none(self):
+        bogus = Path(tempfile.gettempdir()) / "no-such-fastmedia.exe"
+        with mock.patch.object(native_mod, "exe_path", return_value=bogus):
+            self.assertIsNone(native_mod._request("img", "", "<html></html>"))
+
+    def test_small_batches_skip_exe(self):
+        with mock.patch.object(native_mod, "_request") as request:
+            self.assertIsNone(native_mod.names_from_urls(["https://x/a.jpg"] * 100))
+            self.assertIsNone(native_mod.safe_names(["a.jpg"] * 100))
+        request.assert_not_called()
+
+    def test_small_html_skips_exe(self):
+        with mock.patch.object(native_mod, "_request") as request:
+            self.assertEqual(
+                img_mod.extract_image_urls('<img src="a.jpg">', "https://x/", self.EXTS),
+                ["https://x/a.jpg"],
+            )
+            self.assertEqual(
+                web_mod.extract_video_urls('<video src="a.mp4">', "https://x/"),
+                ["https://x/a.mp4"],
+            )
+        request.assert_not_called()
+        with mock.patch.object(native_mod, "_request", return_value=None) as request:
+            img_mod.extract_image_urls(
+                self.HTML + " " * native_mod.MIN_HTML_CHARS, "https://x/", self.EXTS
+            )
+        request.assert_called_once()
+
+    def test_unencodable_input_returns_none(self):
+        self.assertIsNone(native_mod.names_from_urls(["https://x/a\nb.jpg"] * 5000))
+        self.assertIsNone(native_mod.safe_names(["a\nb"] * 5000))
+        self.assertIsNone(native_mod.extract_images("<x>", "https://x/\na", self.EXTS))
+
+    @unittest.skipUnless(native_mod.available(), "native/fastmedia.exe 未编译")
+    def test_images_match_python(self):
+        for base in self.BASES:
+            for allow_file in (False, True):
+                self.assertEqual(
+                    native_mod.extract_images(self.HTML, base, self.EXTS, allow_file),
+                    img_mod._extract_image_urls_py(self.HTML, base, self.EXTS, allow_file),
+                    msg=f"base={base} allow_file={allow_file}",
+                )
+
+    @unittest.skipUnless(native_mod.available(), "native/fastmedia.exe 未编译")
+    def test_videos_match_python(self):
+        for base in self.BASES:
+            self.assertEqual(
+                native_mod.extract_videos(self.HTML, base),
+                web_mod._extract_video_urls_py(self.HTML, base),
+                msg=f"base={base}",
+            )
+
+    @unittest.skipUnless(native_mod.available(), "native/fastmedia.exe 未编译")
+    def test_ext_filter_matches_python(self):
+        html = '<img src="a.jpg"><img src="b.png">'
+        for exts in ({"png"}, {"jpg", "png"}, {"JPG"}, {".jpg"}):
+            self.assertEqual(
+                native_mod.extract_images(html, "https://x/", exts),
+                img_mod._extract_image_urls_py(html, "https://x/", exts),
+                msg=f"exts={exts}",
+            )
+        # 空扩展名集合无法用行协议表达, 原生侧放弃, 由调用方回退
+        self.assertIsNone(native_mod.extract_images(html, "https://x/", set()))
+        self.assertEqual(img_mod.extract_image_urls(html, "https://x/", set()), [])
+        # 非 ASCII 扩展名的大小写规则与 C++ 不同, 原生侧同样放弃
+        self.assertIsNone(native_mod.extract_images(html, "https://x/", {"Ä"}))
+        self.assertEqual(img_mod.extract_image_urls(html, "https://x/", {"Ä"}), [])
+
+    @unittest.skipUnless(native_mod.available(), "native/fastmedia.exe 未编译")
+    def test_names_match_python(self):
+        urls = [
+            "https://x.com/a.jpg",
+            "https://x.com/dir/b%20c.png",
+            "https://x.com/dir/",
+            "https://x.com",
+            "https://x.com/a;b.jpg",
+            "https://x.com/a.jpg?x=1#frag",
+            "https://x.com/%E4%B8%AD.jpg",
+            "https://x.com/中文.jpg",
+            "https://x.com/a%00b.jpg",
+            "https://x.com/a%zz.jpg",
+            "https://x.com/.hidden",
+            "file:///C:/tmp/a:b*c?.jpg",
+        ]
+        values = urls * 500
+        self.assertEqual(
+            native_mod.names_from_urls(values),
+            [core_mod.name_from_url(u) for u in values],
+        )
+
+    @unittest.skipUnless(native_mod.available(), "native/fastmedia.exe 未编译")
+    def test_invalid_utf8_name_falls_back(self):
+        self.assertIsNone(native_mod.names_from_urls(["https://x.com/a%FF.jpg"] * 5000))
 
 
 if __name__ == "__main__":

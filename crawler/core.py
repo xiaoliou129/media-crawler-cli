@@ -108,7 +108,7 @@ def _bundle_dir() -> Path:
 APP_DIR = _app_dir()
 BUNDLE_DIR = _bundle_dir()
 CONFIG_FILE = APP_DIR / "crawler_tool_config.json"
-__version__ = "1.5.1"
+__version__ = "1.5.2"
 DEFAULT_CONFIG = {"ffmpeg": "", "ffprobe": "", "ffplay": ""}
 DEBUG = False
 
@@ -359,7 +359,12 @@ def download(
                 log("[错误] 多个 URL 时 -o 必须是目录。")
                 return DownloadResult(False)
             dest.mkdir(parents=True, exist_ok=True)
-            targets = [dest / name_from_url(u) for u in urls]
+            from .native import names_from_urls
+
+            names = names_from_urls(urls)
+            if names is None:
+                names = [name_from_url(u) for u in urls]
+            targets = [dest / name for name in names]
         else:
             if dest.exists() and dest.is_dir():
                 dest = dest / name_from_url(urls[0])

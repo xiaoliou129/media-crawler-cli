@@ -24,4 +24,9 @@
 !stealth/build.bat
 !stealth/README.md
 !stealth/ca-bundle.crt
-!stealth/build.bat
+!native/
+!native/*.cpp
+!native/*.h
+!native/*.bat
+!native/*.py
+!native/*.md

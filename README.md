@@ -72,7 +72,18 @@ crawler/
 ├── cookies.py     Cookie 文件转换与解析
 ├── douyin.py      抖音解析、图文/视频下载、主页无头浏览器枚举
 ├── web.py         网页类型探测与页面媒体提取
+├── native.py      可选原生加速 (native/fastmedia.exe) 的调用与回退
 └── cli.py         config / deps / auto 子命令、参数解析与 main()
+```
+
+`native/` 存放 C++ 加速模块（`fastmedia.cpp`、`build.bat`、生成的实体表）：
+
+```
+native/
+├── fastmedia.cpp  单次扫描的 HTML 媒体提取、URL 去重、文件名清洗
+├── entities.h     由 gen_entities.py 从 Python 实体表生成
+├── gen_entities.py
+└── build.bat      msys2 g++ 静态编译 (产物 fastmedia.exe 不进 git)
 ```
 
 `CrawlerTool.py` 会重导出所有符号，`import CrawlerTool as ct` 的旧用法仍然可用。
@@ -92,6 +103,7 @@ python -m PyInstaller --noconfirm --clean CrawlerTool.spec
 
 - 不需要安装 Python，`requests` / `beautifulsoup4` / `tqdm` / `urllib3` 已内置；
 - `yt-dlp`、`ffmpeg` 不内置：需要时把 `yt-dlp.exe`、`ffmpeg.exe`（及 `ffprobe.exe`）放到 `CrawlerTool.exe` 同目录，或放在 PATH；
+- `native/fastmedia.exe` 若已编译会一起打包（提速 HTML 解析）；没有也不影响使用；
 - 配置文件 `crawler_tool_config.json` 生成在 exe 同目录，换电脑拷贝整个 `dist` 目录即可；
 - 双击运行时加 `--wait` 可避免窗口一闪而过，例如 `CrawlerTool.exe --help --wait`。
 
@@ -276,6 +288,25 @@ CrawlerTool.py auto "https://..." --stealth off
 登录态与验证结果会保存在 `--browser-profile` 目录里供后续复用。
 
 设置环境变量 `CRAWLER_STEALTH=off` 可全局强制关闭，测试即用此方式避免联网。
+
+## 原生加速模块（可选）
+
+`native/fastmedia.exe` 用 C++ 重写了两个 CPU 热点，纯 Python 路径始终保留：
+
+- 网页图片/视频地址提取：一次扫描取代 BeautifulSoup + 全页正则的重复解析；
+- 批量 URL 去重与文件名清洗（`name_from_url` / `safe_name`），仅在大批量时启用。
+
+编译（需要 msys2 ucrt64 的 g++，与 `stealth/build.bat` 相同）：
+
+```bat
+native\build.bat
+```
+
+产物 `native/fastmedia.exe` 是纯静态单文件，无 DLL 依赖，不进 git。打包时若存在会自动打进
+`CrawlerTool.exe`；缺失、超时或运行出错时自动回退纯 Python，功能不受影响。
+
+实测 544 KB 合成页面：图片提取约 1.5 s → 0.1 s，视频提取约 1.6 s → 0.05 s（机器不同会有差异）。
+
 
 ## 关于 Cookie
 

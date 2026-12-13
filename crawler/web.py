@@ -14,6 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from . import core
+from . import native
 from . import stealth as stealth_bridge
 from .core import (
     DownloadOptions,
@@ -168,6 +169,15 @@ def analyze_url(url: str, session: requests.Session, timeout: float) -> dict:
 
 def extract_video_urls(html: str, base_url: str) -> list[str]:
     """从网页中提取视频/音频直链 (video/source/audio 标签 + 文本中的媒体链接)。"""
+    if len(html) >= native.MIN_HTML_CHARS:
+        got = native.extract_videos(html, base_url)
+        if got is not None:
+            return got
+    return _extract_video_urls_py(html, base_url)
+
+
+def _extract_video_urls_py(html: str, base_url: str) -> list[str]:
+    """纯 Python 实现 (BeautifulSoup + 全页正则); 原生模块不可用时使用。"""
     found: list[str] = []
 
     def add(u: str) -> None:

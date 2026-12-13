@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup
 from tqdm import tqdm
 
 from . import core
+from . import native
 from . import stealth as stealth_bridge
 from .core import (
     DEBUG,
@@ -53,6 +54,17 @@ def extract_image_urls(
     html: str, base_url: str, exts: set[str], allow_file: bool = False
 ) -> list[str]:
     """从 HTML 提取图片地址; allow_file=True 时保留 file:// (用于本地 HTML)。"""
+    if len(html) >= native.MIN_HTML_CHARS:
+        got = native.extract_images(html, base_url, exts, allow_file)
+        if got is not None:
+            return got
+    return _extract_image_urls_py(html, base_url, exts, allow_file)
+
+
+def _extract_image_urls_py(
+    html: str, base_url: str, exts: set[str], allow_file: bool = False
+) -> list[str]:
+    """纯 Python 实现 (BeautifulSoup + 全页正则); 原生模块不可用时使用。"""
     found: list[str] = []
     schemes = ("http", "https", "file") if allow_file else ("http", "https")
 

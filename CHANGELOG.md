@@ -1,5 +1,18 @@
 # 更新日志
 
+## 2026-12-13
+
+### 新增
+- 新增 `native/fastmedia.exe`（C++，纯静态单文件）：单次扫描完成网页图片/视频地址提取，取代 BeautifulSoup + 全页正则的重复解析；544 KB 合成页面实测图片提取约 1.5 s → 0.1 s、视频提取约 1.6 s → 0.05 s。
+- 同一模块提供批量 URL 去重与文件名清洗（`name_from_url` / `safe_name`，含 `%XX` 百分号解码与 UTF-8），大批量时启用。
+- 语义与 CPython `html.parser` / `urllib.parse` 对齐：属性实体解码（完整 HTML5 实体表，由 `native/gen_entities.py` 生成）、标签与 raw-text 扫描、`urljoin`、`urlparse` 的 `uses_params` 规则、`ntpath.basename`。
+- `crawler/native.py` 负责定位 exe（打包后在 `_MEIPASS/native/`）并用 stdin/stdout base64 行协议调用；exe 缺失、超时、返回非零或输入无法保证一致时返回 `None`，调用方回退纯 Python。
+- `native/build.bat` 用 msys2 ucrt64 g++ 静态编译；`CrawlerTool.spec` 在存在时自动打包；`.gitignore` 白名单补充 `native/`。
+- `test_crawler.py` 新增 `TestNative` 10 个用例（原生/纯 Python 差分、exe 缺失回退、损坏 exe、非法输入），总数 127 → 137。
+
+### 发布
+- 发布 v1.5.2 Windows 单文件版 CrawlerTool.exe: 内置 Python 运行时与全部依赖，并打包 `native/fastmedia.exe` 原生加速模块；缺失该模块时仍可正常运行（自动回退纯 Python）。
+
 ## 2026-12-12
 
 ### 新增
