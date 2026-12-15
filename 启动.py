@@ -174,6 +174,27 @@ COMMANDS = {
                   "--cookies-from-browser", "", "/edge/chrome/firefox/safari"),
         ],
     },
+    "wasm": {
+        "desc": "通用 WASM：发现模块 / 解析导出 / 调用签名函数",
+        "actions": ["inspect", "run", "discover"],
+        "fields": [
+            Field("url", "模块 / 网页 / HTML", "url", None, "",
+                  "本地 .wasm、http(s) 链接；discover 填网页"),
+            Field("export_name", "导出函数名", "text", "--export", "", "run 必填"),
+            Field("data", "文本输入", "text", "--data", "", "按 UTF-8 传入"),
+            Field("data_hex", "十六进制输入", "text", "--data-hex", "", "如 616263"),
+            Field("data_file", "二进制输入文件", "file", "--data-file", "", ""),
+            Field("args", "参数模式", "text", "--args", "bytes",
+                  "bytes / none / i32:ptr,len,..."),
+            Field("ret", "返回模式", "text", "--ret", "cstr",
+                  "cstr / i32 / i64 / void / cstr_len:x / fixed:addr:len"),
+            Field("malloc_export", "malloc 导出名", "text", "--malloc", "", ""),
+            Field("input_ptr", "输入地址", "text", "--ptr", "", "留空自动，如 0x1000"),
+            Field("init", "初始化导出", "text", "--init", "", "逗号分隔，如 __wasm_call_ctors"),
+            Field("exec_timeout", "执行超时秒", "number", "--exec-timeout", 20, ""),
+            Field("describe", "解析每个模块", "check", "--describe", False, "discover 用"),
+        ],
+    },
     "config": {
         "desc": "查看 / 设置 ffmpeg 工具路径",
         "fields": [
@@ -437,7 +458,7 @@ class CrawlerWindow(QMainWindow):
         self.cmd_combo.currentTextChanged.connect(self._on_cmd_changed)
         row.addWidget(self.cmd_combo)
 
-        self.action_label = QLabel("video子命令：")
+        self.action_label = QLabel("子命令：")
         self.action_combo = QComboBox()
         self.action_combo.addItems(["download", "merge", "convert", "audio", "info"])
         row.addWidget(self.action_label)
@@ -597,7 +618,10 @@ class CrawlerWindow(QMainWindow):
         self.current_sub = sub
         info = COMMANDS[sub]
         self.desc_label.setText(info["desc"])
-        show_action = "actions" in info
+        show_action = bool(info.get("actions"))
+        if show_action:
+            self.action_combo.clear()
+            self.action_combo.addItems(info["actions"])
         self.action_label.setVisible(show_action)
         self.action_combo.setVisible(show_action)
         self._rebuild_params(sub)
@@ -682,7 +706,7 @@ class CrawlerWindow(QMainWindow):
     def _build_task_list(self):
         tool = self.tool_edit.text().strip() or DEFAULT_TOOL
         sub = self.cmd_combo.currentText()
-        action = self.action_combo.currentText() if sub == "video" else ""
+        action = self.action_combo.currentText() if sub in ("video", "wasm") else ""
         url_w = self.field_widgets.get("url")
         entries = []
         if isinstance(url_w, MultiUrlEdit):
@@ -708,7 +732,7 @@ class CrawlerWindow(QMainWindow):
         def build_arg_list(positional_items):
             # 顶层全局参数必须在子命令之前（argparse 约束）
             args = [tool] + global_tokens + [sub]
-            if sub == "video":
+            if sub in ("video", "wasm"):
                 args.append(action)
             pos = list(positional_items)
             opts = []

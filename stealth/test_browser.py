@@ -145,7 +145,8 @@ class TestFingerprintApply(unittest.TestCase):
         self.assertEqual(ua["userAgent"], fp.user_agent)
         self.assertEqual(ua["platform"], fp.platform)
         self.assertEqual(ua["userAgentMetadata"]["platform"], fp.ua_platform)
-        self.assertEqual(ua["acceptLanguage"], fp.accept_language)
+        # CDP 只接收语言列表; 带 q 值会让 Blink 再补一次 q (zh-CN,zh;q=0.9;q=0.9)
+        self.assertEqual(ua["acceptLanguage"], "zh-CN,zh,en")
         self.assertEqual(browser.language, fp.accept_language)
 
     def test_explicit_user_agent_wins(self):

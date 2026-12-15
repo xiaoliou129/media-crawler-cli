@@ -16,6 +16,7 @@ from tqdm import tqdm
 from . import core
 from . import native
 from . import stealth as stealth_bridge
+from .headers import navigation_headers
 from .core import (
     DEBUG,
     DownloadOptions,
@@ -237,9 +238,10 @@ def cmd_images(args: argparse.Namespace) -> None:
         try:
             page_html = ""
             page_url = page
+            nav_headers = navigation_headers(extra=opts.headers)
             resp = stealth_bridge.get(
                 page,
-                headers=opts.headers,
+                headers=nav_headers,
                 cookie=opts.cookie,
                 timeout=opts.timeout,
                 backend=opts.stealth,
@@ -248,7 +250,7 @@ def cmd_images(args: argparse.Namespace) -> None:
                 page_html = resp.text
                 page_url = resp.url or page
             if not page_html:
-                r = session.get(page, timeout=opts.timeout)
+                r = session.get(page, headers=nav_headers, timeout=opts.timeout)
                 r.raise_for_status()
                 r.encoding = r.apparent_encoding or r.encoding
                 page_html = r.text

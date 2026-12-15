@@ -29,10 +29,12 @@ import crawler.cookies as ck_mod  # noqa: E402
 import crawler.dns as dns_mod  # noqa: E402
 import crawler.douyin as dy_mod  # noqa: E402
 import crawler.downloader as dl_mod  # noqa: E402
+import crawler.headers as headers_mod  # noqa: E402
 import crawler.images as img_mod  # noqa: E402
 import crawler.media as media_mod  # noqa: E402
 import crawler.native as native_mod  # noqa: E402
 import crawler.stealth as stealth_mod  # noqa: E402
+import crawler.wasm as wasm_mod  # noqa: E402
 import crawler.web as web_mod  # noqa: E402
 
 # 测试默认不启用 stealth, 避免意外联网; 相关用例会显式 patch。
@@ -2005,6 +2007,106 @@ class TestBilibiliFallback(unittest.TestCase):
         api.assert_not_called()
 
 
+# ============================ 统一请求头 ============================
+class TestHeaders(unittest.TestCase):
+    def test_desktop_headers(self):
+        headers = headers_mod.desktop_headers(accept="*/*")
+        self.assertEqual(headers["User-Agent"], headers_mod.DEFAULT_UA)
+        self.assertEqual(headers["Accept"], "*/*")
+        self.assertEqual(headers["Accept-Language"], headers_mod.ACCEPT_LANGUAGE)
+        for key, value in headers_mod.CLIENT_HINTS.items():
+            self.assertEqual(headers[key], value)
+
+    def test_custom_ua_has_no_client_hints(self):
+        headers = headers_mod.desktop_headers(extra={"X-Test": "1"})
+        self.assertIn("sec-ch-ua", headers)
+        # extra 覆盖默认值, 且合并顺序正确
+        headers = headers_mod.request_headers("CustomUA", client_hints=True)
+        self.assertEqual(headers, {"User-Agent": "CustomUA"})
+        merged = headers_mod.merge_headers({"A": "1"}, None, {"A": "2", "B": "3"})
+        self.assertEqual(merged, {"A": "2", "B": "3"})
+
+    def test_mobile_headers(self):
+        headers = headers_mod.mobile_headers(referer="https://www.douyin.com/")
+        self.assertEqual(headers["User-Agent"], headers_mod.MOBILE_UA)
+        self.assertEqual(headers["Referer"], "https://www.douyin.com/")
+        self.assertEqual(headers["Accept-Language"], headers_mod.ACCEPT_LANGUAGE)
+        self.assertNotIn("sec-ch-ua", headers)
+
+    def test_navigation_headers(self):
+        headers = headers_mod.navigation_headers()
+        self.assertEqual(headers["User-Agent"], headers_mod.DEFAULT_UA)
+        self.assertEqual(headers["Accept"], headers_mod.ACCEPT_DOCUMENT)
+        self.assertEqual(headers["Accept-Language"], headers_mod.ACCEPT_LANGUAGE)
+        self.assertEqual(headers["Upgrade-Insecure-Requests"], "1")
+        self.assertEqual(headers["Sec-Fetch-Site"], "none")
+        self.assertEqual(headers["Sec-Fetch-Mode"], "navigate")
+        self.assertEqual(headers["Sec-Fetch-User"], "?1")
+        self.assertEqual(headers["Sec-Fetch-Dest"], "document")
+        self.assertNotIn("Referer", headers)
+        for key, value in headers_mod.CLIENT_HINTS.items():
+            self.assertEqual(headers[key], value)
+
+        linked = headers_mod.navigation_headers(
+            referer="https://x.com/a", extra={"Accept": "custom"}
+        )
+        self.assertEqual(linked["Sec-Fetch-Site"], "same-origin")
+        self.assertEqual(linked["Referer"], "https://x.com/a")
+        self.assertEqual(linked["Accept"], "custom")
+
+    def test_fetch_and_image_headers(self):
+        fetch = headers_mod.fetch_headers(referer="https://x.com/a")
+        self.assertEqual(fetch["Accept"], "*/*")
+        self.assertEqual(fetch["Sec-Fetch-Site"], "same-origin")
+        self.assertEqual(fetch["Sec-Fetch-Mode"], "cors")
+        self.assertEqual(fetch["Sec-Fetch-Dest"], "empty")
+        self.assertNotIn("Origin", fetch)
+        post = headers_mod.fetch_headers(origin="https://x.com")
+        self.assertEqual(post["Origin"], "https://x.com")
+
+        image = headers_mod.image_headers(referer="https://x.com/a")
+        self.assertEqual(image["Accept"], headers_mod.ACCEPT_IMAGE)
+        self.assertEqual(image["Sec-Fetch-Mode"], "no-cors")
+        self.assertEqual(image["Sec-Fetch-Dest"], "image")
+        media = headers_mod.media_headers(referer="https://x.com/a", dest="audio")
+        self.assertEqual(media["Sec-Fetch-Dest"], "audio")
+        self.assertEqual(media["Accept"], "*/*")
+
+    def test_browser_language_list(self):
+        from stealth.browser import _language_list
+
+        self.assertEqual(_language_list("zh-CN,zh;q=0.9,en;q=0.8"), "zh-CN,zh,en")
+        self.assertEqual(_language_list("zh-CN"), "zh-CN")
+        self.assertEqual(_language_list(""), "")
+
+    def test_session_headers(self):
+        desktop = headers_mod.session_headers()
+        self.assertEqual(desktop["Accept"], "*/*")
+        self.assertIn("sec-ch-ua", desktop)
+        custom = headers_mod.session_headers("CustomUA")
+        self.assertEqual(custom, {"User-Agent": "CustomUA", "Accept": "*/*"})
+
+    def test_make_session_keeps_ua_and_hints(self):
+        session = core_mod.make_session(headers={"Referer": "https://x/"})
+        self.assertEqual(session.headers["User-Agent"], headers_mod.DEFAULT_UA)
+        self.assertEqual(session.headers["Referer"], "https://x/")
+        self.assertIn("sec-ch-ua", session.headers)
+
+    def test_stealth_identity_in_sync(self):
+        from stealth import fingerprint, profiles
+
+        self.assertEqual(fingerprint.CHROME_VERSION, headers_mod.CHROME_VERSION)
+        chrome = profiles.HEADERS["chrome"]
+        self.assertEqual(
+            {k: chrome[k] for k in headers_mod.CLIENT_HINTS},
+            headers_mod.CLIENT_HINTS,
+        )
+        # 桌面 UA 的平台/版本必须与 client hints 自洽
+        self.assertIn(f"Chrome/{headers_mod.CHROME_VERSION}", headers_mod.DEFAULT_UA)
+        self.assertEqual(chrome["sec-ch-ua-platform"], '"Windows"')
+        self.assertIn("Windows NT", headers_mod.DEFAULT_UA)
+
+
 # ============================ 原生加速模块 ============================
 class TestNative(unittest.TestCase):
     EXTS = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"}
@@ -2141,6 +2243,248 @@ class TestNative(unittest.TestCase):
     @unittest.skipUnless(native_mod.available(), "native/fastmedia.exe 未编译")
     def test_invalid_utf8_name_falls_back(self):
         self.assertIsNone(native_mod.names_from_urls(["https://x.com/a%FF.jpg"] * 5000))
+
+
+# ============================ 通用 WASM 引擎 ============================
+def _uleb(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _section(section_id: int, body: bytes) -> bytes:
+    return bytes([section_id]) + _uleb(len(body)) + body
+
+
+def _wasm_name(value: str) -> bytes:
+    raw = value.encode("utf-8")
+    return _uleb(len(raw)) + raw
+
+
+def _wasm_fixture() -> bytes:
+    """95 字节模块: 导出 memory / sign(ptr,len)->ptr+len / get8(ptr)->byte / base()->1024。"""
+    types = b"\x03"
+    types += b"\x60" + bytes([2, 0x7F, 0x7F]) + bytes([1, 0x7F])
+    types += b"\x60" + bytes([1, 0x7F]) + bytes([1, 0x7F])
+    types += b"\x60" + bytes([0]) + bytes([1, 0x7F])
+    functions = bytes([3, 0, 1, 2])
+    memory = bytes([1, 0x00, 0x01])
+    exports = bytes([4])
+    exports += _wasm_name("memory") + bytes([0x02, 0x00])
+    exports += _wasm_name("sign") + bytes([0x00, 0x00])
+    exports += _wasm_name("get8") + bytes([0x00, 0x01])
+    exports += _wasm_name("base") + bytes([0x00, 0x02])
+    bodies = [
+        bytes([0x00, 0x20, 0x00, 0x20, 0x01, 0x6A, 0x0B]),
+        bytes([0x00, 0x20, 0x00, 0x2D, 0x00, 0x00, 0x0B]),
+        bytes([0x00, 0x41, 0x80, 0x08, 0x0B]),
+    ]
+    code = bytes([len(bodies)])
+    for body in bodies:
+        code += _uleb(len(body)) + body
+    return (
+        b"\x00asm\x01\x00\x00\x00"
+        + _section(1, types)
+        + _section(3, functions)
+        + _section(5, memory)
+        + _section(7, exports)
+        + _section(10, code)
+    )
+
+
+class TestWasm(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.module = Path(cls.tmp.name) / "fixture.wasm"
+        cls.module.write_bytes(_wasm_fixture())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_discover(self):
+        html = (
+            '<link rel="preload" href="/static/sdk.wasm?v=1">'
+            '<script>var u = "https:\\/\\/cdn.example.com\\/a\\/b.wasm?x=1#frag";</script>'
+            "<script>fetch('glue.wasm')</script>"
+            '<script src="/static/sdk.wasm?v=1"></script>'
+            '<a href="data:application/wasm;base64,AAAA">x</a>'
+            '<script>var x = "not-a-wasm.js"</script>'
+        )
+        self.assertEqual(
+            wasm_mod.discover(html, "https://example.com/dir/page.html"),
+            [
+                "https://example.com/static/sdk.wasm?v=1",
+                "https://cdn.example.com/a/b.wasm?x=1",
+                "https://example.com/dir/glue.wasm",
+            ],
+        )
+        self.assertEqual(wasm_mod.discover("", "https://example.com/"), [])
+
+    def test_describe(self):
+        desc = wasm_mod.describe(self.module)
+        self.assertIsNotNone(desc)
+        self.assertEqual(desc["size"], 95)
+        self.assertFalse(desc["has_imports"])
+        self.assertEqual(desc["memories"], [{"min": 1}])
+        self.assertIsNone(desc["start"])
+        names = [item["name"] for item in desc["functions"]]
+        self.assertEqual(names, ["sign", "get8", "base"])
+        sign = wasm_mod.function_signature(desc, "sign")
+        self.assertEqual(sign["params"], ["i32", "i32"])
+        self.assertEqual(sign["results"], ["i32"])
+        self.assertEqual([item["name"] for item in wasm_mod.candidate_exports(desc)], ["sign"])
+
+    def test_describe_imports(self):
+        types = b"\x01\x60\x00\x00"
+        imports = b"\x01" + _wasm_name("env") + _wasm_name("ext") + b"\x00\x00"
+        exports = b"\x00"
+        module = (
+            b"\x00asm\x01\x00\x00\x00"
+            + _section(1, types)
+            + _section(2, imports)
+            + _section(7, exports)
+        )
+        path = Path(self.tmp.name) / "imports.wasm"
+        path.write_bytes(module)
+        desc = wasm_mod.describe(path)
+        self.assertTrue(desc["has_imports"])
+        self.assertEqual(desc["imports"][0]["module"], "env")
+        self.assertEqual(desc["imports"][0]["name"], "ext")
+        self.assertEqual(desc["functions"], [])
+
+    def test_describe_rejects_broken_module(self):
+        bad = Path(self.tmp.name) / "bad.wasm"
+        bad.write_bytes(b"\x00asm\x01\x00\x00\x00\x01")
+        self.assertIsNone(wasm_mod.describe(bad))
+        bad.write_bytes(b"MZ\x90\x00" + b"\x00" * 8)
+        self.assertIsNone(wasm_mod.describe(bad))
+
+    def test_missing_runtime_returns_none(self):
+        with mock.patch.object(wasm_mod, "exe_path", return_value=None):
+            self.assertFalse(wasm_mod.available())
+            self.assertIsNone(wasm_mod.run(self.module, "sign", b"abc"))
+
+    def test_missing_exe_returns_none(self):
+        bogus = Path(self.tmp.name) / "no-such-wasmrun.exe"
+        with mock.patch.object(wasm_mod, "exe_path", return_value=bogus):
+            self.assertIsNone(wasm_mod.run(self.module, "sign", b"abc"))
+
+    @unittest.skipUnless(wasm_mod.available(), "native/wasmrun.exe 未编译")
+    def test_run_bytes_and_returns(self):
+        sign = wasm_mod.run(self.module, "sign", b"abc", ret="i32", input_ptr=0x400)
+        self.assertEqual(sign, (0x400 + 3).to_bytes(4, "little"))
+        get8 = wasm_mod.run(
+            self.module, "get8", b"abc", args="i32:ptr", ret="i32", input_ptr=0x400
+        )
+        self.assertEqual(get8, (ord("a")).to_bytes(4, "little"))
+        base = wasm_mod.run(self.module, "base", args="none", ret="i32")
+        self.assertEqual(base, (1024).to_bytes(4, "little"))
+        # 默认输入地址 0x1000
+        default = wasm_mod.run(self.module, "sign", b"abc", ret="i32")
+        self.assertEqual(default, (0x1000 + 3).to_bytes(4, "little"))
+        # ptr+len 指向未初始化内存, cstr 为空
+        self.assertEqual(wasm_mod.run(self.module, "sign", b"abc", input_ptr=0x400), b"")
+
+    @unittest.skipUnless(wasm_mod.available(), "native/wasmrun.exe 未编译")
+    def test_run_rejects_bad_input(self):
+        self.assertIsNone(wasm_mod.run(self.module, "", b"abc"))
+        self.assertIsNone(wasm_mod.run(self.module, "sign\x00x", b"abc"))
+        self.assertIsNone(wasm_mod.run(Path(self.tmp.name) / "nope.wasm", "sign"))
+        self.assertIsNone(wasm_mod.run(self.module, "nope", b"abc"))
+
+    def test_fetch_cache(self):
+        class Response:
+            status_code = 200
+            content = _wasm_fixture()
+
+            def raise_for_status(self):
+                pass
+
+        class Session:
+            def __init__(self, response):
+                self.response = response
+                self.calls = []
+
+            def get(self, url, timeout=30):
+                self.calls.append(url)
+                return self.response
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            session = Session(Response())
+            first = wasm_mod.fetch_module("https://example.com/sdk.wasm", session, directory=root)
+            self.assertIsNotNone(first)
+            self.assertEqual(first.read_bytes(), _wasm_fixture())
+            self.assertEqual(len(session.calls), 1)
+
+            second = wasm_mod.fetch_module("https://example.com/sdk.wasm", session, directory=root)
+            self.assertEqual(second, first)
+            self.assertEqual(len(session.calls), 1)
+
+            bad = Session(type("R", (), {"status_code": 200, "content": b"not-wasm"})())
+            self.assertIsNone(
+                wasm_mod.fetch_module("https://example.com/bad.wasm", bad, directory=root)
+            )
+            fail = Session(type("R", (), {"status_code": 404})())
+            self.assertIsNone(
+                wasm_mod.fetch_module("https://example.com/404.wasm", fail, directory=root)
+            )
+
+    def test_cli_parser(self):
+        parser = cli_mod.build_parser()
+        args = parser.parse_args(["wasm", "inspect", "sdk.wasm"])
+        self.assertIs(args.func, cli_mod.cmd_wasm_inspect)
+        args = parser.parse_args(
+            [
+                "wasm", "run", "sdk.wasm", "--export", "sign",
+                "--data", "abc", "--ptr", "0x400", "--ret", "i32",
+            ]
+        )
+        self.assertIs(args.func, cli_mod.cmd_wasm_run)
+        self.assertEqual((args.export_name, args.data, args.ret), ("sign", "abc", "i32"))
+        args = parser.parse_args(["wasm", "discover", "https://example.com/", "--describe"])
+        self.assertIs(args.func, cli_mod.cmd_wasm_discover)
+        self.assertTrue(args.describe)
+
+    @unittest.skipUnless(wasm_mod.available(), "native/wasmrun.exe 未编译")
+    def test_cli_inspect_and_run(self):
+        logs = LogCapture()
+        parser = cli_mod.build_parser()
+        with mock.patch.object(core_mod, "log", logs):
+            args = parser.parse_args(["wasm", "inspect", str(self.module)])
+            args.func(args)
+        self.assertIn("sign(i32, i32) -> (i32)", logs.text)
+        self.assertIn("候选", logs.text)
+
+        logs.lines.clear()
+        with mock.patch.object(core_mod, "log", logs):
+            args = parser.parse_args(
+                [
+                    "wasm", "run", str(self.module), "--export", "sign",
+                    "--data", "abc", "--ptr", "0x400", "--ret", "i32",
+                ]
+            )
+            args.func(args)
+        self.assertIn("1027", logs.text)
+
+    def test_cli_discover_local_html(self):
+        page = Path(self.tmp.name) / "page.html"
+        page.write_text(
+            '<script>fetch("https://cdn.example.com/x.wasm")</script>', encoding="utf-8"
+        )
+        logs = LogCapture()
+        with mock.patch.object(core_mod, "log", logs):
+            args = cli_mod.build_parser().parse_args(["wasm", "discover", str(page)])
+            args.func(args)
+        self.assertIn("https://cdn.example.com/x.wasm", logs.text)
 
 
 if __name__ == "__main__":

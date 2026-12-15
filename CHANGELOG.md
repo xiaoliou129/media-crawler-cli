@@ -1,5 +1,22 @@
 # 更新日志
 
+## 2026-12-15
+
+### 变更
+- `crawler/headers.py` 按 Blink 实测升级：新增 `Accept-Language`、document/image/style/script/Fetch/media 各自的 `Accept`、`Sec-Fetch-Site/Mode/User/Dest` 预设，以及 `navigation_headers` / `fetch_headers` / `image_headers` / `media_headers`；自定义 UA 仍不附加浏览器身份头。
+- 页面导航改用 `navigation_headers()`：`images` 抓图、网页媒体解析、`wasm discover` 现在发送与浏览器一致的 document Accept 与 `Upgrade-Insecure-Requests`；下载器继续使用 `Accept-Encoding: identity` 以支持续传。
+- 未伪造 `Accept-Encoding: br/zstd`：当前环境没有 brotli/zstandard 解码器，故意宣告会导致响应解码失败；curl_cffi 的 impersonate 自行处理。
+- 修复无头浏览器 `Accept-Language` 重复 q 值（`zh-CN,zh;q=0.9;q=0.9,...`）：`Browser.set_user_agent` 传给 CDP 前规范化为纯语言列表，Blink 重新生成正确的 q 值。
+- `test_crawler.py` 新增 3 个请求头用例（导航/fetch/image/media、语言列表规范化），并补充移动端 Accept-Language 断言；总数 155 → 158。
+
+## 2026-12-14
+
+### 变更
+- 新增 `crawler/headers.py`：统一 UA / Referer / Accept / `sec-ch-ua` 的构造，抓取、探测、下载共用；桌面 UA 从 Chrome 131 对齐到 140（与 `stealth/fingerprint.py`、`stealth/profiles.py` 一致），默认请求附带 client hints。
+- 自定义 `--ua` 时不再附加 Chrome client hints，避免 UA 与 `sec-ch-ua` 身份矛盾；移动端 UA 保持原值且不发 hints。
+- `core.make_session`、`bilibili`、`douyin` 改用统一入口；抖音 6 处移动端请求头收敛为 `mobile_headers()`，Referer 行为不变。
+- `test_crawler.py` 新增 `TestHeaders` 6 个用例（桌面/自定义/移动/session/与 stealth 身份一致），总数 149 → 155。
+
 ## 2026-12-13
 
 ### 新增
@@ -9,6 +26,14 @@
 - `crawler/native.py` 负责定位 exe（打包后在 `_MEIPASS/native/`）并用 stdin/stdout base64 行协议调用；exe 缺失、超时、返回非零或输入无法保证一致时返回 `None`，调用方回退纯 Python。
 - `native/build.bat` 用 msys2 ucrt64 g++ 静态编译；`CrawlerTool.spec` 在存在时自动打包；`.gitignore` 白名单补充 `native/`。
 - `test_crawler.py` 新增 `TestNative` 10 个用例（原生/纯 Python 差分、exe 缺失回退、损坏 exe、非法输入），总数 127 → 137。
+
+### 通用 WASM 执行
+- 新增 `native/wasmrun.exe`（wasm3 + 自写加载器，纯静态单文件）：执行网页下发的 `.wasm` 导出函数，用于站点请求签名等计算；不在 Python 里重实现站点算法。
+- 参数化 ABI：`ptr+len` / 自定义 i32/i64 参数（含 `time_ms`）、C 字符串 / 定长内存 / i32/i64 返回、模块 `malloc`、初始化导出；退出码区分用法错误、加载失败、导入失败。
+- 新增 `crawler/wasm.py`：从 HTML/JS 发现 `.wasm`（含 `\/` 转义）、带会话下载并按 SHA256 缓存、纯 Python 解析导入/导出/函数签名、按名字猜候选签名函数、独立进程执行（20 s 硬超时）；任何失败返回 `None` 由调用方回退。
+- vendor `native/third_party/wasm3`（MIT，28 个源文件）；`native/build_wasm.bat` 用 msys2 gcc/g++ 静态编译；`CrawlerTool.spec` 在存在时自动打包 `wasmrun.exe`；`.gitignore` 白名单补充 third_party。
+- 新增 `wasm` 子命令（`inspect` / `run` / `discover`）与 GUI 入口：可检查本地或 http(s) 模块、列出导出与候选函数、从页面发现模块、按参数化 ABI 执行并格式化输出（`--data/--data-hex/--data-file`、`--args`、`--ret`、`--malloc`、`--ptr`、`--init`、`--exec-timeout`）。
+- `test_crawler.py` 新增 `TestWasm` 12 个用例（发现、解析、导入、缓存、缺运行时/损坏模块回退、真实执行、CLI 解析/执行/本地发现），总数 137 → 149。
 
 ### 发布
 - 发布 v1.5.2 Windows 单文件版 CrawlerTool.exe: 内置 Python 运行时与全部依赖，并打包 `native/fastmedia.exe` 原生加速模块；缺失该模块时仍可正常运行（自动回退纯 Python）。

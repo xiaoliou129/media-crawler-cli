@@ -35,6 +35,9 @@ if tls_exe.is_file():
 native_exe = ROOT / "native" / "fastmedia.exe"
 if native_exe.is_file():
     binaries.append((str(native_exe), "native"))
+wasm_exe = ROOT / "native" / "wasmrun.exe"
+if wasm_exe.is_file():
+    binaries.append((str(wasm_exe), "native"))
 
 # 外部可执行依赖 (静态 ffmpeg / yt-dlp), 打进 _MEIPASS 根目录
 for name in ("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe"):

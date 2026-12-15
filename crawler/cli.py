@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import core
+from .headers import navigation_headers
 from .core import (
     CONFIG_FILE,
     DEFAULT_CONFIG,
@@ -50,6 +51,7 @@ from .web import (
     first_url,
     scrape_page_media,
 )
+from . import wasm as wasm_mod
 
 
 def log(msg: str) -> None:
@@ -60,6 +62,9 @@ __all__ = [
     "cmd_config",
     "cmd_deps",
     "cmd_auto",
+    "cmd_wasm_inspect",
+    "cmd_wasm_run",
+    "cmd_wasm_discover",
     "build_parser",
     "main",
 ]
@@ -409,6 +414,196 @@ def cmd_auto(args: argparse.Namespace) -> None:
             log(f"[错误] 处理失败: {exc}")
 
 
+# ============================ 命令: wasm ============================
+def _wasm_module(args: argparse.Namespace, session) -> Path | None:
+    """把 target 解析成本地 .wasm 路径; URL 会下载并缓存。"""
+    target = (getattr(args, "target", "") or "").strip()
+    if not target:
+        log("[错误] 请指定 .wasm 路径或 URL。")
+        return None
+    if target.lower().startswith(("http://", "https://")):
+        path = wasm_mod.fetch_module(target, session, timeout=float(args.timeout or 30))
+        if path is None:
+            log(f"[错误] 模块下载失败: {target}")
+        return path
+    path = Path(target).expanduser()
+    if not path.is_file():
+        log(f"[错误] 找不到模块: {target}")
+        return None
+    return path
+
+
+def _wasm_session(args: argparse.Namespace):
+    return DownloadOptions.from_args(args).session()
+
+
+def _wasm_signature(function: dict) -> str:
+    params = ", ".join(function.get("params") or [])
+    results = ", ".join(function.get("results") or [])
+    return f"({params}) -> ({results})"
+
+
+def cmd_wasm_inspect(args: argparse.Namespace) -> None:
+    path = _wasm_module(args, _wasm_session(args))
+    if path is None:
+        return
+    desc = wasm_mod.describe(path)
+    if desc is None:
+        log(f"[错误] 不是有效的 WASM 模块: {path}")
+        return
+    log(f"[模块] {path}")
+    log(f"       大小 {desc['size']} 字节, sha256 {desc['sha256'][:16]}...")
+    imports = desc["imports"]
+    if imports:
+        log(f"       导入 {len(imports)} 项 (当前运行器不提供宿主函数, 有导入通常无法直接执行):")
+        for item in imports[:20]:
+            log(f"         {item['module']}.{item['name']} (kind={item['kind']})")
+    for memory in desc["memories"]:
+        limit = f"min={memory.get('min')}"
+        if "max" in memory:
+            limit += f" max={memory['max']}"
+        log(f"       内存: {limit}")
+    if desc["start"] is not None:
+        log(f"       含 start 段 (index={desc['start']})")
+    functions = desc["functions"]
+    if not functions:
+        log("[提示] 该模块没有导出函数。")
+        return
+    log(f"[导出函数] 共 {len(functions)} 个:")
+    for function in functions:
+        log(f"       {function['name']}{_wasm_signature(function)}")
+    candidates = wasm_mod.candidate_exports(desc)
+    if candidates:
+        names = ", ".join(item["name"] for item in candidates)
+        log(f"[候选] 按名字猜测可能用于签名/加解密: {names}")
+        log("       可用 `wasm run <模块> --export <名字> --data <输入>` 试跑。")
+
+
+def cmd_wasm_run(args: argparse.Namespace) -> None:
+    path = _wasm_module(args, _wasm_session(args))
+    if path is None:
+        return
+    export = (getattr(args, "export_name", "") or "").strip()
+    if not export:
+        log("[错误] 需要 --export 指定导出函数名。")
+        return
+    if args.data_file and args.data_hex:
+        log("[错误] --data-file 与 --data-hex 只能选一个。")
+        return
+    if args.data_file:
+        try:
+            payload = Path(args.data_file).expanduser().read_bytes()
+        except OSError as exc:
+            log(f"[错误] 读取输入文件失败: {exc}")
+            return
+    elif args.data_hex:
+        try:
+            payload = bytes.fromhex(args.data_hex)
+        except ValueError:
+            log("[错误] --data-hex 不是合法的十六进制字符串。")
+            return
+    else:
+        payload = (args.data or "").encode("utf-8")
+
+    input_ptr = None
+    if args.input_ptr:
+        try:
+            input_ptr = int(str(args.input_ptr), 0)
+        except ValueError:
+            log("[错误] --ptr 需要整数, 如 0x1000。")
+            return
+        if not 0 <= input_ptr <= 0xFFFFFFFF:
+            log("[错误] --ptr 超出 32 位地址范围。")
+            return
+    init = tuple(part.strip() for part in (args.init or "").split(",") if part.strip())
+
+    result = wasm_mod.run(
+        path,
+        export,
+        payload,
+        args=args.args,
+        ret=args.ret,
+        malloc_export=args.malloc_export or "",
+        input_ptr=input_ptr,
+        init=init,
+        timeout=float(args.exec_timeout or 20),
+    )
+    if result is None:
+        log("[错误] 执行失败: 检查导出名/参数模式/返回模式, 或模块依赖的导入/初始化。")
+        return
+    if args.ret == "void":
+        log("[结果] (无返回值)")
+        return
+    if args.ret in ("i32", "i64") and 0 < len(result) <= (4 if args.ret == "i32" else 8):
+        value = int.from_bytes(result, "little")
+        log(f"[结果] {value} (0x{value:x})")
+        return
+    try:
+        text = result.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is not None and all(ch.isprintable() or ch in "\r\n\t" for ch in text):
+        log(f"[结果] {text}")
+    else:
+        log(f"[结果] hex {result.hex()}")
+
+
+def cmd_wasm_discover(args: argparse.Namespace) -> None:
+    target = (getattr(args, "target", "") or "").strip()
+    if not target:
+        log("[错误] 请指定网页 URL 或本地 HTML 路径。")
+        return
+    session = _wasm_session(args)
+    if target.lower().startswith(("http://", "https://")):
+        try:
+            resp = session.get(
+                target,
+                headers=navigation_headers(),
+                timeout=float(args.timeout or 30),
+            )
+            resp.raise_for_status()
+        except Exception as exc:  # noqa: BLE001
+            log(f"[错误] 页面抓取失败: {exc}")
+            return
+        html = resp.text
+        base_url = resp.url or target
+    else:
+        page = Path(target).expanduser()
+        try:
+            html = page.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            log(f"[错误] 读取页面失败: {exc}")
+            return
+        base_url = page.resolve().as_uri()
+
+    urls = wasm_mod.discover(html, base_url)
+    if not urls:
+        log("[提示] 页面里没有发现 .wasm 地址。")
+        return
+    log(f"[发现] {len(urls)} 个 .wasm 模块:")
+    for url in urls:
+        log(f"       {url}")
+    if not args.describe:
+        return
+    for url in urls:
+        path = wasm_mod.fetch_module(url, session, timeout=float(args.timeout or 30))
+        if path is None:
+            log(f"[失败] 下载或校验失败: {url}")
+            continue
+        desc = wasm_mod.describe(path)
+        if desc is None:
+            log(f"[失败] 不是有效的 WASM 模块: {url}")
+            continue
+        candidates = wasm_mod.candidate_exports(desc)
+        names = ", ".join(item["name"] for item in candidates) or "(未发现明显的签名函数)"
+        log(f"       {url}")
+        log(
+            f"         大小 {desc['size']} 字节, 导出函数 {len(desc['functions'])} 个,"
+            f" 导入 {len(desc['imports'])} 项"
+        )
+        log(f"         候选: {names}")
+
+
 # ============================ 命令行解析 ============================
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
@@ -620,6 +815,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_music.set_defaults(func=cmd_music)
 
+    # wasm
+    p_wasm = sub.add_parser("wasm", help="通用 WASM: 发现模块 / 查看导出 / 调用导出函数")
+    wsub = p_wasm.add_subparsers(dest="wcmd")
+
+    p_wi = wsub.add_parser(
+        "inspect", parents=[common], help="解析模块, 列出导出函数与候选签名函数"
+    )
+    p_wi.add_argument("target", help="本地 .wasm 路径或 http(s) 链接")
+    p_wi.set_defaults(func=cmd_wasm_inspect)
+
+    p_wr = wsub.add_parser("run", parents=[common], help="调用模块里的导出函数")
+    p_wr.add_argument("target", help="本地 .wasm 路径或 http(s) 链接")
+    p_wr.add_argument("--export", dest="export_name", required=True, help="导出函数名")
+    p_wr.add_argument("--data", default="", help="UTF-8 文本输入")
+    p_wr.add_argument("--data-hex", default="", help="十六进制输入, 如 616263")
+    p_wr.add_argument("--data-file", help="二进制输入文件 (与 --data-hex 互斥)")
+    p_wr.add_argument(
+        "--args", default="bytes",
+        help="参数模式: bytes(ptr,len) / none / i32:ptr,len / i64:...",
+    )
+    p_wr.add_argument(
+        "--ret", default="cstr",
+        help="返回模式: cstr / i32 / i64 / void / cstr_len:导出名 / fixed:地址:长度",
+    )
+    p_wr.add_argument("--malloc", dest="malloc_export", default="", help="模块内的 malloc 导出名")
+    p_wr.add_argument("--ptr", dest="input_ptr", default="", help="输入写入地址, 如 0x1000; 留空自动")
+    p_wr.add_argument("--init", default="", help="初始化导出函数, 逗号分隔, 如 __wasm_call_ctors")
+    p_wr.add_argument("--exec-timeout", type=float, default=20, help="执行超时秒数 (默认 20)")
+    p_wr.set_defaults(func=cmd_wasm_run)
+
+    p_wd = wsub.add_parser(
+        "discover", parents=[common], help="从网页或本地 HTML 里发现 .wasm 地址"
+    )
+    p_wd.add_argument("target", help="网页 URL 或本地 HTML 路径")
+    p_wd.add_argument("--describe", action="store_true", help="下载并解析每个模块")
+    p_wd.set_defaults(func=cmd_wasm_discover)
+
     # config
     p_cfg = sub.add_parser("config", help="查看/设置 ffmpeg 工具路径")
     p_cfg.add_argument("--ffmpeg", help="设置 ffmpeg.exe 完整路径")
@@ -641,7 +873,7 @@ def main() -> None:
     wait = "--wait" in argv
     argv = [a for a in argv if a != "--wait"]
     # 直接传网址时自动走 auto 子命令
-    commands = {"auto", "file", "images", "video", "music", "config", "deps"}
+    commands = {"auto", "file", "images", "video", "music", "wasm", "config", "deps"}
     if argv and argv[0].lower() not in commands and not argv[0].startswith("-"):
         if argv[0].lower().startswith(("http://", "https://")):
             argv = ["auto", *argv]

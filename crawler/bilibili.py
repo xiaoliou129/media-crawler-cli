@@ -23,6 +23,7 @@ import requests
 from . import core
 from .core import DownloadOptions, DownloadResult, resolve_bin, run_command, safe_name
 from .cookies import load_cookie_dict
+from .headers import desktop_headers
 from .media import video_download_urls
 
 __all__ = [
@@ -34,10 +35,6 @@ __all__ = [
     "parse_url",
 ]
 
-_BROWSER_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-)
 _API_VIEW = "https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
 _API_SEASON = (
     "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list"
@@ -106,10 +103,7 @@ def parse_url(url: str) -> dict[str, Any] | None:
 
 
 def _session_headers() -> dict[str, str]:
-    return {
-        "User-Agent": _BROWSER_UA,
-        "Referer": "https://www.bilibili.com/",
-    }
+    return desktop_headers(referer="https://www.bilibili.com/")
 
 
 def _get_json(
@@ -542,11 +536,10 @@ def _download_via_api(
     out_dir = Path(opts.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = safe_name(name or title, bvid)
-    headers = {
-        "User-Agent": _BROWSER_UA,
-        "Referer": f"https://www.bilibili.com/video/{bvid}/",
-    }
-    headers.update(dict(getattr(opts, "headers", None) or {}))
+    headers = desktop_headers(
+        referer=f"https://www.bilibili.com/video/{bvid}/",
+        extra=getattr(opts, "headers", None),
+    )
     with tempfile.TemporaryDirectory(prefix=".bili_", dir=str(out_dir)) as tmp:
         tmpdir = Path(tmp)
         audio_stream = _pick_audio_stream(dash)

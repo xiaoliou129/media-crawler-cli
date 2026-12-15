@@ -22,8 +22,9 @@ from bs4 import BeautifulSoup
 
 from . import core
 from . import stealth as stealth_bridge
-from .core import DownloadOptions, _MOBILE_UA, safe_name
+from .core import DownloadOptions, safe_name
 from .cookies import _parse_cookie_string, load_cookie_dict
+from .headers import mobile_headers
 from .images import download_image_list
 from .media import video_download_urls
 
@@ -112,7 +113,7 @@ def _douyin_detail_api(
         f"/aweme/v1/aweme/detail/?aweme_id={aweme_id}"
         "&aid=1128&version_code=300301&device_platform=android"
     )
-    headers = {"User-Agent": _MOBILE_UA, "Referer": "https://www.douyin.com/"}
+    headers = mobile_headers(referer="https://www.douyin.com/")
     for host in _DETAIL_HOSTS:
         url = host + path
         data: dict | None = None
@@ -188,7 +189,7 @@ def _follow_share_url(
     """
     if re.search(r"iesdouyin\.com/share/(?:video|note)/\d{6,}", url):
         return url
-    headers = {"User-Agent": _MOBILE_UA}
+    headers = mobile_headers()
     resp = stealth_bridge.get(url, headers=headers, timeout=timeout, backend=stealth)
     if resp is not None and resp.status < 400 and resp.url:
         final = str(resp.url)
@@ -260,7 +261,7 @@ def _anonymous_share_items(
     global _SHARE_LAST
     client = stealth_bridge.session(
         backend=stealth,
-        headers={"User-Agent": _MOBILE_UA},
+        headers=mobile_headers(),
         timeout=timeout,
     )
     if client is None:
@@ -402,7 +403,7 @@ def _douyin_aweme_id(url: str, session: requests.Session, timeout: float) -> str
         return match.group(1)
     try:
         r = session.get(
-            url, headers={"User-Agent": _MOBILE_UA}, allow_redirects=True, timeout=timeout, stream=True
+            url, headers=mobile_headers(), allow_redirects=True, timeout=timeout, stream=True
         )
         final_url = r.url
         r.close()
@@ -453,7 +454,7 @@ def douyin_extract(
             return info
         log("[抖音] App 接口返回的数据不完整, 改用分享页解析 ...")
 
-    share_headers = {"User-Agent": _MOBILE_UA, "Referer": "https://www.douyin.com/"}
+    share_headers = mobile_headers(referer="https://www.douyin.com/")
     items: list[dict] = []
     if not cookies:
         items = _anonymous_share_items(url, aweme_id, timeout, stealth)
@@ -698,10 +699,7 @@ def douyin_user_videos(
     """
     cookies = load_cookie_dict(cookie_file, domains=("douyin", "snssdk", "bytedance"))
     cookies.update(_parse_cookie_string(cookie))
-    headers = {
-        "User-Agent": _MOBILE_UA,
-        "Referer": f"https://www.iesdouyin.com/share/user/{sec_uid}",
-    }
+    headers = mobile_headers(referer=f"https://www.iesdouyin.com/share/user/{sec_uid}")
     videos: list[dict[str, str]] = []
     seen: set[str] = set()
     cursor = 0

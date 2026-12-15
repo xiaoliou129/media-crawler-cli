@@ -30,3 +30,7 @@
 !native/*.bat
 !native/*.py
 !native/*.md
+!native/third_party/
+!native/third_party/**/*.c
+!native/third_party/**/*.h
+!native/third_party/**/LICENSE

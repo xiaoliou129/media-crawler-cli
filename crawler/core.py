@@ -17,6 +17,9 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from . import headers as _headers
+from .headers import DEFAULT_UA
+
 __all__ = [
     "_REQUIRED",
     "_module_available",
@@ -87,10 +90,7 @@ if _missing:
     sys.exit(1)
 
 # ============================ 全局常量 ============================
-DEFAULT_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+# 浏览器身份统一在 crawler/headers.py 定义 (UA / Accept / sec-ch-ua), 这里只重导出
 def _app_dir() -> Path:
     """程序所在目录: 打包后是 exe 所在目录, 否则是脚本目录 (配置/外部工具放这里)。"""
     if getattr(sys, "frozen", False):
@@ -153,7 +153,7 @@ def make_session(
     ua: str = DEFAULT_UA,
 ) -> requests.Session:
     session = requests.Session()
-    session.headers.update({"User-Agent": ua, "Accept": "*/*"})
+    session.headers.update(_headers.session_headers(ua))
     if headers:
         session.headers.update(headers)
     if cookie:
@@ -459,7 +459,5 @@ _DRM_MUSIC_SITES = (
 )
 
 
-_MOBILE_UA = (
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-)
+# 兼容旧名字: 移动端 UA 统一定义在 headers.py
+_MOBILE_UA = _headers.MOBILE_UA

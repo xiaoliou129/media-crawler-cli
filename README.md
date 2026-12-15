@@ -70,20 +70,26 @@ crawler/
 ├── images.py      网页图片提取、并发下载与 images 子命令
 ├── media.py       视频/音频（ffmpeg、yt-dlp）与 video / music 子命令
 ├── cookies.py     Cookie 文件转换与解析
+├── headers.py     统一浏览器身份与请求头 (UA / Referer / sec-ch-ua)
 ├── douyin.py      抖音解析、图文/视频下载、主页无头浏览器枚举
 ├── web.py         网页类型探测与页面媒体提取
 ├── native.py      可选原生加速 (native/fastmedia.exe) 的调用与回退
+├── wasm.py        通用 WASM 执行引擎 (发现/缓存/解析/调用 native/wasmrun.exe)
 └── cli.py         config / deps / auto 子命令、参数解析与 main()
 ```
 
-`native/` 存放 C++ 加速模块（`fastmedia.cpp`、`build.bat`、生成的实体表）：
+`native/` 存放 C++ 加速模块（`fastmedia.cpp`、`build.bat`、生成的实体表）与可选的 WASM 运行时：
 
 ```
 native/
 ├── fastmedia.cpp  单次扫描的 HTML 媒体提取、URL 去重、文件名清洗
 ├── entities.h     由 gen_entities.py 从 Python 实体表生成
 ├── gen_entities.py
-└── build.bat      msys2 g++ 静态编译 (产物 fastmedia.exe 不进 git)
+├── build.bat      msys2 g++ 静态编译 (产物 fastmedia.exe 不进 git)
+├── wasmrun.cpp    WASM 模块加载/调用器 (wasm3 + 参数化 ABI)
+├── build_wasm.bat 编译 wasm3 与 wasmrun.exe (产物不进 git)
+└── third_party/
+    └── wasm3/      MIT 许可的 WASM 解释器源码
 ```
 
 `CrawlerTool.py` 会重导出所有符号，`import CrawlerTool as ct` 的旧用法仍然可用。
@@ -104,6 +110,7 @@ python -m PyInstaller --noconfirm --clean CrawlerTool.spec
 - 不需要安装 Python，`requests` / `beautifulsoup4` / `tqdm` / `urllib3` 已内置；
 - `yt-dlp`、`ffmpeg` 不内置：需要时把 `yt-dlp.exe`、`ffmpeg.exe`（及 `ffprobe.exe`）放到 `CrawlerTool.exe` 同目录，或放在 PATH；
 - `native/fastmedia.exe` 若已编译会一起打包（提速 HTML 解析）；没有也不影响使用；
+- `native/wasmrun.exe` 若已编译也会一起打包（通用 WASM 执行）；没有时相关功能自动跳过；
 - 配置文件 `crawler_tool_config.json` 生成在 exe 同目录，换电脑拷贝整个 `dist` 目录即可；
 - 双击运行时加 `--wait` 可避免窗口一闪而过，例如 `CrawlerTool.exe --help --wait`。
 
@@ -261,6 +268,18 @@ python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiond
 | `--fingerprint` | 设备指纹：`auto`（默认，跟随本机系统）/ `windows` / `macos` / `linux` / `off` |
 | `--dry-run` | 只分析，不下载 |
 
+## 统一请求头
+
+`crawler/headers.py` 是 UA / Referer / Accept / `sec-ch-ua` 的统一出处：
+
+- 桌面默认 Chrome 140，与 `stealth/fingerprint.py`、`stealth/profiles.py` 的浏览器身份一致，并附带 client hints；
+- 抖音等移动页面使用移动 Safari UA，不附带桌面 client hints；
+- `--ua` 自定义 UA 时不再附加 Chrome client hints，避免身份矛盾；
+- `Accept-Language`、按资源类型的 `Accept`（document/image/style/script/Fetch/media）与 `Sec-Fetch-*` 取自 Blink 实测（本机 Edge 以 Chrome 140 指纹运行），不再只有 `Accept: */*`；
+- 页面导航（`images`、网页解析、`wasm discover`）使用 `navigation_headers()`；页面内 API 可用 `fetch_headers()`，下载器仍保持 `Accept-Encoding: identity` 以便续传；
+- 不伪造 `Accept-Encoding: br/zstd`：未安装 `brotli` / `zstandard` 时宣告这些编码会在服务端返回压缩体时解码失败；`curl_cffi` 由 impersonate 自行处理；
+- 站点差异只通过 `referer` / `origin` / `extra` 传入，模块本身不含站点逻辑。
+
 ## TLS 指纹与反检测（可选）
 
 主程序内置 stealth 桥接，默认 `--stealth auto`：
@@ -306,6 +325,61 @@ native\build.bat
 `CrawlerTool.exe`；缺失、超时或运行出错时自动回退纯 Python，功能不受影响。
 
 实测 544 KB 合成页面：图片提取约 1.5 s → 0.1 s，视频提取约 1.6 s → 0.05 s（机器不同会有差异）。
+
+## 通用 WASM 执行（可选）
+
+有些站点把签名/解密逻辑编译成 WebAssembly，由页面在运行时加载。`crawler/wasm.py` +
+`native/wasmrun.exe` 提供站点无关的执行能力：
+
+- 从页面/脚本中发现 `.wasm` 地址（含 `https:\/\/` 转义与相对路径）；
+- 用现有会话下载，按内容 SHA256 缓存到 `%LOCALAPPDATA%\CrawlerTool\wasm`；
+- 纯 Python 解析导入/导出/函数签名，按名字给出候选签名函数；
+- 在独立进程中调用导出函数：支持 `ptr+len` 或自定义参数、C 字符串 / 定长内存 /
+  i32/i64 返回、模块自己的 `malloc`、初始化函数；
+- 运行时缺失、模块不兼容、导入无法解析、执行崩溃或超时都会返回 `None`，调用方可回退
+  到无头浏览器等既有方案。
+
+编译（wasm3 源码已放在 `native/third_party/wasm3`，MIT 许可）：
+
+```bat
+native\build_wasm.bat
+```
+
+产物 `native/wasmrun.exe` 同样是纯静态单文件，不进 git，打包时存在即自动打入。
+
+Python 用法示例：
+
+```python
+from crawler import wasm
+
+urls = wasm.discover(page_html, page_url)
+module = wasm.fetch_module(urls[0], session)
+desc = wasm.describe(module)
+print(wasm.candidate_exports(desc))
+
+sig = wasm.run_text(
+    module, "sign", "input",
+    args="bytes", ret="cstr", malloc_export="malloc",
+)
+```
+
+命令行用法（模块可以是本地 `.wasm`，也可以是 http(s) 地址）：
+
+```bat
+CrawlerTool.py wasm inspect app.wasm
+CrawlerTool.py wasm inspect https://example.com/app.wasm
+CrawlerTool.py wasm discover https://example.com/page --describe
+CrawlerTool.py wasm run app.wasm --export sign --data "hello" --ret cstr
+CrawlerTool.py wasm run app.wasm --export hash --data-hex 00ff --ret i32
+```
+
+图形界面 `启动.py` 的子命令里选 `wasm`，动作可选 `inspect` / `run` / `discover`，
+其余参数（导出名、输入、参数/返回模式、指针、初始化函数）在下方字段中填写。
+
+模块的调用约定因站而异，`run()` 只负责执行、不猜参数语义；站点适配通过
+`export` / `args` / `ret` / `malloc_export` / `input_ptr` / `init` 描述，不需要改 C++。
+下载的模块按不可信代码处理：独立进程、硬超时，wasm3 环境不暴露文件/网络等宿主能力。
+仅用于公开内容的请求签名，不用于 DRM 或付费内容解密。
 
 
 ## 关于 Cookie

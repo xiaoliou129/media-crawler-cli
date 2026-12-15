@@ -65,6 +65,20 @@ _UA_METADATA = {
 }
 
 
+def _language_list(value: str) -> str:
+    """把 ``zh-CN,zh;q=0.9`` 规范成 CDP 需要的语言列表 ``zh-CN,zh``。
+
+    CDP 的 ``acceptLanguage`` 只要语言列表; 传带 q 值的完整头会让 Blink 再补
+    一次 q, 实际发出 ``zh-CN,zh;q=0.9;q=0.9`` 这种明显异常的头。
+    """
+    parts = []
+    for item in value.split(","):
+        lang = item.split(";", 1)[0].strip()
+        if lang:
+            parts.append(lang)
+    return ",".join(parts)
+
+
 class BrowserError(RuntimeError):
     """浏览器启动、CDP 调用或页面操作失败。"""
 
@@ -576,7 +590,7 @@ class Browser:
     ) -> None:
         params: dict[str, Any] = {
             "userAgent": user_agent,
-            "acceptLanguage": self.language,
+            "acceptLanguage": _language_list(self.language),
         }
         if metadata:
             params["userAgentMetadata"] = ua_metadata or _UA_METADATA

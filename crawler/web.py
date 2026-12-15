@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup
 from . import core
 from . import native
 from . import stealth as stealth_bridge
+from .headers import navigation_headers
 from .core import (
     DownloadOptions,
     _HTML_EXT,
@@ -216,9 +217,10 @@ def scrape_page_media(
 ) -> None:
     """抓取网页, 下载其中的图片和视频/音频。"""
     log("[解析] 正在抓取网页内容 ...")
+    nav_headers = navigation_headers(extra=opts.headers)
     resp = stealth_bridge.get(
         url,
-        headers=opts.headers,
+        headers=nav_headers,
         cookie=opts.cookie,
         timeout=opts.timeout,
         backend=opts.stealth,
@@ -227,7 +229,7 @@ def scrape_page_media(
         page_html = resp.text
         page_url = resp.url or url
     else:
-        r = session.get(url, timeout=opts.timeout)
+        r = session.get(url, headers=nav_headers, timeout=opts.timeout)
         r.raise_for_status()
         r.encoding = r.apparent_encoding or r.encoding
         page_html = r.text
