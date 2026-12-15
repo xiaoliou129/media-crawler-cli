@@ -16,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH)
 STEALTH = ROOT / "stealth"
+CRAWLER = ROOT / "crawler"
 ASSETS = ROOT / "build_assets"
 
 datas = []
@@ -23,6 +24,10 @@ for name in ("stealth.js", "tls_fetch.py", "profiles.py", "browser.py", "fingerp
     path = STEALTH / name
     if path.is_file():
         datas.append((str(path), "stealth"))
+# Chromium 150 Public Suffix List 数据 (SchemefulSite / same_site 使用)
+psl_data = CRAWLER / "effective_tld_names.dat"
+if psl_data.is_file():
+    datas.append((str(psl_data), "crawler"))
 
 binaries = []
 for path in sorted(STEALTH.glob("*.dll")):

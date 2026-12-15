@@ -323,6 +323,23 @@ def _retryable_error(exc: TlsClientError) -> bool:
 # ------------------------------------------------------------------- curl_cffi
 
 
+def _merge_headers_ci(*mappings: dict[str, str] | None) -> dict[str, str]:
+    """大小写不敏感地合并请求头, 同名后者覆盖前者且不保留重复 key。"""
+    merged: dict[str, str] = {}
+    canonical: dict[str, str] = {}
+    for mapping in mappings:
+        if not mapping:
+            continue
+        for key, value in mapping.items():
+            lower = str(key).lower()
+            old = canonical.get(lower)
+            if old is not None and old != key:
+                merged.pop(old, None)
+            merged[key] = value
+            canonical[lower] = key
+    return merged
+
+
 def _curl_cffi_kwargs(
     *,
     headers: dict[str, str] | None,
@@ -599,7 +616,7 @@ def _run(
     statuses = DEFAULT_RETRY_STATUSES if retry_statuses is None else tuple(retry_statuses)
     attempts = max(0, int(retries))
     cookie_header = _cookie_header(cookie)
-    merged_headers = dict(headers or {})
+    merged_headers = _merge_headers_ci(headers)
     if cookie_header and not any(k.lower() == "cookie" for k in merged_headers):
         merged_headers["Cookie"] = cookie_header
     if ua and not any(k.lower() == "user-agent" for k in merged_headers):
@@ -799,7 +816,7 @@ class Session:
     def _call(self, url: str, *, out_path: Path | None, overrides: dict) -> Response:
         kwargs = {
             "backend": self.backend,
-            "headers": dict(self.headers),
+            "headers": _merge_headers_ci(self.headers),
             "ua": self.ua,
             "referer": self.referer,
             "cookie": self.cookie,
@@ -816,7 +833,7 @@ class Session:
         }
         extra_headers = overrides.pop("headers", None)
         if extra_headers:
-            kwargs["headers"].update(extra_headers)
+            kwargs["headers"] = _merge_headers_ci(kwargs["headers"], extra_headers)
         kwargs.update(overrides)
         chosen = _pick_backend(kwargs["backend"])
         client = self._curl_client() if chosen == "curl_cffi" else None

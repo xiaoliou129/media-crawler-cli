@@ -375,7 +375,15 @@ def _download_single(ctx: _DownloadCtx) -> bool:
         desc=ctx.output.name[:30],
         dynamic_ncols=True,
     )
-    session = make_session(ctx.headers, ctx.cookie, ctx.proxy, ctx.timeout, ctx.retries, ctx.ua)
+    session = make_session(
+        ctx.headers,
+        ctx.cookie,
+        ctx.proxy,
+        ctx.timeout,
+        ctx.retries,
+        ctx.ua,
+        browser_headers=False,
+    )
     req_headers = {"Accept-Encoding": "identity"}
     if start:
         req_headers["Range"] = f"bytes={start}-"
@@ -494,7 +502,13 @@ def _download_multi(ctx: _DownloadCtx, state: dict | None) -> bool:
 
     def worker() -> None:
         session = make_session(
-            ctx.headers, ctx.cookie, ctx.proxy, ctx.timeout, ctx.retries, ctx.ua
+            ctx.headers,
+            ctx.cookie,
+            ctx.proxy,
+            ctx.timeout,
+            ctx.retries,
+            ctx.ua,
+            browser_headers=False,
         )
         handle = open(ctx.output, "r+b", buffering=0)
         try:
@@ -615,7 +629,7 @@ def download_one(url: str, output: Path, opts: DownloadOptions) -> bool:
     limiter = RateLimiter(opts.speed_limit)
 
     log(f"\n[下载] {url}")
-    session = opts.session()
+    session = opts.session(browser_headers=False)
     info = probe_download(session, url, opts.timeout)
     total = int(info.get("total") or 0)
     range_ok = bool(info.get("range"))

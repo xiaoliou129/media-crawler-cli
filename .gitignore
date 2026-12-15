@@ -15,6 +15,7 @@
 !CHANGELOG.md
 !crawler/
 !crawler/*.py
+!crawler/effective_tld_names.dat
 !stealth/
 !stealth/*.py
 !stealth/*.js

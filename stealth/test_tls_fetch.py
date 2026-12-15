@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import base64
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -382,6 +385,146 @@ class TestSession(unittest.TestCase):
             with tls_fetch.Session(profile="chrome") as client:
                 client.download("https://example.com/x", target)
         self.assertEqual(target.read_bytes(), b"ok")
+
+    def test_session_headers_ci_merge_has_no_duplicate_keys(self):
+        calls = []
+
+        def fake_run(url, **kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(cookies=[], status=200, body=b"{}")
+
+        session = tls_fetch.Session(
+            profile="chrome",
+            backend="exe",
+            headers={"User-Agent": "BaseUA", "Accept-Language": "zh-CN,zh,en"},
+        )
+        with mock.patch.object(tls_fetch, "_pick_backend", lambda value: "exe"), \
+                mock.patch.object(tls_fetch, "_run", fake_run):
+            session.fetch(
+                "https://example.com/a",
+                headers={"user-agent": "OverrideUA", "accept-language": "en-US,en"},
+            )
+            session.fetch("https://example.com/b")
+
+        sent = calls[0]["headers"]
+        lowers = [key.lower() for key in sent]
+        self.assertEqual(len(lowers), len(set(lowers)))
+        self.assertEqual(sent.get("user-agent"), "OverrideUA")
+        self.assertEqual(sent.get("accept-language"), "en-US,en")
+        self.assertNotIn("User-Agent", sent)
+        self.assertNotIn("Accept-Language", sent)
+        # 未覆盖的后续请求保持 session 默认头
+        self.assertEqual(calls[1]["headers"].get("User-Agent"), "BaseUA")
+
+
+class _WireHandler(BaseHTTPRequestHandler):
+    BR_BODY = base64.b64decode("iwOAY29kZWMtb2sD")
+    ZSTD_BODY = base64.b64decode("KLUv/SAIQQAAY29kZWMtb2s=")
+    seen: list[dict[str, str]] = []
+
+    def do_GET(self):
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        type(self).seen.append(headers)
+        if self.path == "/br":
+            body, encoding = self.BR_BODY, "br"
+        elif self.path == "/zstd":
+            body, encoding = self.ZSTD_BODY, "zstd"
+        elif self.path == "/echo":
+            body, encoding = headers.get("accept-encoding", "").encode(), None
+        else:
+            body, encoding = b"ok", None
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class TestFinalWireHeaders(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _WireHandler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+
+    def setUp(self):
+        _WireHandler.seen.clear()
+
+    def test_curl_cffi_final_accept_encoding_matches_capability(self):
+        if not tls_fetch.available("curl_cffi"):
+            self.skipTest("curl_cffi 不可用")
+        import curl_cffi
+
+        version = curl_cffi.Curl().version()
+        if isinstance(version, bytes):
+            version = version.decode("ascii", "replace")
+        resp = tls_fetch.fetch(self.base + "/echo", backend="curl_cffi", timeout=10)
+        ae = resp.text.strip()
+        self.assertIn("gzip", ae)
+        self.assertIn("deflate", ae)
+        if "brotli" in version:
+            self.assertIn("br", ae)
+            self.assertEqual(
+                tls_fetch.fetch(self.base + "/br", backend="curl_cffi", timeout=10).body,
+                b"codec-ok",
+            )
+        if "zstd" in version:
+            self.assertIn("zstd", ae)
+            self.assertEqual(
+                tls_fetch.fetch(self.base + "/zstd", backend="curl_cffi", timeout=10).body,
+                b"codec-ok",
+            )
+
+    def test_exe_final_headers_not_faked_as_navigation(self):
+        if not tls_fetch.available("exe"):
+            self.skipTest("tls_client.exe 不可用")
+        resp = tls_fetch.fetch(
+            self.base + "/echo",
+            backend="exe",
+            headers={"X-Probe": "1"},
+            ua="WireUA/1",
+            timeout=15,
+        )
+        self.assertEqual(_WireHandler.seen[-1].get("user-agent"), "WireUA/1")
+        self.assertEqual(_WireHandler.seen[-1].get("x-probe"), "1")
+        ae = resp.text.strip()
+        self.assertIn("gzip", ae)
+        self.assertIn("deflate", ae)
+        self.assertIn("br", ae)
+        self.assertIn("zstd", ae)
+        # 未显式传入浏览器导航头时不得自行伪装
+        for name in (
+            "accept-language",
+            "upgrade-insecure-requests",
+            "referer",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-user",
+            "sec-fetch-dest",
+            "sec-ch-ua",
+        ):
+            self.assertNotIn(name, _WireHandler.seen[-1])
+        # 声明了 br/zstd 就必须能解码
+        self.assertEqual(
+            tls_fetch.fetch(self.base + "/br", backend="exe", timeout=15).body,
+            b"codec-ok",
+        )
+        self.assertEqual(
+            tls_fetch.fetch(self.base + "/zstd", backend="exe", timeout=15).body,
+            b"codec-ok",
+        )
 
 
 class TestSessionCookieJar(unittest.TestCase):

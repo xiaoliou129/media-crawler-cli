@@ -516,23 +516,8 @@ int main(int argc, char** argv) {
         }
         header_list.emplace_back(key, value);
     };
-    if (prof != nullptr) {
-        set_header("Accept", prof->accept);
-        set_header("Accept-Language", prof->language);
-        set_header("Upgrade-Insecure-Requests", "1");
-        set_header("Sec-Fetch-Dest", "document");
-        set_header("Sec-Fetch-Mode", "navigate");
-        set_header("Sec-Fetch-Site", "none");
-        set_header("Sec-Fetch-User", "?1");
-        if (prof->chromium) {
-            // 只有 Chromium 系才发 sec-ch-ua*, Firefox/Safari 发了反而露馅
-            set_header("sec-ch-ua",
-                       "\"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\", "
-                       "\"Google Chrome\";v=\"140\"");
-            set_header("sec-ch-ua-mobile", "?0");
-            set_header("sec-ch-ua-platform", "\"Windows\"");
-        }
-    }
+    // 浏览器导航/子资源头 (Accept-Language / Sec-Fetch-* / sec-ch-ua) 由调用方
+    // 显式传入: 下载等非导航请求不能在这里被统一伪装成 document 导航。
     if (!opt.referer.empty()) set_header("Referer", opt.referer);
     if (!opt.cookie.empty()) set_header("Cookie", opt.cookie);
     if (!opt.ua.empty()) set_header("User-Agent", opt.ua);

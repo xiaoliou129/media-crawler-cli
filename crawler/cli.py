@@ -558,7 +558,7 @@ def cmd_wasm_discover(args: argparse.Namespace) -> None:
         try:
             resp = session.get(
                 target,
-                headers=navigation_headers(),
+                headers=navigation_headers(url=target),
                 timeout=float(args.timeout or 30),
             )
             resp.raise_for_status()

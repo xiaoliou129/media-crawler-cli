@@ -238,7 +238,7 @@ def cmd_images(args: argparse.Namespace) -> None:
         try:
             page_html = ""
             page_url = page
-            nav_headers = navigation_headers(extra=opts.headers)
+            nav_headers = navigation_headers(url=page, extra=opts.headers)
             resp = stealth_bridge.get(
                 page,
                 headers=nav_headers,

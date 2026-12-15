@@ -275,9 +275,12 @@ python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiond
 - 桌面默认 Chrome 140，与 `stealth/fingerprint.py`、`stealth/profiles.py` 的浏览器身份一致，并附带 client hints；
 - 抖音等移动页面使用移动 Safari UA，不附带桌面 client hints；
 - `--ua` 自定义 UA 时不再附加 Chrome client hints，避免身份矛盾；
-- `Accept-Language`、按资源类型的 `Accept`（document/image/style/script/Fetch/media）与 `Sec-Fetch-*` 取自 Blink 实测（本机 Edge 以 Chrome 140 指纹运行），不再只有 `Accept: */*`；
-- 页面导航（`images`、网页解析、`wasm discover`）使用 `navigation_headers()`；页面内 API 可用 `fetch_headers()`，下载器仍保持 `Accept-Encoding: identity` 以便续传；
-- 不伪造 `Accept-Encoding: br/zstd`：未安装 `brotli` / `zstandard` 时宣告这些编码会在服务端返回压缩体时解码失败；`curl_cffi` 由 impersonate 自行处理；
+- 请求头行为以 Chromium 150.0.7871.181 源码为准：`Accept-Language` 按 `net/http/http_util.cc` 规则生成（首项无 q，后续 `q=0.9`、`0.8` 递减，无重复 q）；`Sec-Fetch-*` 仅对 potentially trustworthy 目标发送（https/wss、localhost 等），`Sec-Fetch-User: ?1` 仅在用户激活导航时发送，`Sec-Fetch-Site` 由目标与 referer/origin 的 URL chain 关系计算（none/same-origin/same-site/cross-site）；普通 http 目标不发送 `Sec-Fetch-*` / `sec-ch-*`；`Upgrade-Insecure-Requests` 仅导航请求添加；`same_site` 按 SchemefulSite 比较（scheme 敏感、端口不参与），使用 `crawler/effective_tld_names.dat` 的 Chromium 150 Public Suffix List（含 private 段，已加入 `CrawlerTool.spec` 打包 datas）；
+- `Accept` 按资源类型构造（document/image/style/script/Fetch/media），其中精确字符串因裁剪后的 Chromium 150 源码树缺少实现文件而标记为“待验证”，目前沿用现有客户端值；
+- `fetch_headers(mode=...)` 支持 `cors`（默认）/ `no-cors` / `same-origin`：CORS 请求按 `SetCrossOriginAccessControl` 即使在 GET/HEAD 也带 `Origin`（可由 `origin` 或 `referer` 推导，支持 `null`），非 CORS GET/HEAD 按 `NeedsHTTPOrigin` 不发 `Origin`，POST/PUT 等带 `Origin`；页面导航（`images`、网页解析、`wasm discover`）使用 `navigation_headers()`；
+- `Referer` 按 Chromium 150 `ComputeReferrerForPolicy` / `ReferrerPolicyFromHeader` 裁剪：去除凭据与 fragment、超过 4096 字节裁剪为 origin-only、支持 8 种策略（默认 `strict-origin-when-cross-origin`），各请求头构造函数支持 `referrer_policy=` 覆盖；`recompute_redirect_headers()` 按 `redirect_info.cc` / `redirect_util.cc` / `url_loader.cc` 重算跨源或跨 scheme 重定向后的方法相关 body 头、`Origin: null`、`Referer`、`Sec-Fetch-*` 与 `sec-ch-*`；
+- 下载器保持 `Accept-Encoding: identity` 以便续传，且 `browser_headers=False` 不附加 `Accept-Language` / `sec-ch-ua` / `Sec-Fetch-*` 等浏览器伪装头；
+- `Accept-Encoding` 与解码能力一致：普通 `requests` 仅声明 `gzip, deflate`（未安装 `brotli` / `zstandard` 时不会声明 `br/zstd`）；`curl_cffi` / 自编译 `stealth/tls_client.exe` 按内置 libcurl 能力声明并可解压 `br/zstd`；`Range` 请求使用 `identity`；
 - 站点差异只通过 `referer` / `origin` / `extra` 传入，模块本身不含站点逻辑。
 
 ## TLS 指纹与反检测（可选）

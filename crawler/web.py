@@ -217,7 +217,7 @@ def scrape_page_media(
 ) -> None:
     """抓取网页, 下载其中的图片和视频/音频。"""
     log("[解析] 正在抓取网页内容 ...")
-    nav_headers = navigation_headers(extra=opts.headers)
+    nav_headers = navigation_headers(url=url, extra=opts.headers)
     resp = stealth_bridge.get(
         url,
         headers=nav_headers,

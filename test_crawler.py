@@ -2044,6 +2044,7 @@ class TestHeaders(unittest.TestCase):
         self.assertEqual(headers["Sec-Fetch-User"], "?1")
         self.assertEqual(headers["Sec-Fetch-Dest"], "document")
         self.assertNotIn("Referer", headers)
+        self.assertNotIn("Origin", headers)
         for key, value in headers_mod.CLIENT_HINTS.items():
             self.assertEqual(headers[key], value)
 
@@ -2054,15 +2055,115 @@ class TestHeaders(unittest.TestCase):
         self.assertEqual(linked["Referer"], "https://x.com/a")
         self.assertEqual(linked["Accept"], "custom")
 
+    def test_navigation_sec_fetch_source_rules(self):
+        # 用户激活才带 Sec-Fetch-User: ?1; 地址栏直达/无激活不伪装成激活导航
+        no_activation = headers_mod.navigation_headers(
+            url="https://x.com/a", user_activation=False
+        )
+        self.assertNotIn("Sec-Fetch-User", no_activation)
+        self.assertEqual(no_activation["Sec-Fetch-Mode"], "navigate")
+        self.assertEqual(no_activation["Sec-Fetch-Site"], "none")
+        self.assertNotIn("Origin", no_activation)
+
+        # Site 随 target 与 referer 关系联动, 不写死
+        same_origin = headers_mod.navigation_headers(
+            url="https://x.com/a", referer="https://x.com/b"
+        )
+        self.assertEqual(same_origin["Sec-Fetch-Site"], "same-origin")
+        same_site = headers_mod.navigation_headers(
+            url="https://www.x.com/a", referer="https://x.com/b"
+        )
+        self.assertEqual(same_site["Sec-Fetch-Site"], "same-site")
+        cross_site = headers_mod.navigation_headers(
+            url="https://x.com/a", referer="https://other.com/b"
+        )
+        self.assertEqual(cross_site["Sec-Fetch-Site"], "cross-site")
+        # http 普通域名不是 potentially trustworthy: 不发 Sec-Fetch-*/sec-ch-*
+        untrusted = headers_mod.navigation_headers(
+            url="http://example.com/a", referer="https://example.com/b"
+        )
+        self.assertFalse(
+            [k for k in untrusted if k.lower().startswith(("sec-fetch-", "sec-ch-"))]
+        )
+        # localhost 可信
+        local = headers_mod.navigation_headers(url="http://127.0.0.1:8000/a")
+        self.assertEqual(local["Sec-Fetch-Mode"], "navigate")
+        self.assertEqual(local["Sec-Fetch-Site"], "none")
+        self.assertIn("sec-ch-ua", local)
+
     def test_fetch_and_image_headers(self):
+        # 默认 CORS: GET 也带 Origin (SetCrossOriginAccessControl 显式 SetHTTPOrigin)
         fetch = headers_mod.fetch_headers(referer="https://x.com/a")
         self.assertEqual(fetch["Accept"], "*/*")
         self.assertEqual(fetch["Sec-Fetch-Site"], "same-origin")
         self.assertEqual(fetch["Sec-Fetch-Mode"], "cors")
         self.assertEqual(fetch["Sec-Fetch-Dest"], "empty")
-        self.assertNotIn("Origin", fetch)
-        post = headers_mod.fetch_headers(origin="https://x.com")
+        self.assertEqual(fetch["Origin"], "https://x.com")
+        self.assertNotIn("Sec-Fetch-User", fetch)
+
+        get_cors = headers_mod.fetch_headers(
+            url="https://x.com/api", method="GET", origin="https://x.com"
+        )
+        self.assertEqual(get_cors["Origin"], "https://x.com")
+        head_cors = headers_mod.fetch_headers(
+            url="https://x.com/api", method="HEAD", referer="https://x.com/page"
+        )
+        self.assertEqual(head_cors["Origin"], "https://x.com")
+        null_origin = headers_mod.fetch_headers(
+            url="https://x.com/api", method="GET", origin="null"
+        )
+        self.assertEqual(null_origin["Origin"], "null")
+
+        # 非 CORS GET/HEAD 遵循 NeedsHTTPOrigin 不发 Origin; POST 仍带 Origin
+        for mode in ("no-cors", "same-origin"):
+            get_no_cors = headers_mod.fetch_headers(
+                url="https://x.com/api",
+                method="GET",
+                origin="https://x.com",
+                mode=mode,
+            )
+            self.assertNotIn("Origin", get_no_cors)
+            self.assertEqual(get_no_cors["Sec-Fetch-Mode"], mode)
+            head_no_cors = headers_mod.fetch_headers(
+                url="https://x.com/api",
+                method="HEAD",
+                origin="https://x.com",
+                mode=mode,
+            )
+            self.assertNotIn("Origin", head_no_cors)
+            post_no_cors = headers_mod.fetch_headers(
+                url="https://x.com/api",
+                method="POST",
+                origin="https://x.com",
+                mode=mode,
+            )
+            self.assertEqual(post_no_cors["Origin"], "https://x.com")
+        with self.assertRaises(ValueError):
+            headers_mod.fetch_headers(url="https://x.com/api", mode="bogus")
+
+        # POST 带 Origin (CORS 默认)
+        post = headers_mod.fetch_headers(
+            url="https://x.com/api", method="POST", origin="https://x.com"
+        )
         self.assertEqual(post["Origin"], "https://x.com")
+        post_derived = headers_mod.fetch_headers(
+            url="https://x.com/api", method="POST", referer="https://x.com/page"
+        )
+        self.assertEqual(post_derived["Origin"], "https://x.com")
+
+        # 子资源/fetch 的 Site 联动与不可信目标
+        cross = headers_mod.fetch_headers(
+            url="https://api.other.com/data", referer="https://www.x.com/page"
+        )
+        self.assertEqual(cross["Sec-Fetch-Site"], "cross-site")
+        sibling = headers_mod.fetch_headers(
+            url="https://api.x.com/data", referer="https://www.x.com/page"
+        )
+        self.assertEqual(sibling["Sec-Fetch-Site"], "same-site")
+        plain = headers_mod.fetch_headers(url="http://example.com/data")
+        self.assertFalse(
+            [k for k in plain if k.lower().startswith(("sec-fetch-", "sec-ch-"))]
+        )
 
         image = headers_mod.image_headers(referer="https://x.com/a")
         self.assertEqual(image["Accept"], headers_mod.ACCEPT_IMAGE)
@@ -2071,6 +2172,611 @@ class TestHeaders(unittest.TestCase):
         media = headers_mod.media_headers(referer="https://x.com/a", dest="audio")
         self.assertEqual(media["Sec-Fetch-Dest"], "audio")
         self.assertEqual(media["Accept"], "*/*")
+        untrusted_image = headers_mod.image_headers(
+            url="http://example.com/a.png", referer="https://example.com/p"
+        )
+        self.assertNotIn("Sec-Fetch-Site", untrusted_image)
+
+    def test_same_site_uses_psl_and_schemeful_site(self):
+        self.assertTrue(
+            headers_mod.same_site(
+                "https://www.example.com/a", "https://api.example.com/b"
+            )
+        )
+        self.assertTrue(
+            headers_mod.same_site(
+                "https://www.example.co.uk/a", "https://api.example.co.uk/b"
+            )
+        )
+        # 例外规则 !city.kawasaki.jp / !www.ck: 注册域为 city.kawasaki.jp / www.ck
+        self.assertTrue(
+            headers_mod.same_site(
+                "https://a.city.kawasaki.jp/x", "https://b.city.kawasaki.jp/y"
+            )
+        )
+        self.assertTrue(
+            headers_mod.same_site("https://www.ck/a", "https://sub.www.ck/b")
+        )
+        # 端口不参与 SchemefulSite 比较
+        self.assertTrue(
+            headers_mod.same_site("https://x.com:8443/a", "https://x.com:9443/b")
+        )
+        self.assertTrue(
+            headers_mod.same_site("https://1.2.3.4:8000/a", "https://1.2.3.4/b")
+        )
+        # private 段 (github.io / appspot.com) 与 wildcard 规则 (*.ck / *.kawasaki.jp)
+        self.assertFalse(
+            headers_mod.same_site("https://a.github.io/x", "https://b.github.io/y")
+        )
+        self.assertFalse(
+            headers_mod.same_site(
+                "https://foo.appspot.com/x", "https://bar.appspot.com/y"
+            )
+        )
+        self.assertFalse(
+            headers_mod.same_site("https://a.ck/x", "https://b.ck/y")
+        )
+        self.assertFalse(
+            headers_mod.same_site(
+                "https://a.kawasaki.jp/x", "https://b.kawasaki.jp/y"
+            )
+        )
+        # schemeful: http 与 https 不同站
+        self.assertFalse(
+            headers_mod.same_site("http://x.com/a", "https://x.com/b")
+        )
+        self.assertFalse(
+            headers_mod.same_site("https://1.2.3.4/a", "https://5.6.7.8/b")
+        )
+        for bad in ("", "not-a-url", "null"):
+            self.assertFalse(headers_mod.same_site(bad, "https://x.com/a"))
+        self.assertEqual(headers_mod._registrable_domain("a.github.io"), "a.github.io")
+        self.assertEqual(headers_mod._registrable_domain("github.io"), "")
+        self.assertEqual(headers_mod._registrable_domain("www.example.co.uk"), "example.co.uk")
+        self.assertEqual(headers_mod._registrable_domain("www.ck"), "www.ck")
+        self.assertEqual(headers_mod._registrable_domain("a.ck"), "")
+        self.assertEqual(headers_mod._registrable_domain("a.kawasaki.jp"), "")
+        self.assertEqual(headers_mod._registrable_domain("1.2.3.4"), "")
+
+    def test_psl_data_bundled_for_packaging(self):
+        path = headers_mod._find_psl_data()
+        self.assertIsNotNone(path)
+        self.assertEqual(path.name, "effective_tld_names.dat")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("BEGIN PRIVATE DOMAINS", text)
+        self.assertIn("\ngithub.io\n", text)
+        repo = Path(__file__).resolve().parent
+        spec = (repo / "CrawlerTool.spec").read_text(encoding="utf-8")
+        self.assertIn("effective_tld_names.dat", spec)
+        self.assertIn('datas.append((str(psl_data), "crawler"))', spec)
+        self.assertIn(
+            "!crawler/effective_tld_names.dat",
+            (repo / ".gitignore").read_text(encoding="utf-8"),
+        )
+        # 模拟 PyInstaller 单文件解包目录 (_MEIPASS): 数据在 crawler/ 子目录
+        with tempfile.TemporaryDirectory() as tmp:
+            bundled = Path(tmp) / "crawler" / "effective_tld_names.dat"
+            bundled.parent.mkdir(parents=True)
+            bundled.write_bytes(path.read_bytes())
+            fake_file = Path(tmp) / "elsewhere" / "headers.py"
+            try:
+                with mock.patch.object(
+                    headers_mod, "__file__", str(fake_file)
+                ), mock.patch.object(
+                    headers_mod.sys, "_MEIPASS", tmp, create=True
+                ):
+                    headers_mod._load_psl.cache_clear()
+                    found = headers_mod._find_psl_data()
+                    self.assertIsNotNone(found)
+                    self.assertTrue(found.samefile(bundled))
+                    self.assertFalse(
+                        headers_mod.same_site(
+                            "https://a.github.io", "https://b.github.io"
+                        )
+                    )
+                    self.assertEqual(
+                        headers_mod._registrable_domain("a.appspot.com"),
+                        "a.appspot.com",
+                    )
+            finally:
+                headers_mod._load_psl.cache_clear()
+
+    def test_referrer_policy_parse_and_trimming(self):
+        self.assertEqual(
+            headers_mod.referrer_policy_from_header(
+                " NO-REFERRER , strict-origin, bogus "
+            ),
+            "strict-origin",
+        )
+        self.assertEqual(
+            headers_mod.referrer_policy_from_header("unsafe-url, unknown"),
+            "unsafe-url",
+        )
+        self.assertIsNone(headers_mod.referrer_policy_from_header("unknown"))
+        self.assertIsNone(headers_mod.referrer_policy_from_header(None))
+        self.assertIsNone(headers_mod.referrer_policy_from_header(" , "))
+        # GURL::GetAsReferrer 案例
+        self.assertEqual(
+            headers_mod.compute_referrer("http://www.google.com"),
+            "http://www.google.com/",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                "http://user:pass@www.google.com:21/blah#baz"
+            ),
+            "http://www.google.com:21/blah",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer("http://www.google.com/temp/foo?q#b"),
+            "http://www.google.com/temp/foo?q",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer("https://x.com:443/a#frag"),
+            "https://x.com/a",
+        )
+        for bad in ("", "not a url", "file:///tmp/a", "javascript:alert(1)"):
+            self.assertEqual(headers_mod.compute_referrer(bad), "", bad)
+
+        src = "https://a.com/path?x=1#frag"
+        cross = "https://b.com/page"
+        same = "https://a.com/other"
+        downgrade = "http://a.com/other"
+        self.assertEqual(
+            headers_mod.compute_referrer(src, cross, policy="no-referrer"), ""
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                src, cross, policy="no-referrer-when-downgrade"
+            ),
+            "https://a.com/path?x=1",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(src, cross, policy="origin"),
+            "https://a.com/",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                src, cross, policy="origin-when-cross-origin"
+            ),
+            "https://a.com/",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(src, cross, policy="same-origin"), ""
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(src, cross, policy="strict-origin"),
+            "https://a.com/",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                src, cross, policy="strict-origin-when-cross-origin"
+            ),
+            "https://a.com/",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(src, cross, policy="unsafe-url"),
+            "https://a.com/path?x=1",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                src, same, policy="no-referrer-when-downgrade"
+            ),
+            "https://a.com/path?x=1",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                src, same, policy="origin-when-cross-origin"
+            ),
+            "https://a.com/path?x=1",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(src, same, policy="same-origin"),
+            "https://a.com/path?x=1",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(src, same, policy="strict-origin"),
+            "https://a.com/",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                src, same, policy="strict-origin-when-cross-origin"
+            ),
+            "https://a.com/path?x=1",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                src, downgrade, policy="no-referrer-when-downgrade"
+            ),
+            "",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                src, downgrade, policy="origin-when-cross-origin"
+            ),
+            "https://a.com/",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(src, downgrade, policy="strict-origin"),
+            "",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                src, downgrade, policy="strict-origin-when-cross-origin"
+            ),
+            "",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(src, downgrade, policy="unsafe-url"),
+            "https://a.com/path?x=1",
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(src, downgrade, policy="same-origin"), ""
+        )
+        # 默认策略 = strict-origin-when-cross-origin
+        self.assertEqual(
+            headers_mod.compute_referrer(src, cross), "https://a.com/"
+        )
+        # 4096 字节边界 (strict > 4096) 以及 UTF-8 字节长度
+        base = "https://x.com/"
+        exact_limit = base + "a" * (4096 - len(base))
+        over_limit = exact_limit + "a"
+        self.assertEqual(len(exact_limit), 4096)
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                exact_limit, "https://x.com/other", policy="unsafe-url"
+            ),
+            exact_limit,
+        )
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                over_limit, "https://x.com/other", policy="unsafe-url"
+            ),
+            "https://x.com/",
+        )
+        unicode_over = base + "中" * 1400
+        self.assertEqual(
+            headers_mod.compute_referrer(
+                unicode_over, "https://x.com/other", policy="unsafe-url"
+            ),
+            "https://x.com/",
+        )
+
+    def test_referrer_policy_applied_to_header_builders(self):
+        cross = headers_mod.navigation_headers(
+            url="https://b.com/page", referer="https://a.com/path?q=1#frag"
+        )
+        self.assertEqual(cross["Referer"], "https://a.com/")
+        self.assertEqual(cross["Sec-Fetch-Site"], "cross-site")
+        full = headers_mod.navigation_headers(
+            url="https://b.com/page",
+            referer="https://a.com/path?q=1#frag",
+            referrer_policy="unsafe-url",
+        )
+        self.assertEqual(full["Referer"], "https://a.com/path?q=1")
+        none = headers_mod.navigation_headers(
+            url="https://b.com/page",
+            referer="https://a.com/path",
+            referrer_policy="no-referrer",
+        )
+        self.assertNotIn("Referer", none)
+        same = headers_mod.navigation_headers(
+            url="https://a.com/next", referer="https://a.com/path?q=1#frag"
+        )
+        self.assertEqual(same["Referer"], "https://a.com/path?q=1")
+        fetch = headers_mod.fetch_headers(
+            url="https://b.com/api",
+            method="GET",
+            referer="https://a.com/page",
+            origin="https://a.com",
+        )
+        self.assertEqual(fetch["Origin"], "https://a.com")
+        self.assertEqual(fetch["Referer"], "https://a.com/")
+        image = headers_mod.image_headers(
+            url="https://b.com/a.png", referer="https://a.com/page"
+        )
+        self.assertEqual(image["Referer"], "https://a.com/")
+        media = headers_mod.media_headers(
+            url="https://b.com/v.mp4", referer="https://a.com/page"
+        )
+        self.assertEqual(media["Referer"], "https://a.com/")
+        desktop = headers_mod.desktop_headers(
+            url="https://b.com/page", referer="https://a.com/page"
+        )
+        self.assertEqual(desktop["Referer"], "https://a.com/")
+        mobile = headers_mod.mobile_headers(
+            url="https://b.com/page", referer="https://a.com/page"
+        )
+        self.assertEqual(mobile["Referer"], "https://a.com/")
+        # 降级到可信 http localhost: 默认 strict-origin-when-cross-origin 移除 Referer
+        downgraded = headers_mod.navigation_headers(
+            url="http://localhost:8000/page", referer="https://a.com/page"
+        )
+        self.assertNotIn("Referer", downgraded)
+        self.assertIn("Sec-Fetch-Mode", downgraded)
+        kept = headers_mod.navigation_headers(
+            url="http://localhost:8000/page",
+            referer="https://a.com/page",
+            referrer_policy="unsafe-url",
+        )
+        self.assertEqual(kept["Referer"], "https://a.com/page")
+
+    def test_redirect_method_and_header_recomputation(self):
+        self.assertEqual(headers_mod.compute_method_for_redirect("POST", 302), "GET")
+        self.assertEqual(headers_mod.compute_method_for_redirect("POST", 303), "GET")
+        self.assertEqual(headers_mod.compute_method_for_redirect("HEAD", 303), "HEAD")
+        self.assertEqual(headers_mod.compute_method_for_redirect("PUT", 303), "GET")
+        self.assertEqual(headers_mod.compute_method_for_redirect("POST", 301), "GET")
+        self.assertEqual(headers_mod.compute_method_for_redirect("POST", 307), "POST")
+        self.assertEqual(headers_mod.compute_method_for_redirect("POST", 308), "POST")
+        self.assertEqual(headers_mod.compute_method_for_redirect("PUT", 302), "PUT")
+        self.assertEqual(headers_mod.compute_method_for_redirect("GET", 302), "GET")
+
+        post_headers = headers_mod.fetch_headers(
+            url="https://a.com/api",
+            method="POST",
+            referer="https://a.com/page?x=1",
+            origin="https://a.com",
+            extra={"Content-Type": "text/plain", "Content-Length": "3"},
+        )
+        self.assertEqual(post_headers["Referer"], "https://a.com/page?x=1")
+        keep = headers_mod.recompute_redirect_headers(
+            post_headers,
+            original_url="https://a.com/api",
+            new_url="https://b.com/next",
+            status_code=307,
+            method="POST",
+        )
+        self.assertEqual(keep["Origin"], "null")
+        self.assertEqual(keep["Content-Type"], "text/plain")
+        self.assertEqual(keep["Content-Length"], "3")
+        self.assertEqual(keep["Referer"], "https://a.com/")
+        self.assertEqual(keep["Sec-Fetch-Site"], "cross-site")
+        self.assertEqual(keep["Sec-Fetch-Mode"], "cors")
+        self.assertEqual(keep["Sec-Fetch-Dest"], "empty")
+        self.assertEqual(post_headers["Origin"], "https://a.com")
+
+        converted = headers_mod.recompute_redirect_headers(
+            post_headers,
+            original_url="https://a.com/api",
+            new_url="https://b.com/next",
+            status_code=302,
+            method="POST",
+        )
+        self.assertNotIn("Origin", converted)
+        for name in ("Content-Type", "Content-Length"):
+            self.assertNotIn(name, converted)
+        self.assertEqual(converted["Referer"], "https://a.com/")
+        self.assertEqual(converted["Sec-Fetch-Site"], "cross-site")
+
+        same_origin = headers_mod.recompute_redirect_headers(
+            post_headers,
+            original_url="https://a.com/api",
+            new_url="https://a.com/v2",
+            status_code=307,
+            method="POST",
+        )
+        self.assertEqual(same_origin["Origin"], "https://a.com")
+        self.assertEqual(same_origin["Referer"], "https://a.com/page?x=1")
+        self.assertEqual(same_origin["Sec-Fetch-Site"], "same-origin")
+
+        nav = headers_mod.navigation_headers(
+            url="https://a.com/start", referer="https://a.com/prev", user_activation=True
+        )
+        untrusted = headers_mod.recompute_redirect_headers(
+            nav,
+            original_url="https://a.com/start",
+            new_url="http://a.com/next",
+            status_code=302,
+            method="GET",
+        )
+        self.assertFalse(
+            [k for k in untrusted if k.lower().startswith(("sec-ch-", "sec-fetch-"))]
+        )
+        self.assertNotIn("Referer", untrusted)
+        self.assertEqual(untrusted["Upgrade-Insecure-Requests"], "1")
+
+        nav_same = headers_mod.navigation_headers(
+            url="https://a.com/start", referer="https://a.com/prev", user_activation=True
+        )
+        nav_redirect = headers_mod.recompute_redirect_headers(
+            nav_same,
+            original_url="https://a.com/start",
+            new_url="https://a.com/next",
+            status_code=302,
+            method="GET",
+        )
+        self.assertEqual(nav_redirect["Sec-Fetch-Mode"], "navigate")
+        self.assertEqual(nav_redirect["Sec-Fetch-Dest"], "document")
+        self.assertEqual(nav_redirect["Sec-Fetch-User"], "?1")
+        self.assertEqual(nav_redirect["Sec-Fetch-Site"], "same-origin")
+        self.assertEqual(nav_redirect["Referer"], "https://a.com/prev")
+
+        chain_base = headers_mod.fetch_headers(
+            url="https://init.com/start", origin="https://init.com"
+        )
+        chained = headers_mod.recompute_redirect_headers(
+            chain_base,
+            original_url="https://init.com/start",
+            new_url="https://init.com/final",
+            status_code=302,
+            method="GET",
+            url_chain=["https://init.com/start", "https://res.com/hop"],
+        )
+        self.assertEqual(chained["Sec-Fetch-Site"], "cross-site")
+        no_chain = headers_mod.recompute_redirect_headers(
+            chain_base,
+            original_url="https://init.com/start",
+            new_url="https://init.com/final",
+            status_code=302,
+            method="GET",
+        )
+        self.assertEqual(no_chain["Sec-Fetch-Site"], "same-origin")
+
+        override = headers_mod.recompute_redirect_headers(
+            post_headers,
+            original_url="https://a.com/api",
+            new_url="https://b.com/next",
+            status_code=307,
+            method="POST",
+            response_headers={"referrer-policy": "no-referrer, unsafe-url"},
+        )
+        self.assertEqual(override["Referer"], "https://a.com/page?x=1")
+        dropped = headers_mod.recompute_redirect_headers(
+            post_headers,
+            original_url="https://a.com/api",
+            new_url="https://b.com/next",
+            status_code=307,
+            method="POST",
+            response_headers={"Referrer-Policy": "no-referrer"},
+        )
+        self.assertNotIn("Referer", dropped)
+        unknown = headers_mod.recompute_redirect_headers(
+            post_headers,
+            original_url="https://a.com/api",
+            new_url="https://b.com/next",
+            status_code=307,
+            method="POST",
+            response_headers={"referrer-policy": "not-a-policy"},
+        )
+        self.assertEqual(unknown["Referer"], "https://a.com/")
+        explicit = headers_mod.recompute_redirect_headers(
+            post_headers,
+            original_url="https://a.com/api",
+            new_url="https://b.com/next",
+            status_code=307,
+            method="POST",
+            referrer_policy="origin-when-cross-origin",
+        )
+        self.assertEqual(explicit["Referer"], "https://a.com/")
+
+    def test_accept_language_source_rules(self):
+        # ExpandLanguageList: 去重后按主语言补项 (源码注释里的重复 en 是旧注释,
+        # AcceptLanguageBuilder::AddLanguageCode 实际会忽略已出现的项)
+        self.assertEqual(headers_mod.expand_language_list("en-US,fr,en"), "en-US,en,fr")
+        self.assertEqual(headers_mod.expand_language_list("zh-CN,zh,en"), "zh-CN,zh,en")
+        self.assertEqual(
+            headers_mod.accept_language_header("zh-CN,zh,en"),
+            "zh-CN,zh;q=0.9,en;q=0.8",
+        )
+        self.assertEqual(
+            headers_mod.ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8"
+        )
+        # 不允许重复 q (例如 CDP 把 q 值语言列表再次注入导致 ;q=0.9;q=0.9)
+        self.assertNotIn(";q=", headers_mod.ACCEPT_LANGUAGE.split(";q=0.9")[0].split(",")[0])
+        qs = [part.split(";q=")[1] for part in headers_mod.ACCEPT_LANGUAGE.split(",")[1:]]
+        self.assertEqual(qs, ["0.9", "0.8"])
+        self.assertEqual(len(qs), len(set(qs)))
+        self.assertEqual(headers_mod.accept_language_header(""), "")
+        # 更多语言 q 值递减且不为 0
+        self.assertEqual(
+            headers_mod.accept_language_header("a,b,c,d,e,f,g,h,i,j,k,l"),
+            "a,b;q=0.9,c;q=0.8,d;q=0.7,e;q=0.6,f;q=0.5,g;q=0.4,"
+            "h;q=0.3,i;q=0.2,j;q=0.1,k;q=0.1,l;q=0.1",
+        )
+
+    def test_untrusted_and_trustworthy_urls(self):
+        for url in (
+            "https://x.com/a",
+            "wss://x.com/socket",
+            "http://localhost:8000/a",
+            "http://localhost./a",
+            "http://foo.localhost/a",
+            "http://127.0.0.1/a",
+            "http://[::1]/a",
+            "ftp://localhost/a",
+            "file:///tmp/a.html",
+            "about:blank",
+            "about:foo",
+            "data:text/plain,hi",
+            "blob:https://x.com/uuid",
+            "filesystem:https://x.com/temporary/a",
+        ):
+            self.assertTrue(headers_mod.is_potentially_trustworthy(url), url)
+        for url in (
+            "http://example.com/a",
+            "http://192.168.1.2/a",
+            "ftp://x.com/a",
+            "ws://x.com/socket",
+            "blob:http://example.com/uuid",
+            "blob:null/uuid",
+            "javascript:alert(1)",
+        ):
+            self.assertFalse(headers_mod.is_potentially_trustworthy(url), url)
+        self.assertTrue(headers_mod.is_potentially_trustworthy(None))
+
+    def test_accept_encoding_matches_capability(self):
+        # requests/urllib3 只能解 gzip/deflate: 默认能力不得声明 br/zstd
+        self.assertEqual(
+            headers_mod.accept_encoding_header("https://x.com"), "gzip, deflate"
+        )
+        # https/localhost 且底层有对应解码能力时才声明 br/zstd
+        self.assertEqual(
+            headers_mod.accept_encoding_header(
+                "https://x.com", brotli=True, zstd=True
+            ),
+            "gzip, deflate, br, zstd",
+        )
+        self.assertEqual(
+            headers_mod.accept_encoding_header(
+                "http://example.com", brotli=True, zstd=True
+            ),
+            "gzip, deflate",
+        )
+        self.assertEqual(
+            headers_mod.accept_encoding_header(
+                "http://127.0.0.1:8000", brotli=True, zstd=True
+            ),
+            "gzip, deflate, br, zstd",
+        )
+        self.assertEqual(
+            headers_mod.accept_encoding_header(
+                "https://x.com", brotli=True, zstd=True, range_request=True
+            ),
+            "identity",
+        )
+        self.assertEqual(
+            headers_mod.accept_encoding_header(
+                "https://x.com", brotli=True, zstd=True, explicit="gzip"
+            ),
+            "gzip",
+        )
+        # requests 会话最终线上头只声明实际可解码的 gzip/deflate
+        session = core_mod.make_session(browser_headers=False)
+        req = core_mod.requests.Request("GET", "https://x.com/file")
+        prepared = session.prepare_request(req)
+        self.assertEqual(prepared.headers.get("Accept-Encoding"), "gzip, deflate")
+
+    def test_download_identity_does_not_fake_browser_headers(self):
+        session = core_mod.make_session(browser_headers=False)
+        self.assertNotIn("Accept-Language", session.headers)
+        self.assertNotIn("sec-ch-ua", session.headers)
+        self.assertFalse(
+            [k for k in session.headers if k.lower().startswith("sec-fetch-")]
+        )
+        # 显式 headers 仍会被尊重
+        custom = core_mod.make_session(
+            {"Accept-Encoding": "identity", "X-Need": "1"}, browser_headers=False
+        )
+        self.assertEqual(custom.headers["Accept-Encoding"], "identity")
+        self.assertEqual(custom.headers["X-Need"], "1")
+        self.assertNotIn("Accept-Language", custom.headers)
+        self.assertNotIn("sec-ch-ua", custom.headers)
+        # 下载器实际发出的请求: identity + 用户头, 无浏览器伪装头
+        opts = core_mod.DownloadOptions(
+            out_dir=Path(tempfile.mkdtemp()), headers={"Referer": "https://x/"}
+        )
+        dl_session = opts.session(browser_headers=False)
+        req = core_mod.requests.Request(
+            "GET", "https://x/file.bin", headers={"Accept-Encoding": "identity"}
+        )
+        prepared = dl_session.prepare_request(req)
+        self.assertEqual(prepared.headers["Accept-Encoding"], "identity")
+        self.assertEqual(prepared.headers["Referer"], "https://x/")
+        self.assertNotIn("Accept-Language", prepared.headers)
+        self.assertNotIn("sec-ch-ua", prepared.headers)
+        self.assertFalse(
+            [k for k in prepared.headers if k.lower().startswith("sec-fetch-")]
+        )
 
     def test_browser_language_list(self):
         from stealth.browser import _language_list

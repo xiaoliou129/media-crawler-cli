@@ -151,9 +151,15 @@ def make_session(
     timeout: float = 30,
     retries: int = 3,
     ua: str = DEFAULT_UA,
+    browser_headers: bool = True,
 ) -> requests.Session:
     session = requests.Session()
-    session.headers.update(_headers.session_headers(ua))
+    if browser_headers:
+        session.headers.update(_headers.session_headers(ua))
+    elif ua and ua != DEFAULT_UA:
+        # 下载器等非浏览器伪装路径只尊重用户显式指定的 UA,
+        # 不自动加 Accept-Language / sec-ch-ua / Sec-Fetch-*。
+        session.headers["User-Agent"] = ua
     if headers:
         session.headers.update(headers)
     if cookie:
@@ -307,9 +313,15 @@ class DownloadOptions:
             stealth=getattr(args, "stealth", "auto") or "auto",
         )
 
-    def session(self) -> requests.Session:
+    def session(self, *, browser_headers: bool = True) -> requests.Session:
         return make_session(
-            self.headers, self.cookie, self.proxy, self.timeout, self.retries, self.ua
+            self.headers,
+            self.cookie,
+            self.proxy,
+            self.timeout,
+            self.retries,
+            self.ua,
+            browser_headers=browser_headers,
         )
 
     def ffmpeg_headers(self) -> str | None:
