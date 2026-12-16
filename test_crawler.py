@@ -31,8 +31,11 @@ import crawler.douyin as dy_mod  # noqa: E402
 import crawler.downloader as dl_mod  # noqa: E402
 import crawler.headers as headers_mod  # noqa: E402
 import crawler.images as img_mod  # noqa: E402
+import crawler.iqiyi as iqiyi_mod  # noqa: E402
 import crawler.media as media_mod  # noqa: E402
 import crawler.native as native_mod  # noqa: E402
+import crawler.recipes as recipes_mod  # noqa: E402
+import crawler.scanner as scanner_mod  # noqa: E402
 import crawler.stealth as stealth_mod  # noqa: E402
 import crawler.wasm as wasm_mod  # noqa: E402
 import crawler.web as web_mod  # noqa: E402
@@ -418,8 +421,1048 @@ class TestVideoDownloadUrls(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(len(self.cmds), 2)
         first, second = self.cmds
+        self.assertIn("--concurrent-fragments", first)
+        self.assertEqual(
+            first[first.index("--concurrent-fragments") + 1], "32"
+        )
         # 重试命令 = 原命令去掉 URL + cookie 参数 + 原 URL, 不靠切片猜位置
         self.assertEqual(second, first[:-1] + ["--cookies-from-browser", "edge", "https://x/v"])
+
+    def test_iqiyi_inline_m3u8_forced_ffmpeg_temp_cleanup(self):
+        observed = {}
+
+        def fake_run(cmd, capture=False):
+            observed["cmd"] = list(cmd)
+            input_arg = cmd[cmd.index("-i") + 1]
+            observed["input"] = input_arg
+            observed["exists"] = Path(input_arg).is_file()
+            observed["content"] = Path(input_arg).read_text(encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        resolved = {
+            "provider": "iqiyi",
+            "tvid": "123",
+            "title": "测试视频",
+            "vid": "vid123",
+            "m3u8": "#EXTM3U\n#EXTINF:3,\nhttps://cdn/seg.ts\n",
+            "m3u8_url": "",
+        }
+        with mock.patch.object(iqiyi_mod, "resolve_iqiyi", return_value=resolved) as resolve, \
+                mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(media_mod, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            ok = ct.video_download_urls(
+                ["https://www.iqiyi.com/playShare.html?tvid=123"],
+                ct.DownloadOptions(out_dir=self.out),
+                method="yt-dlp",
+            )
+        self.assertTrue(ok)
+        resolve.assert_called_once()
+        self.assertEqual(Path(observed["input"]).suffix, ".m3u8")
+        self.assertTrue(observed["exists"])
+        self.assertIn("#EXTM3U", observed["content"])
+        self.assertNotIn("yt-dlp", observed["cmd"])
+        self.assertIn("-protocol_whitelist", observed["cmd"])
+        self.assertIn("file,http,https,tcp,tls,crypto,data", observed["cmd"])
+        self.assertTrue(observed["cmd"][-1].endswith("测试视频.mp4"))
+        self.assertFalse(Path(observed["input"]).exists())
+
+    def test_iqiyi_m3u8_url_and_fallback_to_ffmpeg(self):
+        resolved = {
+            "provider": "iqiyi",
+            "tvid": "456",
+            "title": "",
+            "vid": "v",
+            "m3u8": None,
+            "m3u8_url": "https://cdn.example/playlist.m3u8",
+        }
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, capture=False):
+            seen.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(iqiyi_mod, "resolve_iqiyi", return_value=resolved), \
+                mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(media_mod, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            ok = ct.video_download_urls(
+                ["https://www.iqiyi.com/v_x.html?tvid=456"],
+                ct.DownloadOptions(out_dir=self.out),
+                method="yt-dlp",
+            )
+        self.assertTrue(ok)
+        self.assertIn("https://cdn.example/playlist.m3u8", seen[0])
+        self.assertTrue(seen[0][-1].endswith("iqiyi_456.mp4"))
+
+        seen.clear()
+        with mock.patch.object(
+            iqiyi_mod, "resolve_iqiyi", side_effect=iqiyi_mod.IqiyiError("接口失败")
+        ), mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(media_mod, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            ok = ct.video_download_urls(
+                ["https://www.iqiyi.com/playShare.html?tvid=789"],
+                ct.DownloadOptions(out_dir=self.out),
+                method="ffmpeg",
+            )
+        self.assertTrue(ok)
+        self.assertIn("https://www.iqiyi.com/playShare.html?tvid=789", seen[0])
+
+
+def _iqiyi_ev(payload: dict) -> str:
+    text = json.dumps(payload, ensure_ascii=False)
+    return "".join(chr(ord(ch) ^ 90) for ch in text)
+
+
+class _FakeIqiyiResponse:
+    def __init__(self, *, status_code=200, payload=None, text="", url=""):
+        self.status_code = status_code
+        self.payload = payload
+        self.text = text
+        self.url = url
+
+    def json(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+class _FakeIqiyiSession:
+    def __init__(self, routes, headers=None):
+        self.routes = routes
+        self.headers = headers or {}
+        self.calls = []
+
+    def get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
+        self.calls.append(
+            {"url": url, "params": params, "headers": headers, "timeout": timeout}
+        )
+        for key, value in self.routes.items():
+            if url == key or url.startswith(key):
+                if isinstance(value, Exception):
+                    raise value
+                return value
+        raise AssertionError(f"unexpected GET {url}")
+
+    def close(self):
+        pass
+
+
+class TestIqiyi(unittest.TestCase):
+    def test_is_iqiyi_url(self):
+        for url in (
+            "https://qy.net/06KpGnu-37?vfrm=pcw_album_auto",
+            "https://m.iqiyi.com/mp/sharePlay.html?tvid=5385440692978500",
+            "https://www.iqiyi.com/playShare.html?tvid=5385440692978500",
+            "https://www.iqiyi.com/v_1hlt1pm6aeg.html",
+        ):
+            self.assertTrue(iqiyi_mod.is_iqiyi_url(url), url)
+        for url in (
+            None,
+            "",
+            "https://example.com/?tvid=1",
+            "https://pcw-data.video.iqiyi.com/x/seg.ts",
+            "https://pcw-api.iqiyi.com/video/video/playervideoinfo?tvid=1",
+            "https://mesh.if.iqiyi.com/player/lw/lwplay/accelerator.js",
+            "https://www.iqiyi.com/video.m3u8",
+            "https://www.iqiyi.com/a.mp4",
+        ):
+            self.assertFalse(iqiyi_mod.is_iqiyi_url(url), url)
+
+    def test_extract_tvid(self):
+        self.assertEqual(
+            iqiyi_mod.extract_tvid(
+                "https://www.iqiyi.com/playShare.html?tvid=5385440692978500&a=1"
+            ),
+            "5385440692978500",
+        )
+        self.assertEqual(
+            iqiyi_mod.extract_tvid("https://x/?foo=1&tvId=12345"),
+            "12345",
+        )
+        self.assertEqual(
+            iqiyi_mod.extract_tvid('<div data-player-tvid="789"></div>'), "789"
+        )
+        self.assertEqual(
+            iqiyi_mod.extract_tvid("<div data-shareplattrigger-tvid='321'></div>"),
+            "321",
+        )
+        self.assertEqual(
+            iqiyi_mod.extract_tvid('{"tvId": 999, "x": 1}'), "999"
+        )
+        self.assertEqual(
+            iqiyi_mod.extract_tvid('{"tvid":"456"}'), "456"
+        )
+        # 新版规范页 /v_<slug>.html: tvid 由页面 qysdk decodeTvId(base36 XOR) 编码
+        self.assertEqual(
+            iqiyi_mod.extract_tvid(
+                "https://www.iqiyi.com/v_uxxkjll7a8.html?vfrm=pcw_album_auto"
+            ),
+            "3201143089831500",
+        )
+        self.assertEqual(
+            iqiyi_mod.extract_tvid("https://www.iqiyi.com/v_1hlt1pm6aeg.html"),
+            "5385440692978500",
+        )
+        self.assertEqual(
+            iqiyi_mod.extract_tvid("https://www.iqiyi.com/adv/w_1hlt1pm6aeg.html"),
+            "5385440692978500",
+        )
+        self.assertEqual(
+            iqiyi_mod.extract_tvid("https://www.iqiyi.com/p_uxxkjll7a8.html?x=1"),
+            "3201143089831500",
+        )
+        self.assertEqual(
+            iqiyi_mod.decode_path_tvid("UXxKJLL7A8"), "3201143089831500"
+        )
+        self.assertIsNone(iqiyi_mod.decode_path_tvid(""))
+        self.assertIsNone(iqiyi_mod.decode_path_tvid("bad slug"))
+        self.assertIsNone(iqiyi_mod.extract_tvid('<a href="/v_uxxkjll7a8.html">x</a>'))
+        self.assertIsNone(iqiyi_mod.extract_tvid("no id here"))
+        self.assertIsNone(iqiyi_mod.extract_tvid(""))
+
+    def test_decode_ev_and_select_variant(self):
+        decoded = {
+            "data": {"program": {"video": [{"vid": "x"}]}},
+            "code": "A00000",
+        }
+        self.assertEqual(iqiyi_mod.decode_ev(_iqiyi_ev(decoded)), decoded)
+        with self.assertRaises(iqiyi_mod.IqiyiError):
+            iqiyi_mod.decode_ev("")
+        with self.assertRaises(iqiyi_mod.IqiyiError):
+            iqiyi_mod.decode_ev(_iqiyi_ev({"a": 1})[:2] + "!!")
+
+        videos = [
+            "bad",
+            {"vid": "empty", "m3u8": "", "m3u8Url": "", "_selected": "False"},
+            {
+                "vid": "unselected",
+                "m3u8": "#EXTM3U\n#EXTINF:1,\nhttps://x/1.ts\n",
+                "br": "2000",
+                "_selected": "False",
+            },
+            {
+                "vid": "selected",
+                "m3u8": "#EXTM3U\n#EXTINF:1,\nhttps://x/2.ts\n",
+                "br": "500",
+                "_selected": "True",
+            },
+        ]
+        chosen = iqiyi_mod.select_variant(videos)
+        self.assertEqual(chosen["vid"], "selected")
+        self.assertIn("https://x/2.ts", chosen["m3u8"])
+        self.assertEqual(chosen["m3u8_url"], "")
+
+        url_only = iqiyi_mod.select_variant(
+            [
+                {"vid": "a", "m3u8": "", "m3u8Url": "https://x/a.m3u8"},
+                {"vid": "b", "m3u8": "https://x/b.m3u8", "_selected": "True"},
+            ]
+        )
+        self.assertEqual(url_only["vid"], "b")
+        self.assertIsNone(url_only["m3u8"])
+        self.assertEqual(url_only["m3u8_url"], "https://x/b.m3u8")
+        self.assertIsNone(iqiyi_mod.select_variant([{"vid": "x"}, "bad"]))
+        self.assertIsNone(iqiyi_mod.select_variant(None))
+
+    def test_resolve_iqiyi_success_and_headers(self):
+        playlist = "#EXTM3U\n#EXTINF:6,\nhttps://cdn/seg.ts\n"
+        ev = _iqiyi_ev(
+            {
+                "data": {
+                    "program": {
+                        "video": [
+                            {"vid": "v0", "m3u8": "", "_selected": "False"},
+                            {
+                                "vid": "v1",
+                                "m3u8": playlist,
+                                "br": "500",
+                                "_selected": "True",
+                            },
+                        ]
+                    }
+                }
+            }
+        )
+        routes = {
+            iqiyi_mod._VIDEO_INFO_URL: _FakeIqiyiResponse(
+                payload={
+                    "code": "A00000",
+                    "data": {
+                        "vn": "信息标题",
+                        "vu": "http://www.iqiyi.com/v_1hlt1pm6aeg.html",
+                    },
+                }
+            ),
+            iqiyi_mod._ACCELERATOR_URL: _FakeIqiyiResponse(
+                payload={"ev": ev, "videoInfo": {"title": "接口标题"}}
+            ),
+        }
+        session = _FakeIqiyiSession(routes, headers={"User-Agent": "SessionUA"})
+        result = iqiyi_mod.resolve_iqiyi(
+            "https://www.iqiyi.com/playShare.html?tvid=5385440692978500",
+            session,
+            timeout=7,
+        )
+        self.assertEqual(result["provider"], "iqiyi")
+        self.assertEqual(result["tvid"], "5385440692978500")
+        self.assertEqual(result["title"], "接口标题")
+        self.assertEqual(result["vid"], "v1")
+        self.assertEqual(result["m3u8"].strip(), playlist.strip())
+        self.assertEqual(result["m3u8_url"], "")
+        self.assertEqual(
+            result["canonical_url"], "https://www.iqiyi.com/v_1hlt1pm6aeg.html"
+        )
+        self.assertEqual(len(session.calls), 2)
+        info_call, api_call = session.calls
+        self.assertEqual(info_call["params"], {"tvid": "5385440692978500"})
+        self.assertEqual(info_call["headers"]["User-Agent"], "SessionUA")
+        params = api_call["params"]
+        self.assertEqual(params["tvid"], "5385440692978500")
+        self.assertEqual(params["ad_cid"], "")
+        self.assertEqual(params["disableDRM"], "false")
+        self.assertEqual(params["cpt"], 0)
+        self.assertEqual(params["apiVer"], 3)
+        self.assertEqual(params["format"], "json")
+        self.assertIsInstance(params["timestamp"], int)
+        self.assertEqual(api_call["headers"]["Cookie"], "")
+        self.assertEqual(api_call["headers"]["User-Agent"], "SessionUA")
+        self.assertEqual(
+            api_call["headers"]["Referer"], "https://www.iqiyi.com/v_1hlt1pm6aeg.html"
+        )
+        self.assertEqual(api_call["timeout"], 7)
+
+    def test_resolve_iqiyi_extracts_tvid_from_redirect_and_clears_cookies(self):
+        ev = _iqiyi_ev(
+            {
+                "data": {
+                    "program": {
+                        "video": [
+                            {
+                                "vid": "v",
+                                "m3u8": "#EXTM3U\n#EXTINF:3,\nhttps://cdn/s.ts\n",
+                                "_selected": "True",
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+        page_url = "https://qy.net/06KpGnu-37?vfrm=pcw_album_auto"
+        routes = {
+            page_url: _FakeIqiyiResponse(
+                url="https://m.iqiyi.com/mp/sharePlay.html?tvid=5385440692978500",
+                text="<html></html>",
+            ),
+            iqiyi_mod._VIDEO_INFO_URL: _FakeIqiyiResponse(
+                status_code=404, payload={}
+            ),
+            iqiyi_mod._ACCELERATOR_URL: _FakeIqiyiResponse(
+                payload={"ev": ev, "videoInfo": {"title": "短链视频"}}
+            ),
+        }
+
+        class _Jar:
+            def __init__(self):
+                self.cleared = False
+                self.restored = None
+
+            def clear(self):
+                self.cleared = True
+
+            def copy(self):
+                return {"sid": "1"}
+
+            def update(self, other):
+                self.restored = other
+
+        session = _FakeIqiyiSession(routes)
+        session.cookies = _Jar()
+        result = iqiyi_mod.resolve_iqiyi(page_url, session, timeout=5)
+        self.assertEqual(result["tvid"], "5385440692978500")
+        self.assertEqual(result["title"], "短链视频")
+        self.assertEqual(result["canonical_url"], None)
+        self.assertTrue(session.cookies.cleared)
+        self.assertEqual(session.cookies.restored, {"sid": "1"})
+        api_call = session.calls[-1]
+        self.assertEqual(api_call["headers"]["Cookie"], "")
+        self.assertEqual(api_call["headers"]["Referer"], page_url)
+
+    def test_resolve_iqiyi_errors(self):
+        page_url = "https://www.iqiyi.com/playShare.html?tvid=123"
+        base_ev = _iqiyi_ev({"data": {"program": {"video": []}}})
+        empty_routes = {
+            iqiyi_mod._VIDEO_INFO_URL: _FakeIqiyiResponse(status_code=404, payload={}),
+            iqiyi_mod._ACCELERATOR_URL: _FakeIqiyiResponse(payload={"ev": base_ev}),
+        }
+        with self.assertRaises(iqiyi_mod.IqiyiError):
+            iqiyi_mod.resolve_iqiyi(
+                page_url, _FakeIqiyiSession(empty_routes), timeout=5
+            )
+
+        missing_ev_routes = {
+            iqiyi_mod._VIDEO_INFO_URL: _FakeIqiyiResponse(status_code=404, payload={}),
+            iqiyi_mod._ACCELERATOR_URL: _FakeIqiyiResponse(payload={"code": "A00111"}),
+        }
+        with self.assertRaises(iqiyi_mod.IqiyiError):
+            iqiyi_mod.resolve_iqiyi(
+                page_url, _FakeIqiyiSession(missing_ev_routes), timeout=5
+            )
+
+        status_routes = {
+            iqiyi_mod._VIDEO_INFO_URL: _FakeIqiyiResponse(status_code=404, payload={}),
+            iqiyi_mod._ACCELERATOR_URL: _FakeIqiyiResponse(status_code=500, payload={}),
+        }
+        with self.assertRaises(iqiyi_mod.IqiyiError):
+            iqiyi_mod.resolve_iqiyi(
+                page_url, _FakeIqiyiSession(status_routes), timeout=5
+            )
+
+        no_tvid = "https://qy.net/nope"
+        no_tvid_routes = {
+            no_tvid: _FakeIqiyiResponse(url=no_tvid, text="<html>no id</html>"),
+        }
+        with self.assertRaises(iqiyi_mod.IqiyiError):
+            iqiyi_mod.resolve_iqiyi(
+                no_tvid, _FakeIqiyiSession(no_tvid_routes), timeout=5
+            )
+
+    def test_cmd_auto_iqiyi_page_uses_playback_resolver(self):
+        args = cli_mod.build_parser().parse_args(
+            [
+                "auto",
+                "https://qy.net/06KpGnu-37?vfrm=pcw_album_auto",
+                "--method",
+                "yt-dlp",
+            ]
+        )
+        info = {
+            "kind": "page",
+            "final_url": "https://www.iqiyi.com/playShare.html?tvid=5385440692978500",
+            "size": 0,
+            "content_type": "text/html",
+            "filename": "playShare.html",
+        }
+        calls = []
+
+        def fake_download(urls, opts, **kwargs):
+            calls.append((list(urls), kwargs))
+            return core_mod.DownloadResult(True, 1, 0)
+
+        with mock.patch.object(cli_mod, "analyze_url", return_value=info), \
+                mock.patch.object(cli_mod, "video_download_urls", fake_download), \
+                mock.patch.object(
+                    cli_mod,
+                    "ensure_ytdlp",
+                    side_effect=AssertionError("不应调用 yt-dlp"),
+                ), \
+                mock.patch.object(cli_mod, "scrape_page_media") as scrape, \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            cli_mod.cmd_auto(args)
+        self.assertEqual(len(calls), 1)
+        urls, kwargs = calls[0]
+        self.assertEqual(urls, [info["final_url"]])
+        self.assertEqual(kwargs["method"], "ffmpeg")
+        scrape.assert_not_called()
+
+
+# ============================ 通用扫描与站点配方 ============================
+class _RouteResponse:
+    def __init__(
+        self,
+        *,
+        status_code=200,
+        headers=None,
+        url="",
+        body=None,
+        text=None,
+        payload=None,
+    ):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.url = url
+        if body is not None:
+            self.body = bytes(body)
+        else:
+            self.body = (text or "").encode("utf-8")
+        if text is None:
+            self.text = self.body.decode("utf-8", "replace")
+        else:
+            self.text = text
+        self.payload = payload
+        self.closed = False
+
+    def json(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        if self.payload is not None:
+            return self.payload
+        return json.loads(self.text)
+
+    def iter_content(self, chunk_size=8192):
+        for index in range(0, len(self.body), chunk_size):
+            yield self.body[index:index + chunk_size]
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class _RouteSession:
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+        self.headers = {}
+        self.closed = False
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, dict(kwargs)))
+        for key, value in self.routes.items():
+            if url == key or url.startswith(key):
+                if callable(value):
+                    return value(url, kwargs)
+                if isinstance(value, list):
+                    return value.pop(0)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+        raise AssertionError(f"unexpected GET {url}")
+
+    def close(self):
+        self.closed = True
+
+
+class TestRecipesAndScanner(unittest.TestCase):
+    def test_classify_media_by_header_extension_and_magic(self):
+        self.assertEqual(
+            scanner_mod.classify_media(
+                "https://x/a", "video/mp4", b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 20
+            ),
+            ("video", "mp4"),
+        )
+        self.assertEqual(
+            scanner_mod.classify_media(
+                "https://x/a.ts", "", b"\x47" + b"\x00" * 187 + b"\x47" + b"\x00" * 20
+            ),
+            ("video", "ts"),
+        )
+        self.assertEqual(
+            scanner_mod.classify_media("https://x/a", "", b"\x1aE\xdf\xa3" + b"\x00" * 10),
+            ("video", "mp4"),
+        )
+        self.assertEqual(
+            scanner_mod.classify_media(
+                "https://x/live", "application/vnd.apple.mpegurl", b"#EXTM3U\n#EXTINF:1,\n"
+            ),
+            ("stream", "m3u8"),
+        )
+        self.assertEqual(
+            scanner_mod.classify_media(
+                "https://x/a", "application/dash+xml", b"<MPD></MPD>"
+            ),
+            ("stream", "mpd"),
+        )
+        self.assertEqual(
+            scanner_mod.classify_media("https://x/song", "", b"ID3" + b"\x00" * 20),
+            ("audio", "mp3"),
+        )
+        self.assertEqual(
+            scanner_mod.classify_media(
+                "https://x/get", "application/octet-stream", b"PK\x03\x04" + b"\x00" * 20
+            ),
+            ("file", "bin"),
+        )
+        self.assertEqual(
+            scanner_mod.classify_media(
+                "https://x/get",
+                "application/octet-stream",
+                b"PK\x03\x04",
+                'attachment; filename="pack.zip"',
+            ),
+            ("file", "zip"),
+        )
+        self.assertIsNone(
+            scanner_mod.classify_media("https://x/page", "text/html", b"<html>hi</html>")
+        )
+        self.assertIsNone(
+            scanner_mod.classify_media("https://x/api", "application/json", b'{"a":1}')
+        )
+        self.assertIsNone(scanner_mod.classify_media("https://x/none", "text/plain", b"hi"))
+
+    def test_discover_endpoints_scripts_and_json_media(self):
+        page = "https://example.com/watch/123"
+        html_text = (
+            '<script src="/app.js"></script>'
+            '<script src="https://cdn.other.com/lib.js"></script>'
+            '<script src="/app.js"></script>'
+        )
+        self.assertEqual(
+            scanner_mod.discover_script_urls(html_text, page, max_scripts=5),
+            ["https://example.com/app.js"],
+        )
+        text = (
+            '<a href="https://cdn.other.com/v.mp4">x</a>'
+            ' fetch("/api/play?id=123", {x: 1});'
+            ' const a = "https://example.com/a.m3u8?token=x";'
+            ' const b = "https://example.com/static/app.js";'
+            ' const c = "/track/event";'
+            ' const d = "/get/file.zip";'
+            ' const e = "video/rel.mp4";'
+            ' const f = "api/relative?id=7";'
+            ' const mime = "application/json";'
+            ' // https://example.com/bare.mp4'
+        )
+        found = scanner_mod.discover_endpoints(text, page)
+        self.assertIn("https://example.com/api/play?id=123", found)
+        self.assertIn("https://example.com/a.m3u8?token=x", found)
+        self.assertIn("https://example.com/get/file.zip", found)
+        self.assertIn("https://example.com/watch/video/rel.mp4", found)
+        self.assertIn("https://example.com/watch/api/relative?id=7", found)
+        self.assertFalse([u for u in found if "other.com" in u])
+        self.assertFalse([u for u in found if "app.js" in u or "track/event" in u])
+        self.assertFalse([u for u in found if "application/json" in u])
+        self.assertEqual(found[0], "https://example.com/a.m3u8?token=x")
+
+        media = scanner_mod.find_json_media(
+            {
+                "data": {
+                    "title": "示例",
+                    "list": [
+                        {"video": "/media/v.mp4",
+                         "hls": "#EXTM3U\n#EXTINF:1,\nhttps://x/1.ts\n"}
+                    ],
+                    "urls": [
+                        "//cdn.example.com/a.mp4",
+                        "relative/clip.mp4",
+                        "javascript:void(0)",
+                        123,
+                    ],
+                }
+            },
+            "https://example.com/api/play",
+        )
+        paths = {tuple(item["path"]): item for item in media}
+        self.assertEqual(
+            paths[("data", "list", 0, "video")]["value"],
+            "https://example.com/media/v.mp4",
+        )
+        self.assertEqual(paths[("data", "list", 0, "video")]["type"], "url")
+        self.assertEqual(paths[("data", "list", 0, "hls")]["type"], "m3u8")
+        self.assertEqual(
+            paths[("data", "urls", 0)]["value"],
+            "https://cdn.example.com/a.mp4",
+        )
+        self.assertEqual(
+            paths[("data", "urls", 1)]["value"],
+            "https://example.com/api/relative/clip.mp4",
+        )
+        self.assertNotIn(("data", "title"), {tuple(i["path"]) for i in media})
+
+    def test_scan_page_api_and_save_recipe_then_replay(self):
+        page_url = "https://example.com/watch/12345"
+        api_url = "https://example.com/api/play?id=12345"
+        media_url = "https://example.com/media/video.mp4"
+        api_body = json.dumps(
+            {
+                "code": 0,
+                "data": {"title": "测试视频", "playUrl": "/media/video.mp4"},
+            },
+            ensure_ascii=False,
+        )
+        routes = {
+            page_url: _RouteResponse(
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                url=page_url,
+                text=(
+                    "<html><head><title>页面标题</title>"
+                    '<script src="/app.js"></script></head>'
+                    '<body><a href="https://other.com/x.mp4">x</a></body></html>'
+                ),
+            ),
+            "https://example.com/app.js": _RouteResponse(
+                headers={"Content-Type": "application/javascript"},
+                url="https://example.com/app.js",
+                text='fetch("/api/play?id=12345");',
+            ),
+            api_url: _RouteResponse(
+                headers={"Content-Type": "application/json"},
+                url=api_url,
+                text=api_body,
+            ),
+            media_url: _RouteResponse(
+                headers={"Content-Type": "video/mp4", "Content-Length": "620"},
+                url=media_url,
+                body=b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 600,
+            ),
+        }
+        session = _RouteSession(routes)
+        with tempfile.TemporaryDirectory() as tmp:
+            report = scanner_mod.scan_url(
+                page_url, session, timeout=5, recipe_dir=tmp
+            )
+            recipe = report["recipe"]
+            self.assertIsNotNone(recipe)
+            self.assertEqual(recipe["host"], "example.com")
+            self.assertEqual(recipe["source"], "api")
+            self.assertEqual(recipe["media_kind"], "video")
+            self.assertEqual(recipe["title"], "测试视频")
+            self.assertEqual(recipe["title_path"], ["data", "title"])
+            self.assertEqual(recipe["extract"]["type"], "json_url")
+            self.assertEqual(recipe["extract"]["path"], ["data", "playUrl"])
+            self.assertIn("{seg:2}", recipe["api_url_template"])
+            saved = Path(tmp) / "example.com" / "recipe.json"
+            self.assertEqual(Path(report["recipe_path"]), saved)
+            self.assertTrue(saved.is_file())
+            saved_data = json.loads(saved.read_text(encoding="utf-8"))
+            self.assertNotIn("Cookie", json.dumps(saved_data))
+            self.assertNotIn("Authorization", json.dumps(saved_data))
+            self.assertTrue(scanner_mod.same_site(page_url, page_url))
+            self.assertTrue(recipes_mod.url_matches(recipe, page_url))
+            self.assertTrue(
+                recipes_mod.url_matches(recipe, "https://example.com/watch/99999?x=1")
+            )
+            self.assertFalse(
+                recipes_mod.url_matches(recipe, "https://example.com/other/12345")
+            )
+            self.assertEqual(
+                recipes_mod.render_template(recipe["api_url_template"], page_url),
+                api_url,
+            )
+            loaded = recipes_mod.load_recipe_for_url(page_url, recipes_dir=tmp)
+            self.assertEqual(loaded["api_url_template"], recipe["api_url_template"])
+            self.assertTrue(
+                recipes_mod.has_recipe_for_url(
+                    "https://example.com/watch/54321", recipes_dir=tmp
+                )
+            )
+            self.assertEqual(recipes_mod.list_recipes(tmp)[0]["host"], "example.com")
+
+            new_page = "https://example.com/watch/54321"
+            new_api = "https://example.com/api/play?id=54321"
+            replay_session = _RouteSession(
+                {
+                    new_api: _RouteResponse(
+                        headers={"Content-Type": "application/json"},
+                        url=new_api,
+                        text=json.dumps(
+                            {
+                                "data": {
+                                    "title": "新视频",
+                                    "playUrl": "https://cdn.example.com/new.mp4",
+                                }
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                }
+            )
+            resolved = recipes_mod.resolve_recipe(
+                new_page,
+                replay_session,
+                recipe=loaded,
+                timeout=7,
+                headers={"X-Test": "1"},
+            )
+            self.assertEqual(resolved["media_url"], "https://cdn.example.com/new.mp4")
+            self.assertEqual(resolved["m3u8_url"], "https://cdn.example.com/new.mp4")
+            self.assertEqual(resolved["title"], "新视频")
+            self.assertEqual(resolved["kind"], "video")
+            called_url, called_kwargs = replay_session.calls[0]
+            self.assertEqual(called_url, new_api)
+            self.assertEqual(called_kwargs["timeout"], 7)
+            sent_headers = called_kwargs["headers"]
+            self.assertEqual(sent_headers["X-Test"], "1")
+            self.assertEqual(sent_headers["Referer"], new_page)
+            self.assertIn("Accept", sent_headers)
+
+    def test_scan_direct_media_no_media_and_sanitize_recipe(self):
+        direct_url = "https://example.com/video.mp4"
+        session = _RouteSession(
+            {
+                direct_url: _RouteResponse(
+                    headers={"Content-Type": "video/mp4"},
+                    url=direct_url,
+                    body=b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 10,
+                )
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            report = scanner_mod.scan_url(direct_url, session, recipe_dir=tmp)
+            self.assertEqual(report["recipe"]["source"], "direct")
+            self.assertEqual(report["recipe"]["media_kind"], "video")
+            self.assertEqual(report["recipe"]["extract"]["type"], "page_direct")
+            resolved = recipes_mod.resolve_recipe(direct_url, recipe=report["recipe"])
+            self.assertEqual(resolved["media_url"], direct_url)
+            self.assertIsNone(resolved["m3u8"])
+
+        page_url = "https://example.com/empty"
+        no_media_session = _RouteSession(
+            {
+                page_url: _RouteResponse(
+                    headers={"Content-Type": "text/html"},
+                    url=page_url,
+                    text="<html><body>nothing here</body></html>",
+                )
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            report = scanner_mod.scan_url(page_url, no_media_session, recipe_dir=tmp)
+            self.assertIsNone(report["recipe"])
+            self.assertIsNone(report["recipe_path"])
+            self.assertFalse((Path(tmp) / "example.com").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = recipes_mod.save_recipe(
+                {
+                    "host": "example.com",
+                    "url_pattern": recipes_mod.build_url_pattern(
+                        "https://example.com/v/1"
+                    ),
+                    "Cookie": "secret=1",
+                    "nested": {
+                        "Authorization": "Bearer x",
+                        "cookies": [1],
+                        "safe": "ok",
+                    },
+                },
+                tmp,
+            )
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("Cookie", saved)
+            self.assertNotIn("Authorization", saved["nested"])
+            self.assertNotIn("cookies", saved["nested"])
+            self.assertEqual(saved["nested"]["safe"], "ok")
+            self.assertEqual(saved["version"], recipes_mod.RECIPE_VERSION)
+            self.assertEqual(path, Path(tmp) / "example.com" / "recipe.json")
+
+    def test_resolve_recipe_variants_and_errors(self):
+        recipe = {
+            "host": "example.com",
+            "source": "api",
+            "media_kind": "stream",
+            "url_pattern": recipes_mod.build_url_pattern(
+                "https://example.com/watch/1"
+            ),
+            "api_url_template": "https://example.com/api?id={seg:2}",
+            "extract": {"type": "json_m3u8", "path": ["data", "hls"]},
+        }
+        page_url = "https://example.com/watch/77"
+        api_url = "https://example.com/api?id=77"
+        playlist = "#EXTM3U\n#EXTINF:1,\nhttps://cdn/1.ts\n"
+        session = _RouteSession(
+            {
+                api_url: _RouteResponse(
+                    headers={"Content-Type": "application/json"},
+                    url=api_url,
+                    text=json.dumps({"data": {"hls": playlist, "title": "HLS"}}),
+                )
+            }
+        )
+        resolved = recipes_mod.resolve_recipe(page_url, session, recipe=recipe)
+        self.assertEqual(resolved["m3u8"], playlist)
+        self.assertIsNone(resolved["media_url"])
+        self.assertEqual(resolved["title"], "HLS")
+
+        m3u8_url_recipe = dict(recipe)
+        m3u8_url_recipe["extract"] = {"type": "json_m3u8", "path": ["data", "hls"]}
+        session = _RouteSession(
+            {
+                api_url: _RouteResponse(
+                    headers={"Content-Type": "application/json"},
+                    url=api_url,
+                    text=json.dumps({"data": {"hls": "/live/a.m3u8"}}),
+                )
+            }
+        )
+        resolved = recipes_mod.resolve_recipe(page_url, session, recipe=m3u8_url_recipe)
+        self.assertEqual(resolved["m3u8_url"], "https://example.com/live/a.m3u8")
+        self.assertIsNone(resolved["m3u8"])
+
+        direct_recipe = {
+            "host": "example.com",
+            "source": "direct",
+            "media_kind": "video",
+            "url_pattern": recipes_mod.build_url_pattern(
+                "https://example.com/watch/1"
+            ),
+            "title": "直链",
+        }
+        resolved = recipes_mod.resolve_recipe(
+            "https://example.com/watch/88", recipe=direct_recipe
+        )
+        self.assertEqual(resolved["media_url"], "https://example.com/watch/88")
+        self.assertEqual(resolved["title"], "直链")
+
+        with self.assertRaises(recipes_mod.RecipeError):
+            recipes_mod.resolve_recipe(page_url, recipe=None, recipes_dir="/nonexistent")
+        with self.assertRaises(recipes_mod.RecipeError):
+            recipes_mod.render_template(
+                "https://example.com/api/{seg:9}", page_url
+            )
+        bad_session = _RouteSession(
+            {api_url: _RouteResponse(status_code=500, url=api_url)}
+        )
+        with self.assertRaises(recipes_mod.RecipeError):
+            recipes_mod.resolve_recipe(page_url, bad_session, recipe=recipe)
+
+    def test_video_download_reuses_saved_recipe(self):
+        observed = {}
+
+        def fake_run(cmd, capture=False):
+            observed["cmd"] = list(cmd)
+            input_arg = cmd[cmd.index("-i") + 1]
+            observed["input"] = input_arg
+            observed["exists"] = Path(input_arg).is_file()
+            observed["content"] = Path(input_arg).read_text(encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        recipe = {
+            "host": "example.com",
+            "source": "api",
+            "media_kind": "stream",
+            "url_pattern": ".*",
+            "api_url_template": "https://example.com/api?id={seg:2}",
+            "extract": {"type": "json_m3u8", "path": ["data", "hls"]},
+        }
+        resolved = {
+            "provider": "recipe",
+            "kind": "stream",
+            "title": "配方视频",
+            "m3u8": "#EXTM3U\n#EXTINF:3,\nhttps://cdn/seg.ts\n",
+            "m3u8_url": None,
+            "media_url": None,
+        }
+        with tempfile.TemporaryDirectory() as out:
+            with mock.patch.object(
+                media_mod.recipes_mod, "load_recipe_for_url", return_value=recipe
+            ) as load, mock.patch.object(
+                media_mod.recipes_mod, "resolve_recipe", return_value=resolved
+            ) as resolve, mock.patch.object(
+                media_mod, "run_command", fake_run
+            ), mock.patch.object(
+                media_mod, "require_bin", lambda name: "ffmpeg"
+            ), mock.patch.object(
+                core_mod, "log", lambda msg: None
+            ):
+                ok = ct.video_download_urls(
+                    ["https://example.com/watch/999"],
+                    ct.DownloadOptions(out_dir=out),
+                    method="yt-dlp",
+                )
+            self.assertTrue(ok)
+            load.assert_called_once()
+            resolve.assert_called_once()
+            self.assertEqual(Path(observed["input"]).suffix, ".m3u8")
+            self.assertTrue(observed["exists"])
+            self.assertIn("#EXTM3U", observed["content"])
+            self.assertIn("-protocol_whitelist", observed["cmd"])
+            self.assertNotIn("yt-dlp", observed["cmd"])
+            self.assertTrue(observed["cmd"][-1].endswith("配方视频.mp4"))
+            self.assertFalse(Path(observed["input"]).exists())
+
+    def test_scan_cli_and_auto_recipe_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            url = "https://example.com/watch/2468"
+            args = cli_mod.build_parser().parse_args(
+                [
+                    "scan",
+                    url,
+                    "--recipe-dir",
+                    tmp,
+                    "--no-save",
+                    "--no-scripts",
+                    "--max-scripts",
+                    "3",
+                    "--max-candidates",
+                    "5",
+                ]
+            )
+            self.assertIs(args.func, cli_mod.cmd_scan)
+            self.assertEqual(args.recipe_dir, tmp)
+            self.assertTrue(args.no_save)
+            self.assertTrue(args.no_scripts)
+            self.assertEqual(args.max_scripts, 3)
+            self.assertEqual(args.max_candidates, 5)
+
+            logs = LogCapture()
+            fake_report = {
+                "endpoints": [{"kind": "video"}],
+                "found_results": [
+                    {"kind": "video", "url": "https://example.com/v.mp4", "source": "api"}
+                ],
+                "recipe": {
+                    "host": "example.com",
+                    "media_kind": "video",
+                    "source": "api",
+                    "api_url_template": "https://example.com/api?id={seg:2}",
+                    "extract": {"path": ["data", "url"]},
+                },
+                "recipe_path": None,
+            }
+            with mock.patch.object(
+                cli_mod.scanner_mod, "scan_url", return_value=fake_report
+            ) as scan, mock.patch.object(cli_mod, "log", logs):
+                args.func(args)
+            scan.assert_called_once()
+            call_kwargs = scan.call_args.kwargs
+            self.assertEqual(scan.call_args.args[0], url)
+            self.assertEqual(call_kwargs["recipe_dir"], tmp)
+            self.assertFalse(call_kwargs["save"])
+            self.assertFalse(call_kwargs["fetch_scripts"])
+            self.assertEqual(call_kwargs["max_scripts"], 3)
+            self.assertEqual(call_kwargs["max_candidates"], 5)
+            self.assertIn("未写入文件", logs.text)
+            self.assertIn("https://example.com/v.mp4", logs.text)
+
+            recipe = {
+                "host": "example.com",
+                "source": "api",
+                "media_kind": "video",
+                "url_pattern": recipes_mod.build_url_pattern(url),
+                "api_url_template": "https://example.com/api?id={seg:2}",
+                "extract": {"type": "json_url", "path": ["data", "url"]},
+            }
+            recipes_mod.save_recipe(recipe, tmp)
+            info = {
+                "kind": "page",
+                "final_url": url,
+                "size": 0,
+                "content_type": "text/html",
+                "filename": "watch.html",
+            }
+            calls = []
+
+            def fake_download(urls, opts, **kwargs):
+                calls.append((list(urls), kwargs))
+                return core_mod.DownloadResult(True, 1, 0)
+
+            auto_args = cli_mod.build_parser().parse_args(["auto", url])
+            with mock.patch.dict(
+                os.environ, {"CRAWLER_RECIPES_DIR": tmp}
+            ), mock.patch.object(
+                cli_mod, "analyze_url", return_value=info
+            ), mock.patch.object(
+                cli_mod, "video_download_urls", fake_download
+            ), mock.patch.object(
+                cli_mod,
+                "ensure_ytdlp",
+                side_effect=AssertionError("不应调用 yt-dlp"),
+            ), mock.patch.object(
+                cli_mod, "scrape_page_media"
+            ) as scrape, mock.patch.object(
+                core_mod, "log", lambda msg: None
+            ):
+                cli_mod.cmd_auto(auto_args)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], [url])
+            self.assertEqual(calls[0][1]["method"], "ffmpeg")
+            scrape.assert_not_called()
 
 
 # ============================ DNS over HTTPS 回退 ============================
@@ -942,6 +1985,7 @@ class TestUnifiedDownload(unittest.TestCase):
             ("--socket-timeout", "7"),
             ("--retries", "2"),
             ("--fragment-retries", "2"),
+            ("--concurrent-fragments", "32"),
             ("--user-agent", "UA/9"),
             ("--limit-rate", "1M"),
         ):

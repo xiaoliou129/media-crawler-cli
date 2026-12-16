@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 import requests
 
 from . import core
+from . import iqiyi as iqiyi_mod
+from . import recipes as recipes_mod
 from . import stealth as stealth_bridge
 from .core import (
     APP_DIR,
@@ -33,6 +35,9 @@ from .core import (
 from .cookies import load_cookie_dict, normalize_cookie_file
 from .downloader import _rate_text, _warn_preview_clips
 from .web import _browser_available, _browser_running
+
+# HLS/DASH 分片并发数: yt-dlp 默认单分片串行, 单连接被限速时极慢。
+_YTDLP_CONCURRENT_FRAGMENTS = "32"
 
 
 def log(msg: str) -> None:
@@ -82,6 +87,7 @@ def _ffmpeg_media_command(
     width: int | None,
     height: int | None,
     aac_adtstoasc: bool,
+    input_protocol_whitelist: bool = False,
 ) -> list[str]:
     """拼出 ffmpeg 下载/转码命令; input_arg 可以是 URL 或本地临时文件。"""
     cmd = [ffmpeg, "-y"]
@@ -89,6 +95,9 @@ def _ffmpeg_media_command(
         cmd += ["-nostats", "-hide_banner"]
     if with_headers and hdr_str:
         cmd += ["-headers", hdr_str]
+    if input_protocol_whitelist:
+        # 本地 m3u8 内的 https 分片需要放开协议白名单 (默认只允许 file,crypto,data)
+        cmd += ["-protocol_whitelist", "file,http,https,tcp,tls,crypto,data"]
     cmd += ["-i", input_arg]
     if audio_only:
         audio_codec = {
@@ -259,112 +268,220 @@ def video_download_urls(
 
     succeeded = failed = 0
     for url in urls:
-        out_name = name or name_from_url(url, "video")
-        # 避免 URL 自带扩展名再拼一次 (如 a.mp4 -> a.mp4.mp4)
-        stem, url_suffix = os.path.splitext(out_name)
-        if stem and url_suffix.lstrip(".").lower() in _VIDEO_EXT:
-            out_name = stem
-        if method == "yt-dlp":
-            # 未指定 --name 时用视频标题命名, 避免所有下载都叫 video.mp4
-            if name:
-                outtmpl = str(out_dir / (out_name + ".%(ext)s"))
-            else:
-                outtmpl = str(out_dir / "%(title)s.%(ext)s")
-            base_cmd = [*ytdlp_command(), "--no-playlist"]
-            ffmpeg_bin = resolve_bin("ffmpeg")
-            if ffmpeg_bin:
-                base_cmd += ["--ffmpeg-location", str(Path(ffmpeg_bin).parent)]
-            if opts.cookies_from_browser:
-                base_cmd += ["--cookies-from-browser", opts.cookies_from_browser]
-            if opts.cookie_file:
-                base_cmd += ["--cookies", normalize_cookie_file(opts.cookie_file)]
-            if opts.proxy:
-                base_cmd += ["--proxy", opts.proxy]
-            if hdr_str:
-                base_cmd += ["--add-headers", hdr_str]
-            if opts.timeout:
-                base_cmd += ["--socket-timeout", str(opts.timeout)]
-            if opts.retries:
-                base_cmd += ["--retries", str(opts.retries), "--fragment-retries", str(opts.retries)]
-            if opts.ua and opts.ua != DEFAULT_UA:
-                base_cmd += ["--user-agent", opts.ua]
-            if opts.speed_limit:
-                base_cmd += ["--limit-rate", _rate_text(opts.speed_limit)]
-            if fmt:
-                base_cmd += ["-f", fmt]
-            if audio_only:
-                base_cmd += ["-x", "--audio-format", audio_format]
-            base_cmd += ["-o", outtmpl]
-            cmd = base_cmd + [url]
-        else:
-            ffmpeg = require_bin("ffmpeg")
-            ext = container
-            if audio_only:
-                ext = audio_format
-            output = out_dir / f"{out_name}.{ext}"
-
-            def build(input_arg: str, with_headers: bool = True) -> list[str]:
-                return _ffmpeg_media_command(
-                    ffmpeg,
-                    opts,
-                    hdr_str,
-                    input_arg,
-                    output,
-                    with_headers=with_headers,
-                    audio_only=audio_only,
-                    audio_format=audio_format,
-                    codec=codec,
-                    crf=crf,
-                    width=width,
-                    height=height,
-                    aac_adtstoasc=aac_adtstoasc,
-                )
-
-            cmd = build(url)
-        log(f"\n[下载视频] {url}")
-        result = run_command(cmd)
-
-        # ffmpeg 用自己的 DNS 解析, 无法使用 Python 的 DoH 补丁。
-        # 直连失败时改用 requests 下载到临时文件, 再让 ffmpeg 处理本地文件。
-        if result.returncode != 0 and method != "yt-dlp" and _is_direct_http_media(url):
-            log("[提示] ffmpeg 直连失败, 改用 HTTP 客户端 (DoH 解析) 下载后转码 ...")
-            temp_file = _fetch_media_to_temp(url, out_dir, opts)
-            if temp_file is not None:
+        temp_playlist: Path | None = None
+        effective_url = url
+        effective_method = method
+        resolved: dict | None = None
+        resolved_default_name: str | None = None
+        try:
+            recipe_match = None
+            if not iqiyi_mod.is_iqiyi_url(url):
                 try:
-                    result = run_command(build(str(temp_file), with_headers=False))
+                    recipe_match = recipes_mod.load_recipe_for_url(url)
+                except Exception:  # noqa: BLE001
+                    recipe_match = None
+            if recipe_match:
+                session = opts.session()
+                try:
+                    resolved = recipes_mod.resolve_recipe(
+                        url,
+                        session,
+                        recipe=recipe_match,
+                        timeout=opts.timeout,
+                        user_agent=opts.ua,
+                        headers=opts.headers,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[配方] 解析失败: {exc}; 尝试原有下载方式 ...")
                 finally:
-                    temp_file.unlink(missing_ok=True)
+                    session.close()
+                if resolved:
+                    inline = resolved.get("m3u8")
+                    playlist_url = resolved.get("m3u8_url") or resolved.get("media_url")
+                    if inline:
+                        fd, playlist_name = tempfile.mkstemp(
+                            prefix=".crawler_recipe_",
+                            suffix=".m3u8",
+                            dir=str(out_dir),
+                        )
+                        os.close(fd)
+                        temp_playlist = Path(playlist_name)
+                        temp_playlist.write_text(str(inline), encoding="utf-8")
+                        effective_url = str(temp_playlist)
+                    elif playlist_url:
+                        effective_url = str(playlist_url)
+                    else:
+                        resolved = None
+                        log("[配方] 接口未返回媒体地址, 尝试原有下载方式 ...")
+                    if resolved:
+                        effective_method = "ffmpeg"
+                        title = str(resolved.get("title") or "").strip()
+                        resolved_default_name = safe_name(title, "recipe_media")
+                        log(
+                            f"[配方] 已解析: {title or recipe_match.get('host')} "
+                            f"({resolved.get('kind')})"
+                        )
+            elif iqiyi_mod.is_iqiyi_url(url):
+                session = opts.session()
+                try:
+                    resolved = iqiyi_mod.resolve_iqiyi(
+                        url,
+                        session,
+                        timeout=opts.timeout,
+                        user_agent=opts.ua,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log(f"[爱奇艺] 播放接口解析失败: {exc}; 尝试原有下载方式 ...")
+                finally:
+                    session.close()
+                if resolved:
+                    inline = resolved.get("m3u8")
+                    playlist_url = resolved.get("m3u8_url")
+                    if inline:
+                        fd, playlist_name = tempfile.mkstemp(
+                            prefix=".crawler_iqiyi_",
+                            suffix=".m3u8",
+                            dir=str(out_dir),
+                        )
+                        os.close(fd)
+                        temp_playlist = Path(playlist_name)
+                        temp_playlist.write_text(str(inline), encoding="utf-8")
+                        effective_url = str(temp_playlist)
+                    elif playlist_url:
+                        effective_url = str(playlist_url)
+                    else:
+                        resolved = None
+                        log("[爱奇艺] 接口未返回播放列表, 尝试原有下载方式 ...")
+                    if resolved:
+                        effective_method = "ffmpeg"
+                        resolved_default_name = safe_name(
+                            str(resolved.get("title") or ""),
+                            f"iqiyi_{resolved.get('tvid')}",
+                        )
+                        log(
+                            f"[爱奇艺] 已解析: {resolved.get('title')} "
+                            f"(tvid={resolved.get('tvid')})"
+                        )
 
-        # 站点要求 Cookie 时 (如抖音), 自动尝试从本机浏览器读取
-        if result.returncode != 0 and method == "yt-dlp" and not opts.cookies_from_browser and not opts.cookie_file:
-            for browser in ("edge", "chrome", "firefox"):
-                if not _browser_available(browser):
-                    continue
-                if _browser_running(browser):
-                    log(f"[提示] {browser} 正在运行, Cookie 数据库被占用, 已跳过。请完全退出后重试。")
-                    continue
-                log(f"[重试] 使用 {browser} 的 Cookie 重试 ...")
-                result = run_command(
-                    base_cmd + ["--cookies-from-browser", browser, url]
-                )
-                if result.returncode == 0:
-                    break
-
-        if result.returncode != 0:
-            if method == "yt-dlp":
-                log(f"[错误] yt-dlp 下载失败 (退出码 {result.returncode})。")
-                log("[提示] 该站点可能需要 Cookie 才能解析, 可任选其一:")
-                log("       1) 完全关闭浏览器后重试: --cookies-from-browser edge")
-                log("       2) 用浏览器扩展导出 cookies.txt 或 JSON: --cookies-file cookies.txt")
-                log("       注: Edge/Chrome 新版 Cookie 为 App-Bound 加密, 解密失败时请用方案 2。")
+            out_name = name or resolved_default_name or name_from_url(url, "video")
+            # 避免 URL 自带扩展名再拼一次 (如 a.mp4 -> a.mp4.mp4)
+            stem, url_suffix = os.path.splitext(out_name)
+            if stem and url_suffix.lstrip(".").lower() in _VIDEO_EXT:
+                out_name = stem
+            if effective_method == "yt-dlp":
+                # 未指定 --name 时用视频标题命名, 避免所有下载都叫 video.mp4
+                if name:
+                    outtmpl = str(out_dir / (out_name + ".%(ext)s"))
+                else:
+                    outtmpl = str(out_dir / "%(title)s.%(ext)s")
+                base_cmd = [
+                    *ytdlp_command(),
+                    "--no-playlist",
+                    "--concurrent-fragments",
+                    _YTDLP_CONCURRENT_FRAGMENTS,
+                ]
+                ffmpeg_bin = resolve_bin("ffmpeg")
+                if ffmpeg_bin:
+                    base_cmd += ["--ffmpeg-location", str(Path(ffmpeg_bin).parent)]
+                if opts.cookies_from_browser:
+                    base_cmd += ["--cookies-from-browser", opts.cookies_from_browser]
+                if opts.cookie_file:
+                    base_cmd += ["--cookies", normalize_cookie_file(opts.cookie_file)]
+                if opts.proxy:
+                    base_cmd += ["--proxy", opts.proxy]
+                if hdr_str:
+                    base_cmd += ["--add-headers", hdr_str]
+                if opts.timeout:
+                    base_cmd += ["--socket-timeout", str(opts.timeout)]
+                if opts.retries:
+                    base_cmd += ["--retries", str(opts.retries), "--fragment-retries", str(opts.retries)]
+                if opts.ua and opts.ua != DEFAULT_UA:
+                    base_cmd += ["--user-agent", opts.ua]
+                if opts.speed_limit:
+                    base_cmd += ["--limit-rate", _rate_text(opts.speed_limit)]
+                if fmt:
+                    base_cmd += ["-f", fmt]
+                if audio_only:
+                    base_cmd += ["-x", "--audio-format", audio_format]
+                base_cmd += ["-o", outtmpl]
+                cmd = base_cmd + [effective_url]
             else:
-                log(f"[错误] 下载失败 (退出码 {result.returncode})。若是 m3u8 的 AAC 问题, 试试 --aac-adtstoasc。")
-        else:
-            log("[完成] 下载成功。")
-        if result.returncode == 0:
-            succeeded += 1
-        else:
-            failed += 1
+                ffmpeg = require_bin("ffmpeg")
+                ext = container
+                if audio_only:
+                    ext = audio_format
+                output = out_dir / f"{out_name}.{ext}"
+
+                def build(input_arg: str, with_headers: bool = True) -> list[str]:
+                    lower_input = str(input_arg).lower()
+                    local_playlist = lower_input.endswith(
+                        (".m3u8", ".m3u")
+                    ) and not lower_input.startswith(("http://", "https://"))
+                    return _ffmpeg_media_command(
+                        ffmpeg,
+                        opts,
+                        hdr_str,
+                        input_arg,
+                        output,
+                        with_headers=with_headers,
+                        audio_only=audio_only,
+                        audio_format=audio_format,
+                        codec=codec,
+                        crf=crf,
+                        width=width,
+                        height=height,
+                        aac_adtstoasc=aac_adtstoasc,
+                        input_protocol_whitelist=local_playlist,
+                    )
+
+                cmd = build(effective_url)
+            log(f"\n[下载视频] {url}")
+            result = run_command(cmd)
+
+            # ffmpeg 用自己的 DNS 解析, 无法使用 Python 的 DoH 补丁。
+            # 直连失败时改用 requests 下载到临时文件, 再让 ffmpeg 处理本地文件。
+            if result.returncode != 0 and effective_method != "yt-dlp" and _is_direct_http_media(effective_url):
+                log("[提示] ffmpeg 直连失败, 改用 HTTP 客户端 (DoH 解析) 下载后转码 ...")
+                temp_file = _fetch_media_to_temp(effective_url, out_dir, opts)
+                if temp_file is not None:
+                    try:
+                        result = run_command(build(str(temp_file), with_headers=False))
+                    finally:
+                        temp_file.unlink(missing_ok=True)
+
+            # 站点要求 Cookie 时 (如抖音), 自动尝试从本机浏览器读取
+            if result.returncode != 0 and effective_method == "yt-dlp" and not opts.cookies_from_browser and not opts.cookie_file:
+                for browser in ("edge", "chrome", "firefox"):
+                    if not _browser_available(browser):
+                        continue
+                    if _browser_running(browser):
+                        log(f"[提示] {browser} 正在运行, Cookie 数据库被占用, 已跳过。请完全退出后重试。")
+                        continue
+                    log(f"[重试] 使用 {browser} 的 Cookie 重试 ...")
+                    result = run_command(
+                        base_cmd + ["--cookies-from-browser", browser, effective_url]
+                    )
+                    if result.returncode == 0:
+                        break
+
+            if result.returncode != 0:
+                if effective_method == "yt-dlp":
+                    log(f"[错误] yt-dlp 下载失败 (退出码 {result.returncode})。")
+                    log("[提示] 该站点可能需要 Cookie 才能解析, 可任选其一:")
+                    log("       1) 完全关闭浏览器后重试: --cookies-from-browser edge")
+                    log("       2) 用浏览器扩展导出 cookies.txt 或 JSON: --cookies-file cookies.txt")
+                    log("       注: Edge/Chrome 新版 Cookie 为 App-Bound 加密, 解密失败时请用方案 2。")
+                else:
+                    log(f"[错误] 下载失败 (退出码 {result.returncode})。若是 m3u8 的 AAC 问题, 试试 --aac-adtstoasc。")
+            else:
+                log("[完成] 下载成功。")
+            if result.returncode == 0:
+                succeeded += 1
+            else:
+                failed += 1
+        finally:
+            if temp_playlist is not None:
+                temp_playlist.unlink(missing_ok=True)
 
     return DownloadResult(failed == 0 and succeeded > 0, succeeded, failed)
 
@@ -416,6 +533,7 @@ def music_download(
 
     base_cmd = ytdlp_command()
     base_cmd += ["--yes-playlist"] if playlist else ["--no-playlist"]
+    base_cmd += ["--concurrent-fragments", _YTDLP_CONCURRENT_FRAGMENTS]
     base_cmd += ["--ffmpeg-location", str(Path(ffmpeg_bin).parent)]
     if opts.cookies_from_browser:
         base_cmd += ["--cookies-from-browser", opts.cookies_from_browser]

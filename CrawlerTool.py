@@ -21,6 +21,8 @@ CrawlerTool - 通用下载 / 爬虫 CLI 工具 (Windows + Python 3.14)
              (YouTube Music、SoundCloud、Bandcamp、Mixcloud 等 yt-dlp 支持的站点)
   6. config  查看 / 设置 ffmpeg、ffprobe、ffplay 路径 (默认自动探测桌面 ffmpeg 文件夹)
   7. deps    检查第三方库是否齐全 (只检查, 不自动安装)
+  8. scan    通用网址扫描: 抓取页面与同站 JS, 发现并探测接口/媒体地址 (视频/流媒体/音频/文件),
+             找到后按站点保存可复用配方 sites/<host>/recipe.json, auto 会自动复用
 
 依赖策略: 只检测不自动安装, 便于打包。首次使用请先运行:
          python -m pip install -r requirements.txt
@@ -28,7 +30,7 @@ ffmpeg 策略: 优先使用桌面 ffmpeg-8.1.2-essentials_build/bin 中的程序
 接口约定: file/images/video/music 共用 download() 统一下载入口与 DownloadOptions/DownloadResult,
          网络参数 (-H/--cookie/--proxy/--timeout/--retries/--ua/--speed-limit) 在所有下载命令中一致。
 
-代码结构: 具体实现在 crawler/ 包里 (core/downloader/images/media/cookies/douyin/web/cli),
+代码结构: 具体实现在 crawler/ 包里 (core/downloader/images/media/cookies/douyin/web/scanner/recipes/cli),
          本文件只保留入口, 并重导出全部符号以兼容旧用法 (import CrawlerTool as ct)。
 
 用法示例见文件末尾或运行: python CrawlerTool.py --help

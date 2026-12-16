@@ -34,7 +34,10 @@ from .douyin import (
 )
 from .downloader import cmd_file, parse_rate
 from .images import cmd_images
+from .iqiyi import is_iqiyi_url
 from . import bilibili
+from . import recipes as recipes_mod
+from . import scanner as scanner_mod
 from .media import (
     cmd_music,
     cmd_video,
@@ -61,6 +64,7 @@ def log(msg: str) -> None:
 __all__ = [
     "cmd_config",
     "cmd_deps",
+    "cmd_scan",
     "cmd_auto",
     "cmd_wasm_inspect",
     "cmd_wasm_run",
@@ -118,6 +122,53 @@ def cmd_deps(_args: argparse.Namespace) -> None:
     ffmpeg = resolve_bin("ffmpeg")
     log(f"ffmpeg: {ffmpeg or '未找到 (请运行 config --autodetect, 或放到程序同目录)'}")
 
+
+
+def cmd_scan(args: argparse.Namespace) -> None:
+    opts = DownloadOptions.from_args(args)
+    session = opts.session()
+    for raw in args.urls:
+        url = first_url(raw) or raw.strip()
+        log(f"\n[扫描] {url}")
+        try:
+            report = scanner_mod.scan_url(
+                url,
+                session,
+                timeout=opts.timeout,
+                headers=opts.headers,
+                max_candidates=int(getattr(args, "max_candidates", 40) or 40),
+                max_scripts=int(getattr(args, "max_scripts", 6) or 0),
+                fetch_scripts=not bool(getattr(args, "no_scripts", False)),
+                recipe_dir=getattr(args, "recipe_dir", None),
+                save=not bool(getattr(args, "no_save", False)),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"[错误] 扫描失败: {exc}")
+            continue
+        endpoints = report.get("endpoints") or []
+        found_results = report.get("found_results") or []
+        log(
+            f"[扫描] 探测候选 {len(endpoints)} 项, 验证到 {len(found_results)} 个媒体/文件结果"
+        )
+        for item in found_results:
+            log(f"       [{item['kind']}] {item['url']} ({item['source']})")
+        recipe = report.get("recipe")
+        if recipe:
+            if report.get("recipe_path"):
+                log(f"[配方] 已保存: {report['recipe_path']}")
+            else:
+                log("[配方] 已识别可复用爬取方法 (--no-save, 未写入文件)。")
+            log(
+                f"       站点: {recipe.get('host')}  类型: {recipe.get('media_kind')}  "
+                f"来源: {recipe.get('source')}"
+            )
+            if recipe.get("api_url_template"):
+                log(f"       接口模板: {recipe['api_url_template']}")
+            if recipe.get("extract", {}).get("path"):
+                log(f"       提取路径: {recipe['extract']['path']}")
+        else:
+            log("[提示] 未找到可验证的视频/流媒体/音频/文件接口。")
+            log("       可加 --cookie / -H 传递登录态, 或增大 --max-scripts/--max-candidates 重试。")
 
 
 def cmd_auto(args: argparse.Namespace) -> None:
@@ -296,6 +347,28 @@ def cmd_auto(args: argparse.Namespace) -> None:
             else:
                 log("[提示] 抖音分享页解析失败, 尝试 yt-dlp ...")
 
+        iqiyi_site = (
+            not args.images_only
+            and kind in ("page", "video", "stream")
+            and (is_iqiyi_url(info["final_url"]) or is_iqiyi_url(url))
+        )
+
+        recipe_url = None
+        recipe_site = False
+        if (
+            not args.images_only
+            and not iqiyi_site
+            and kind in ("page", "video", "stream")
+        ):
+            for candidate in (info["final_url"], url):
+                try:
+                    if recipes_mod.has_recipe_for_url(candidate):
+                        recipe_url = candidate
+                        recipe_site = True
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+
         # auto: 音乐/视频站优先用 yt-dlp, 其余走 ffmpeg 直链
         method = args.method
         if method == "auto":
@@ -303,8 +376,18 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 method = "yt-dlp"
             else:
                 method = "yt-dlp" if _is_video_site(info["final_url"]) else "ffmpeg"
+        if iqiyi_site:
+            # 新版爱奇艺分享页是 SPA, 旧 yt-dlp 提取器已失效, 改走播放接口
+            method = "ffmpeg"
+        if recipe_site:
+            # 扫描器保存的通用配方: 直接用 ffmpeg 下载解析出的媒体地址 / HLS
+            method = "ffmpeg"
         if douyin_info:
             pass
+        elif iqiyi_site:
+            log("       策略: 爱奇艺播放接口解析 (ffmpeg HLS)")
+        elif recipe_site:
+            log("       策略: 复用站点扫描配方 (ffmpeg 直链/接口)")
         elif music_site and kind in ("video", "stream", "page"):
             log("       策略: 音乐下载 (yt-dlp 提取音频 + 标签/封面)")
         elif method == "yt-dlp" and kind in ("video", "stream", "page"):
@@ -383,7 +466,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     method = "ffmpeg"
                 is_stream = kind == "stream" or info["filename"].lower().endswith((".m3u8", ".mpd"))
                 video_download_urls(
-                    [info["final_url"]],
+                    [recipe_url or info["final_url"]],
                     url_opts,
                     method=method,
                     name=args.name,
@@ -392,7 +475,25 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     aac_adtstoasc=is_stream,
                 )
             elif kind == "page":
-                if method == "yt-dlp" and not args.images_only and ensure_ytdlp():
+                if iqiyi_site:
+                    video_download_urls(
+                        [info["final_url"]],
+                        url_opts,
+                        method="ffmpeg",
+                        name=args.name,
+                        audio_only=args.audio_only,
+                        audio_format=args.audio_format,
+                    )
+                elif recipe_site:
+                    video_download_urls(
+                        [recipe_url or info["final_url"]],
+                        url_opts,
+                        method="ffmpeg",
+                        name=args.name,
+                        audio_only=args.audio_only,
+                        audio_format=args.audio_format,
+                    )
+                elif method == "yt-dlp" and not args.images_only and ensure_ytdlp():
                     video_download_urls(
                         [info["final_url"]],
                         url_opts,
@@ -672,6 +773,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  # Spotify/Apple Music/Tidal 等有 DRM, 请用 YouTube Music/SoundCloud/Bandcamp 等来源\n"
             "  python CrawlerTool.py video merge a.mp4 b.mp4 -o D:\\v\\out.mp4 --reencode\n"
             "  python CrawlerTool.py video info D:\\v\\movie.mp4\n"
+            "  python CrawlerTool.py scan https://example.com/watch/123  # 扫描接口并保存站点配方\n"
+            "  python CrawlerTool.py scan https://example.com/watch/123 --no-save  # 只扫描不保存\n"
             "  python CrawlerTool.py config --autodetect\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -721,6 +824,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--videos-only", action="store_true", help="网页中只处理视频/音频")
     p_auto.add_argument("--dry-run", action="store_true", help="只分析类型, 不下载")
     p_auto.set_defaults(func=cmd_auto)
+
+    # scan
+    p_scan = sub.add_parser(
+        "scan", parents=[common],
+        help="扫描网址中的接口与媒体地址, 验证后保存可复用站点配方",
+    )
+    p_scan.add_argument("urls", nargs="+", help="一个或多个待扫描网址")
+    p_scan.add_argument("--recipe-dir", help="配方保存根目录 (默认程序目录 sites/)")
+    p_scan.add_argument("--no-save", action="store_true", help="只扫描验证, 不写入配方文件")
+    p_scan.add_argument("--no-scripts", action="store_true", help="不下载页面引用的同站 JS 脚本")
+    p_scan.add_argument("--max-scripts", type=int, default=6, help="最多抓取的同站 JS 脚本数 (默认 6)")
+    p_scan.add_argument("--max-candidates", type=int, default=40, help="最多探测的候选接口数 (默认 40)")
+    p_scan.set_defaults(func=cmd_scan)
 
     # file
     p_file = sub.add_parser("file", parents=[common], help="多线程断点续传文件下载器")
@@ -873,7 +989,7 @@ def main() -> None:
     wait = "--wait" in argv
     argv = [a for a in argv if a != "--wait"]
     # 直接传网址时自动走 auto 子命令
-    commands = {"auto", "file", "images", "video", "music", "wasm", "config", "deps"}
+    commands = {"auto", "scan", "file", "images", "video", "music", "wasm", "config", "deps"}
     if argv and argv[0].lower() not in commands and not argv[0].startswith("-"):
         if argv[0].lower().startswith(("http://", "https://")):
             argv = ["auto", *argv]

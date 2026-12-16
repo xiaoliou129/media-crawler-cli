@@ -108,7 +108,7 @@ def _bundle_dir() -> Path:
 APP_DIR = _app_dir()
 BUNDLE_DIR = _bundle_dir()
 CONFIG_FILE = APP_DIR / "crawler_tool_config.json"
-__version__ = "1.5.2"
+__version__ = "1.6.0"
 DEFAULT_CONFIG = {"ffmpeg": "", "ffprobe": "", "ffplay": ""}
 DEBUG = False
 

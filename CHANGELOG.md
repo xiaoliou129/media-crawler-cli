@@ -1,5 +1,18 @@
 # 更新日志
 
+## 2026-12-16
+
+### 新增
+- 新增 `crawler/iqiyi.py`：支持 `qy.net` 短链与 `iqiyi.com` 分享页/视频页解析（含规范页 `/v_<slug>.html` 的 qysdk `decodeTvId` slug 解码），调用播放器接口解码 `ev` 获取标题与 HLS 播放列表；`auto` 与 `video download` 自动接入，通过临时 m3u8 交给 ffmpeg 下载并自动清理，支持按标题命名、音频提取与本地 HLS 协议白名单。
+- `test_crawler.py` 新增爱奇艺 URL 识别、tvid 提取、`ev` 解码、码流选择、接口请求头（清空 Cookie / Referer）、错误路径、临时播放列表清理与 `auto` 自动分流用例（168 → 177）。
+- 新增 `crawler/scanner.py` 与 `crawler/recipes.py`：通用网址扫描会抓取页面与同站 JS，发现候选接口/媒体地址，按 Content-Type、扩展名、文件魔数与 JSON 提取结果探测视频/流媒体/音频/文件，并生成可复用站点配方保存到 `sites/<host>/recipe.json`（支持 `CRAWLER_RECIPES_DIR` / `--recipe-dir`，不保存 Cookie / Authorization）。
+- CLI 新增 `scan` 子命令（`--no-save` / `--no-scripts` / `--max-scripts` / `--max-candidates`）；`auto` 与 `video download` 会自动加载并复用匹配的站点配方，通过接口模板重新解析媒体地址/内联 m3u8 后交给 ffmpeg 下载。
+- `test_crawler.py` 新增媒体类型识别、候选接口/脚本发现、JSON 媒体提取、扫描保存配方与模板复用、配方脱敏、下载器配方复用与 CLI `scan` / `auto` 配方分流等用例（177 → 184）。
+
+### 发布
+- 发布 v1.6.0 Windows 单文件双版本：`CrawlerTool-1.6.0-basic.exe`（28,738,394 字节，27.4 MB；内置 Python 运行时、requests 等基础依赖、stealth 组件与原生加速模块，需自行提供 ffmpeg / ffprobe / yt-dlp）与 `CrawlerTool-1.6.0-full.exe`（187,016,153 字节，178.4 MB；额外内置静态 ffmpeg / ffprobe、yt-dlp，开箱即用）。
+- `打包.bat` 与 `CrawlerTool.spec` 支持按 `CRAWLERTOOL_BUNDLE_ASSETS` / `CRAWLERTOOL_EXE_NAME` 分别构建基础版与全依赖版；README 同步说明双版本下载与打包方式。
+
 ## 2026-12-15
 
 ### 新增

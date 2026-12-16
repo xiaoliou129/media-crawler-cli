@@ -6,13 +6,17 @@
 
 ## 下载即用版
 
-到 [Releases](https://github.com/xiaoliou129/media-crawler-cli/releases) 下载 `CrawlerTool.exe` 即可直接运行，无需安装 Python 或其它组件。
+到 [Releases](https://github.com/xiaoliou129/media-crawler-cli/releases) 下载对应版本即可直接运行，无需安装 Python：
 
-单文件里已经包含 Python 运行时、requests/yt-dlp 等依赖、静态 ffmpeg/ffprobe、stealth TLS 客户端及其 DLL 和 CA 证书。首次启动时会解压到临时目录，体积较大、启动稍慢属于正常现象。
+- **全依赖版**（`CrawlerTool-1.6.0-full.exe`，推荐）：内置 Python 运行时、requests 等依赖、静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书，下载后可直接使用全部功能。
+- **基础版**（`CrawlerTool-1.6.0-basic.exe`）：只内置 Python 运行时与 requests 等基础依赖，体积更小；需要视频/音乐下载时自行把 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 放到 exe 同目录或 PATH 中。
+
+单文件首次启动时会解压到临时目录，体积较大、启动稍慢属于正常现象。
 
 ```bat
-CrawlerTool.exe --help
-CrawlerTool.exe auto "https://www.bilibili.com/video/BV..."
+CrawlerTool-full.exe --help
+CrawlerTool-full.exe auto "https://www.bilibili.com/video/BV..."
+CrawlerTool-full.exe scan "https://example.com/watch/12345"
 ```
 
 ## 功能
@@ -72,10 +76,13 @@ crawler/
 ├── cookies.py     Cookie 文件转换与解析
 ├── headers.py     统一浏览器身份与请求头 (UA / Referer / sec-ch-ua)
 ├── douyin.py      抖音解析、图文/视频下载、主页无头浏览器枚举
+├── iqiyi.py       爱奇艺 / qy.net 分享页与视频页播放接口解析
+├── scanner.py     通用网址扫描: 页面/JS 候选接口发现、媒体探测与类型识别
+├── recipes.py     站点配方保存、URL 模板匹配与接口解析复用
 ├── web.py         网页类型探测与页面媒体提取
 ├── native.py      可选原生加速 (native/fastmedia.exe) 的调用与回退
 ├── wasm.py        通用 WASM 执行引擎 (发现/缓存/解析/调用 native/wasmrun.exe)
-└── cli.py         config / deps / auto 子命令、参数解析与 main()
+└── cli.py         config / deps / auto / scan 子命令、参数解析与 main()
 ```
 
 `native/` 存放 C++ 加速模块（`fastmedia.cpp`、`build.bat`、生成的实体表）与可选的 WASM 运行时：
@@ -96,23 +103,31 @@ native/
 
 ## 打包成 exe
 
-不想装 Python 时，可以打包成单文件 `CrawlerTool.exe`（PyInstaller）：
+不想装 Python 时，可以用 PyInstaller 打包成单文件 exe，分为基础版和全依赖版：
 
 ```bash
 python -m pip install pyinstaller
-python -m PyInstaller --noconfirm --clean CrawlerTool.spec
+# 基础版: 不内置 ffmpeg / ffprobe / yt-dlp
+set CRAWLERTOOL_BUNDLE_ASSETS=0
+set CRAWLERTOOL_EXE_NAME=CrawlerTool-basic
+python -m PyInstaller --noconfirm --clean --distpath dist --workpath build\basic CrawlerTool.spec
+# 全依赖版: 需要先把 ffmpeg.exe / ffprobe.exe / yt-dlp.exe 放到 build_assets\
+set CRAWLERTOOL_BUNDLE_ASSETS=1
+set CRAWLERTOOL_EXE_NAME=CrawlerTool-full
+python -m PyInstaller --noconfirm --clean --distpath dist --workpath build\full CrawlerTool.spec
 ```
 
-或直接双击 `打包.bat`，完成后得到 `dist\CrawlerTool.exe`。
+或直接运行 `打包.bat`（默认同时生成两版），也可指定 `打包.bat basic` / `打包.bat full`，完成后得到 `dist\CrawlerTool-basic.exe` 和 `dist\CrawlerTool-full.exe`。
 
 打包版说明：
 
-- 不需要安装 Python，`requests` / `beautifulsoup4` / `tqdm` / `urllib3` 已内置；
-- `yt-dlp`、`ffmpeg` 不内置：需要时把 `yt-dlp.exe`、`ffmpeg.exe`（及 `ffprobe.exe`）放到 `CrawlerTool.exe` 同目录，或放在 PATH；
+- 两版都不需要安装 Python，`requests` / `beautifulsoup4` / `tqdm` / `urllib3`、stealth 组件与 CA 证书、原生加速模块均已内置；
+- **基础版**不内置 `yt-dlp`、`ffmpeg`：需要时把 `yt-dlp.exe`、`ffmpeg.exe`（及 `ffprobe.exe`）放到 exe 同目录，或放在 PATH；
+- **全依赖版**会把 `build_assets\` 下的 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 一起打进 exe，下载后可直接使用；
 - `native/fastmedia.exe` 若已编译会一起打包（提速 HTML 解析）；没有也不影响使用；
 - `native/wasmrun.exe` 若已编译也会一起打包（通用 WASM 执行）；没有时相关功能自动跳过；
 - 配置文件 `crawler_tool_config.json` 生成在 exe 同目录，换电脑拷贝整个 `dist` 目录即可；
-- 双击运行时加 `--wait` 可避免窗口一闪而过，例如 `CrawlerTool.exe --help --wait`。
+- 双击运行时加 `--wait` 可避免窗口一闪而过，例如 `CrawlerTool-full.exe --help --wait`。
 
 ## 配置 ffmpeg
 
@@ -247,6 +262,44 @@ python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiond
 - 单个视频（非合集、非多 P）保持原有行为，直接交给 yt-dlp。
 - CDN 节点不可用（例如 PCDN 节点拒绝连接）导致 yt-dlp 失败时，会自动改用 `playurl` 接口返回的备用 CDN 地址下载并合并，不会因为某个节点失效就整体失败。
 - `--limit N` 可只取前 N 个分集（未加 `--collection` 时生效），`--dry-run` 只打印列表。
+
+## 爱奇艺 / qy.net 分享页
+
+支持 `qy.net` 短链、`m.iqiyi.com/mp/sharePlay.html`、`www.iqiyi.com/playShare.html` 与 `www.iqiyi.com/v_*.html` 等爱奇艺分享页/视频页，`auto` 和 `video download` 会自动改用播放接口解析，不再依赖已失效的旧版 yt-dlp 提取器：
+
+```bat
+python CrawlerTool.py auto "https://qy.net/06KpGnu-37?vfrm=pcw_album_auto"
+
+# 直接下载视频地址，或只提取音频
+python CrawlerTool.py video download "https://www.iqiyi.com/v_1hlt1pm6aeg.html" --audio-only
+```
+
+说明：
+
+- 新版规范页 `/v_<slug>.html` 的 tvid 按页面 qysdk `decodeTvId` 规则（base36 XOR）解码；播放器接口获取标题与 HLS 播放列表，临时 m3u8 交给 ffmpeg 下载后会自动清理；未指定 `--name` 时使用视频标题命名。
+- 播放接口请求会临时清空 Cookie 以获取内联 m3u8；公开视频无需登录，VIP、付费或受地区/版权限制的内容可能解析失败。
+- 解析失败时会自动回退到原有 ffmpeg/yt-dlp 下载流程。
+
+## 通用网址扫描与站点配方
+
+不想为每个新网站单独写解析代码时，可先用 `scan` 扫描页面和同站 JS，自动发现候选接口 / 媒体地址并验证响应是否为视频、流媒体、音频或文件；找到后会在程序目录 `sites/<host>/recipe.json` 保存一份可复用配方，后续 `auto` / `video download` 遇到匹配的新网址会自动复用：
+
+```bat
+python CrawlerTool.py scan "https://example.com/watch/12345"
+
+# 只扫描验证，不保存配方；或指定配方根目录 / 限制抓取范围
+python CrawlerTool.py scan "https://example.com/watch/12345" --no-save
+python CrawlerTool.py scan "https://example.com/watch/12345" --recipe-dir D:\recipes --max-scripts 4 --max-candidates 20
+
+# 之后直接 auto 新的同站视频页，会自动加载配方解析并下载
+python CrawlerTool.py auto "https://example.com/watch/67890"
+```
+
+说明：
+
+- 扫描器只做只读 GET 探测，不调用修改类接口；通过 Content-Type、扩展名、文件魔数和 JSON 递归查找识别媒体地址与内联 m3u8。
+- 配方按站点 host 分文件夹保存，包含 URL 匹配规则、接口模板、JSON 提取路径和媒体类型，不保存 Cookie / Authorization 等凭据；复用时使用当前命令提供的会话与 `--cookie` / `-H`。
+- 可用环境变量 `CRAWLER_RECIPES_DIR` 或 `--recipe-dir` 修改配方根目录；登录后才能访问的页面可配合 `--cookie` / `-H` 扫描。
 
 ## 常用参数
 
