@@ -5,12 +5,14 @@ import argparse
 import os
 import re
 import shutil
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
+from PIL import Image
 from tqdm import tqdm
 
 from . import core
@@ -38,6 +40,8 @@ def log(msg: str) -> None:
 __all__ = [
     "_IMG_EXT",
     "_IMG_RE",
+    "normalize_image_format",
+    "convert_image_file",
     "extract_image_urls",
     "download_image_list",
     "cmd_images",
@@ -46,6 +50,59 @@ __all__ = [
 
 # ============================ 命令: images (图片批量下载) ============================
 _IMG_EXT = ("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg")
+_IMAGE_FORMATS = {"jpg": "jpg", "jpeg": "jpg", "png": "png", "webp": "webp", "bmp": "bmp"}
+_IMAGE_PIL_FORMAT = {"jpg": "JPEG", "png": "PNG", "webp": "WEBP", "bmp": "BMP"}
+
+
+def normalize_image_format(fmt: str | None, default: str | None = None) -> str | None:
+    """规范化图片目标格式 (jpg/jpeg -> jpg, png/webp/bmp)。"""
+    if fmt is None or not str(fmt).strip():
+        return default
+    value = str(fmt).strip().lower().lstrip(".")
+    if value not in _IMAGE_FORMATS:
+        raise ValueError(f"不支持的图片格式: {fmt} (可选: jpg, png, webp, bmp)")
+    return _IMAGE_FORMATS[value]
+
+
+def convert_image_file(path: Path, target_format: str) -> None:
+    """用 Pillow 把图片转为目标格式并原子替换原文件。"""
+    target = normalize_image_format(target_format)
+    if not target:
+        return
+    pil_format = _IMAGE_PIL_FORMAT[target]
+    with Image.open(path) as img:
+        if (img.format or "").upper() == pil_format:
+            return
+        img.load()
+        if target in ("jpg", "bmp"):
+            if target == "jpg" and (
+                img.mode in ("RGBA", "LA") or "transparency" in img.info
+            ):
+                rgba = img.convert("RGBA")
+                out = Image.new("RGB", rgba.size, (255, 255, 255))
+                out.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                out = img.convert("RGB")
+        else:
+            out = img.copy()
+        fd, temp_name = tempfile.mkstemp(
+            prefix=".crawler_img_", suffix=f".{target}", dir=str(path.parent)
+        )
+        os.close(fd)
+        temp_path = Path(temp_name)
+        try:
+            if target == "jpg":
+                out.save(temp_path, format="JPEG", quality=92, optimize=True)
+            elif target == "png":
+                out.save(temp_path, format="PNG", optimize=True)
+            elif target == "webp":
+                out.save(temp_path, format="WEBP", quality=90, method=6)
+            else:
+                out.save(temp_path, format="BMP")
+            os.replace(temp_path, path)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
 _IMG_RE = re.compile(
     r'https?://[^\s"\'<>]+?\.(?:' + "|".join(_IMG_EXT) + r')(?:\?[^\s"\'<>]*)?', re.I
 )
@@ -106,12 +163,18 @@ def _extract_image_urls_py(
 
 
 def download_image_list(
-    urls: list[str], opts: DownloadOptions, names: list[str] | None = None
+    urls: list[str],
+    opts: DownloadOptions,
+    names: list[str] | None = None,
+    *,
+    convert_format: str | None = None,
 ) -> DownloadResult:
     """并发下载一组图片, 返回统一下载结果。
 
-    names 可选: 与 urls 一一对应的文件名 (如 001.webp), 用于抖音图文按序命名。
+    names 可选: 与 urls 一一对应的文件名 (如 001.jpg), 用于抖音图文按序命名。
+    convert_format 可选: 下载后统一转成 jpg/png/webp/bmp。
     """
+    target_format = normalize_image_format(convert_format)
     out_dir = Path(opts.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     workers = max(1, int(opts.workers))
@@ -124,7 +187,10 @@ def download_image_list(
     def reserve_name(url: str, idx: int) -> str:
         """在锁内完成判重 + 占用, 避免并发线程写同名文件。"""
         base = safe_name(name_from_url(url, f"image_{idx}"))
-        if "." not in base:
+        if target_format:
+            stem = os.path.splitext(base)[0] or f"image_{idx}"
+            base = f"{stem}.{target_format}"
+        elif "." not in base:
             base += ".jpg"
         stem, ext = os.path.splitext(base)
         with name_lock:
@@ -140,7 +206,10 @@ def download_image_list(
         idx, url = item
         if names is not None and 0 < idx <= len(names):
             name = safe_name(names[idx - 1], f"image_{idx}")
-            if "." not in name:
+            if target_format:
+                stem = os.path.splitext(name)[0] or f"image_{idx}"
+                name = f"{stem}.{target_format}"
+            elif "." not in name:
                 name += ".jpg"
         else:
             name = reserve_name(url, idx)
@@ -176,6 +245,8 @@ def download_image_list(
                             if chunk:
                                 limiter.consume(len(chunk))
                                 f.write(chunk)
+            if target_format:
+                convert_image_file(dest, target_format)
             if opts.min_kb > 0 and dest.stat().st_size < opts.min_kb * 1024:
                 dest.unlink(missing_ok=True)
                 return f"[跳过] 过小: {url}"
@@ -272,6 +343,11 @@ def cmd_images(args: argparse.Namespace) -> None:
         log("[提示] 没有找到可下载的图片。")
         return
 
-    download("images", all_urls, opts)
+    download(
+        "images",
+        all_urls,
+        opts,
+        convert_format=getattr(args, "image_format", None),
+    )
 
 

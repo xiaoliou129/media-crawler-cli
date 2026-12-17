@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026-12-17
+
+### 新增
+- 抖音下载默认格式统一：图文图片默认转换为 JPG（按 `001.jpg`、`002.jpg` 顺序命名，透明图补白底），视频默认输出 MP4；`auto` 新增 `--image-format jpg|jpeg|png|webp|bmp` 与 `--video-format mp4|mkv|mov|webm|avi|flv|ts` 可自定义转换格式，`images` 支持 `--image-format`，`video download` 支持 `--video-format`（`--container` 别名）。
+- 新增图片格式转换模块能力（`crawler/images.py` 的 `normalize_image_format` / `convert_image_file`，基于 Pillow 原子替换输出），视频自定义容器自动选择合适编码（WebM 使用 VP9/Opus，其他容器重编码 H.264/AAC；yt-dlp 分支自动添加合并/重封装或重编码参数）。
+- 抖音主页枚举增强：接口检测 `has_more` 提前结束、滚动使用实际可滚动容器、拦截响应体读取失败可重试并兼容 `text/plain` JSON、接口结果不完整或仅有部分结果时自动用无头浏览器补充并合并去重，避免多作品主页识别不全。
+- `test_crawler.py` 新增图片格式转换、自定义视频容器/yt-dlp 参数、抖音格式参数传递、主页补全/响应重试/滚动等用例（184 → 195）。
+
 ## 2026-12-16
 
 ### 新增

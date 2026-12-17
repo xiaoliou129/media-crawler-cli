@@ -2,4 +2,5 @@ requests
 beautifulsoup4
 tqdm
 urllib3
+pillow
 yt-dlp

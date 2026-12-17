@@ -98,6 +98,7 @@ def _ffmpeg_media_command(
     if input_protocol_whitelist:
         # 本地 m3u8 内的 https 分片需要放开协议白名单 (默认只允许 file,crypto,data)
         cmd += ["-protocol_whitelist", "file,http,https,tcp,tls,crypto,data"]
+    container = output.suffix.lower().lstrip(".")
     cmd += ["-i", input_arg]
     if audio_only:
         audio_codec = {
@@ -110,9 +111,17 @@ def _ffmpeg_media_command(
         if audio_format == "mp3":
             cmd += ["-q:a", "2"]
     elif codec == "copy":
-        cmd += ["-c", "copy", "-movflags", "+faststart"]
+        cmd += ["-c", "copy"]
+        if container in ("mp4", "m4v", "mov", "3gp"):
+            cmd += ["-movflags", "+faststart"]
         if aac_adtstoasc:
             cmd += ["-bsf:a", "aac_adtstoasc"]
+    elif container == "webm":
+        video_codec = "libvpx-vp9" if codec in ("copy", "libx264", "h264") else codec
+        cmd += [
+            "-c:v", video_codec, "-b:v", "0", "-crf", str(crf),
+            "-deadline", "good", "-cpu-used", "4", "-c:a", "libopus",
+        ]
     else:
         cmd += ["-c:v", codec, "-crf", str(crf), "-preset", "veryfast", "-c:a", "aac"]
     if not audio_only:
@@ -403,14 +412,31 @@ def video_download_urls(
                     base_cmd += ["-f", fmt]
                 if audio_only:
                     base_cmd += ["-x", "--audio-format", audio_format]
+                target_container = (container or "mp4").strip().lower().lstrip(".")
+                if not audio_only and target_container != "mp4":
+                    base_cmd += ["--merge-output-format", target_container]
+                    if target_container in ("webm", "avi"):
+                        base_cmd += ["--recode-video", target_container]
+                    else:
+                        base_cmd += ["--remux-video", target_container]
                 base_cmd += ["-o", outtmpl]
                 cmd = base_cmd + [effective_url]
             else:
                 ffmpeg = require_bin("ffmpeg")
-                ext = container
+                target_container = (container or "mp4").strip().lower().lstrip(".")
+                ext = target_container
                 if audio_only:
                     ext = audio_format
                 output = out_dir / f"{out_name}.{ext}"
+                effective_codec = codec
+                if (
+                    not audio_only
+                    and codec == "copy"
+                    and target_container not in ("mp4", "m4v")
+                ):
+                    effective_codec = (
+                        "libvpx-vp9" if target_container == "webm" else "libx264"
+                    )
 
                 def build(input_arg: str, with_headers: bool = True) -> list[str]:
                     lower_input = str(input_arg).lower()
@@ -426,7 +452,7 @@ def video_download_urls(
                         with_headers=with_headers,
                         audio_only=audio_only,
                         audio_format=audio_format,
-                        codec=codec,
+                        codec=effective_codec,
                         crf=crf,
                         width=width,
                         height=height,

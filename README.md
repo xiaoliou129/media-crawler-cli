@@ -8,8 +8,8 @@
 
 到 [Releases](https://github.com/xiaoliou129/media-crawler-cli/releases) 下载对应版本即可直接运行，无需安装 Python：
 
-- **全依赖版**（`CrawlerTool-1.6.0-full.exe`，推荐）：内置 Python 运行时、requests 等依赖、静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书，下载后可直接使用全部功能。
-- **基础版**（`CrawlerTool-1.6.0-basic.exe`）：只内置 Python 运行时与 requests 等基础依赖，体积更小；需要视频/音乐下载时自行把 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 放到 exe 同目录或 PATH 中。
+- **全依赖版**（`CrawlerTool-1.7.0-full.exe`，推荐）：内置 Python 运行时、requests / Pillow 等依赖、静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书，下载后可直接使用全部功能。
+- **基础版**（`CrawlerTool-1.7.0-basic.exe`）：只内置 Python 运行时与 requests / Pillow 等基础依赖，体积更小；需要视频/音乐下载时自行把 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 放到 exe 同目录或 PATH 中。
 
 单文件首次启动时会解压到临时目录，体积较大、启动稍慢属于正常现象。
 
@@ -22,7 +22,7 @@ CrawlerTool-full.exe scan "https://example.com/watch/12345"
 ## 功能
 
 - **auto** 自动分析网址，判断是文件、图片、视频/音频还是网页媒体，自动选择下载策略
-  - 抖音：直接粘贴分享口令或短链（`v.douyin.com/...`）即可；视频保存为 mp4，图文作品按标题建目录下载全部无水印图片
+  - 抖音：直接粘贴分享口令或短链（`v.douyin.com/...`）即可；图片默认转为 JPG、视频默认转为 MP4，可用 `--image-format` / `--video-format` 指定其他格式
   - 抖音主页：加 `--douyin-limit N` 批量下载该用户作品（无头 Edge 注入 Cookie 并自动滚动加载，不弹窗、不占鼠标）
 - **file** 多线程分块下载，支持断点续传、状态校验、限速、进度条、自定义 Header / Cookie / 代理
 - **images** 解析网页中的图片链接并并发下载，支持扩展名和最小尺寸过滤
@@ -222,7 +222,7 @@ python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-fil
 
 - 单个作品默认无需 Cookie：先走匿名分享页（服务端下发 `ttwid`，同一会话重试即可拿数据）；分享页拿不到时，自动用无头 Edge 打开视频页，捕获页面**自己签名**的 `aweme/v1/web/aweme/detail` 接口（不复制/不逆向混淆的 `a_bogus` 代码）。`--stealth off` 时这两级都不可用，会回退到 Cookie / yt-dlp。
 - 作品被风控或需要更高权限时，仍建议提供 Cookie（`--cookies-file` 或 `--cookie`）。
-- 图文作品会按标题建目录，图片按 `001.webp`、`002.webp` 顺序命名，优先选择无水印地址。
+- 图文作品会按标题建目录，图片按 `001.jpg`、`002.jpg` 顺序命名并默认统一转为 JPG（用 Pillow 转换，透明区域补白底）；视频默认输出 MP4，必要时自动转码/重封装。可用 `--image-format jpg|png|webp|bmp`、`--video-format mp4|mkv|mov|webm|avi|flv|ts` 指定输出格式，例如 `--image-format png --video-format webm`；`images` 子命令也支持 `--image-format`，`video download` 支持 `--video-format`（`--container` 别名）。
 - 主页批量不强制 Cookie：有 Cookie 先走接口；没有或接口失败时，用无头 Edge 渲染主页并滚动加载，不弹窗、不占用鼠标。被安全验证拦截时加 `--browser-visible` 手动过一次（结果保存在 `--browser-profile`）。`--douyin-limit` 控制数量，`--videos-only` / `--audio-only` 可跳过图文作品。
 - 主页作品超过 8 个时自动开启多线程并行下载（默认 4 个，`--douyin-workers N` 可调，`0` 为串行）。
 - 单个作品失败不会中断整批，最后会汇总成功数量。

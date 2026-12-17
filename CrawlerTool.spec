@@ -92,7 +92,6 @@ a = Analysis(
         "numpy",
         "pandas",
         "matplotlib",
-        "PIL",
         "lxml",
         "IPython",
     ],

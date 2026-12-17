@@ -25,7 +25,7 @@ from . import stealth as stealth_bridge
 from .core import DownloadOptions, safe_name
 from .cookies import _parse_cookie_string, load_cookie_dict
 from .headers import mobile_headers
-from .images import download_image_list
+from .images import download_image_list, normalize_image_format
 from .media import video_download_urls
 
 
@@ -542,12 +542,24 @@ def _image_suffix(url: str) -> str:
     return suffix if suffix in _IMAGE_SUFFIXES else ".jpg"
 
 
-def douyin_save_images(images: list[str], out_dir: Path, opts: DownloadOptions) -> int:
-    """把图文作品的图片按 001.jpg / 002.webp 顺序并发下载, 返回成功张数。"""
+def douyin_save_images(
+    images: list[str],
+    out_dir: Path,
+    opts: DownloadOptions,
+    *,
+    image_format: str = "jpg",
+) -> int:
+    """把图文作品的图片按 001.jpg / 002.jpg 顺序并发下载并转格式, 返回成功张数。"""
     if not images:
         return 0
-    names = [f"{index:03d}{_image_suffix(url)}" for index, url in enumerate(images, 1)]
-    result = download_image_list(images, replace(opts, out_dir=out_dir), names=names)
+    fmt = normalize_image_format(image_format, default="jpg") or "jpg"
+    names = [f"{index:03d}.{fmt}" for index in range(1, len(images) + 1)]
+    result = download_image_list(
+        images,
+        replace(opts, out_dir=out_dir),
+        names=names,
+        convert_format=fmt,
+    )
     return result.succeeded
 
 
@@ -564,6 +576,8 @@ def douyin_download_item(
     videos_only: bool = False,
     audio_only: bool = False,
     audio_format: str = "mp3",
+    image_format: str = "jpg",
+    video_format: str = "mp4",
 ) -> tuple[str, str]:
     """下载主页里的单个作品 (图文或视频)。
 
@@ -594,7 +608,9 @@ def douyin_download_item(
         post_dir = opts.out_dir / safe_name(
             f"{index:03d} - {detail['title']}", f"douyin_{aweme_id}"
         )
-        saved = douyin_save_images(images, post_dir, referer_opts)
+        saved = douyin_save_images(
+            images, post_dir, referer_opts, image_format=image_format
+        )
         if saved:
             return "ok", f"[抖音] {index:03d} 图文: {saved}/{len(images)} 张 -> {post_dir}"
         return "fail", f"[失败] {index:03d} 图文图片全部下载失败: {detail['title']}"
@@ -616,6 +632,7 @@ def douyin_download_item(
             name=name,
             audio_only=audio_only,
             audio_format=audio_format,
+            container=video_format,
         ).succeeded:
             return "ok", ""
         log(f"[提示] {index:03d} 该播放地址失败, 尝试备用地址 ...")
@@ -690,12 +707,14 @@ def douyin_user_videos(
     cookie: str | None = None,
     timeout: float = 30.0,
     limit: int = 0,
+    _meta: dict | None = None,
 ) -> list[dict[str, str]]:
     """尝试列出抖音主页作品, 返回 [{"aweme_id", "title"}]。
 
     limit > 0 时最多返回 limit 条; 0 表示全部。
     抖音主页列表接口需要 _signature / a_bogus 签名, 未带签名时通常返回
     status_code=11110 (shark_fail_1), 此时返回已拿到的部分并给出提示。
+    ``_meta`` 可供调用方读取 ``complete`` / ``reason`` 判断结果是否完整。
     """
     cookies = load_cookie_dict(cookie_file, domains=("douyin", "snssdk", "bytedance"))
     cookies.update(_parse_cookie_string(cookie))
@@ -703,6 +722,13 @@ def douyin_user_videos(
     videos: list[dict[str, str]] = []
     seen: set[str] = set()
     cursor = 0
+
+    def finish(complete: bool, reason: str = "") -> list[dict[str, str]]:
+        if _meta is not None:
+            _meta["complete"] = complete
+            _meta["reason"] = reason
+        return videos
+
     while True:
         params = {
             "sec_uid": sec_uid,
@@ -721,12 +747,12 @@ def douyin_user_videos(
             data = response.json()
         except Exception as exc:  # noqa: BLE001
             log(f"[抖音] 主页列表请求失败: {exc}")
-            return videos
+            return finish(False, "request_error")
 
         code = data.get("status_code")
         if code not in (0, None):
             log(f"[抖音] 主页列表接口被限制 (status_code={code}, {data.get('status_msg') or ''})。")
-            return videos
+            return finish(False, f"status_{code}")
 
         items = data.get("aweme_list") or []
         for item in items:
@@ -739,13 +765,15 @@ def douyin_user_videos(
                 "title": (item.get("desc") or f"douyin_{aweme_id}").strip(),
             })
             if limit and len(videos) >= limit:
-                return videos
+                return finish(True, "limit")
 
-        if not items or not data.get("has_more"):
-            return videos
+        if not items:
+            return finish(True, "empty")
+        if not data.get("has_more"):
+            return finish(True, "end")
         next_cursor = data.get("max_cursor") or 0
         if not next_cursor or next_cursor == cursor:
-            return videos
+            return finish(False, "cursor")
         cursor = next_cursor
 
 
@@ -917,16 +945,34 @@ def _wait_debug_target(port: int, timeout: float) -> str:
 
 
 _DOUYIN_SCROLL_JS = """(() => {
-  const list = document.querySelector("[data-e2e='scroll-list']");
-  let el = list;
-  while (el && el !== document.body) {
+  const scrollable = (el) => {
+    if (!el || el === document.body) return false;
     const oy = getComputedStyle(el).overflowY;
-    if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 20) break;
-    el = el.parentElement;
+    return (oy === 'auto' || oy === 'scroll' || oy === 'overlay')
+      && el.scrollHeight > el.clientHeight + 20;
+  };
+  let target = null;
+  const list = document.querySelector("[data-e2e='scroll-list']");
+  for (let el = list; el && el !== document.body; el = el.parentElement) {
+    if (scrollable(el)) { target = el; break; }
   }
-  const target = el || document.scrollingElement || document.documentElement;
+  if (!target) {
+    const doc = document.scrollingElement || document.documentElement;
+    if (doc && doc.scrollHeight > doc.clientHeight + 20) target = doc;
+  }
+  if (!target) {
+    for (const el of document.querySelectorAll('*')) {
+      if (!scrollable(el)) continue;
+      if (!target || el.scrollHeight > target.scrollHeight) target = el;
+    }
+  }
+  if (!target) target = document.scrollingElement || document.documentElement;
+  if (!target) return 0;
   target.scrollTop = target.scrollHeight;
-  window.scrollTo(0, document.documentElement.scrollHeight);
+  if (target === document.scrollingElement || target === document.documentElement) {
+    window.scrollTo(0, target.scrollHeight);
+  }
+  try { target.dispatchEvent(new Event('scroll', {bubbles: true})); } catch (e) {}
   return Math.round(target.scrollTop);
 })()"""
 
@@ -1023,23 +1069,20 @@ def _douyin_user_videos_dom(
 
         html = ""
         previous = -1
-        stable = 0
-        deadline = time.time() + wait
+        started = time.time()
+        idle = max(8.0, min(float(wait), 12.0))
+        deadline = started + max(float(wait), 0.2)
+        hard_deadline = started + max(float(wait) * 20.0, 600.0)
         while time.time() < deadline:
             html = str(cdp.evaluate("document.documentElement.outerHTML") or "")
             count = len(_douyin_links_from_html(html, 0))
             if limit and count >= limit:
                 break
-            if count and count == previous:
-                # 连续多次没有新作品才认为到底; 0 个时继续等首屏渲染
-                stable += 1
-                if stable >= 4:
-                    break
-            elif count != previous:
-                stable = 0
+            if count != previous:
                 previous = count
                 if count:
                     log(f"[抖音] 已识别 {count} 个作品, 继续滚动 ...")
+                    deadline = min(hard_deadline, time.time() + idle)
             cdp.evaluate(_DOUYIN_SCROLL_JS)
             time.sleep(1.2)
     except Exception as exc:  # noqa: BLE001
@@ -1068,14 +1111,8 @@ def _douyin_user_videos_dom(
     return videos
 
 
-def _aweme_items_from_json(text: str) -> list[dict[str, str]]:
-    """从 aweme/post 接口 JSON 里提取作品 ID 与标题 (容错)。"""
-    if not text:
-        return []
-    try:
-        data = json.loads(text)
-    except (TypeError, ValueError):
-        return []
+def _aweme_items_from_data(data: object) -> list[dict[str, str]]:
+    """从已解析的 aweme/post JSON 对象里提取作品 ID 与标题 (容错)。"""
     queue: list[object] = [data]
     index = 0
     items: list[dict[str, str]] = []
@@ -1101,6 +1138,37 @@ def _aweme_items_from_json(text: str) -> list[dict[str, str]]:
                 }
             )
     return items
+
+
+def _aweme_items_from_json(text: str) -> list[dict[str, str]]:
+    """从 aweme/post 接口 JSON 里提取作品 ID 与标题 (容错)。"""
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return []
+    return _aweme_items_from_data(data)
+
+
+def _aweme_has_more(data: object) -> bool | None:
+    """读取接口 JSON 中的 has_more 标记; 未出现时返回 None。"""
+    queue: list[object] = [data]
+    index = 0
+    while index < len(queue):
+        node = queue[index]
+        index += 1
+        if isinstance(node, list):
+            queue.extend(node)
+            continue
+        if not isinstance(node, dict):
+            continue
+        if "has_more" in node:
+            return bool(node.get("has_more"))
+        queue.extend(
+            value for value in node.values() if isinstance(value, (dict, list))
+        )
+    return None
 
 
 _BROWSER_DROP_PREFIXES = (
@@ -1159,7 +1227,10 @@ def _douyin_user_videos_capture(
     """用无头浏览器拦截 /aweme/post 接口, 直接从 JSON 收集作品。"""
     found: dict[str, dict[str, str]] = {}
     seen_requests: set[str] = set()
-    deadline = time.time() + max(10.0, wait)
+    started = time.time()
+    idle = max(8.0, min(float(wait), 12.0))
+    deadline = started + max(10.0, float(wait))
+    hard_deadline = started + max(float(wait) * 20.0, 600.0)
     with browser_cls(
         headless=headless,
         stealth_js=True if stealth_js else None,
@@ -1176,7 +1247,6 @@ def _douyin_user_videos_capture(
             timeout=min(40.0, max(15.0, wait)),
         )
         log("[抖音] 正在拦截主页作品列表接口 (aweme/post) ...")
-        stable = 0
         blocked = ""
         blocked_rounds = 0
         while time.time() < deadline:
@@ -1189,18 +1259,30 @@ def _douyin_user_videos_capture(
                 blocked_rounds = 0
             payloads = page.capture("/aweme/post", json_only=True, seen=seen_requests)
             before = len(found)
+            page_has_more: bool | None = None
             for entry in payloads:
-                for item in _aweme_items_from_json(entry.get("text") or ""):
+                data = entry.get("json")
+                if data is None:
+                    text = entry.get("text") or ""
+                    try:
+                        data = json.loads(text) if text else None
+                    except (TypeError, ValueError):
+                        data = None
+                items = _aweme_items_from_data(data) if data is not None else []
+                for item in items:
                     found.setdefault(item["aweme_id"], item)
+                flag = _aweme_has_more(data)
+                if flag is False:
+                    page_has_more = False
+                elif flag is True and page_has_more is None:
+                    page_has_more = True
+            if len(found) > before:
+                deadline = min(hard_deadline, time.time() + idle)
+                log(f"[抖音] 接口已返回 {len(found)} 个作品, 继续滚动 ...")
             if limit and len(found) >= limit:
                 break
-            if len(found) == before:
-                stable += 1
-                if stable >= 4 and found:
-                    break
-            else:
-                stable = 0
-                log(f"[抖音] 接口已返回 {len(found)} 个作品, 继续滚动 ...")
+            if page_has_more is False:
+                break
             page.scroll(1, delay=1.0)
             time.sleep(0.4)
 
@@ -1208,10 +1290,20 @@ def _douyin_user_videos_capture(
             log(f"[抖音] 主页可能要求安全验证 ({blocked})。")
             log("       建议加 --browser-visible 手动完成验证 (会自动保存在 --browser-profile 目录), 或稍后重试/更换 IP。")
 
-        if not found:
-            log("[抖音] 接口没有返回作品, 尝试从 DOM 解析 ...")
-            for item in _douyin_links_from_html(page.html(), limit):
-                found.setdefault(item["aweme_id"], item)
+        try:
+            dom_html = page.html()
+        except Exception:  # noqa: BLE001
+            dom_html = ""
+        dom_items = _douyin_links_from_html(dom_html, 0)
+        if not found and not dom_items:
+            log("[抖音] 接口没有返回作品, DOM 也没有解析到作品链接。")
+        added_dom = 0
+        for item in dom_items:
+            if item["aweme_id"] not in found:
+                found[item["aweme_id"]] = item
+                added_dom += 1
+        if added_dom:
+            log(f"[抖音] DOM 补充识别 {added_dom} 个作品 (共 {len(found)} 个)。")
 
     videos = list(found.values())
     if limit:

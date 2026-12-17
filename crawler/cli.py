@@ -175,6 +175,9 @@ def cmd_auto(args: argparse.Namespace) -> None:
     opts = DownloadOptions.from_args(args)
     session = opts.session()
     out_dir = opts.out_dir
+    image_format = getattr(args, "image_format", None)
+    video_format = (getattr(args, "video_format", "mp4") or "mp4").strip().lower().lstrip(".")
+    douyin_image_format = image_format or "jpg"
 
     for raw in args.urls:
         # 支持直接粘贴抖音分享口令: 自动取出其中的短链
@@ -265,6 +268,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 has_cookie = bool(url_opts.cookie_file or url_opts.cookie)
                 log(f"       [抖音] 主页批量下载 (数量: {'全部' if not limit else limit})")
                 videos = []
+                api_meta: dict = {}
                 if has_cookie:
                     videos = douyin_user_videos(
                         sec_uid,
@@ -273,8 +277,35 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         cookie=url_opts.cookie,
                         timeout=args.timeout,
                         limit=limit,
+                        _meta=api_meta,
                     )
-                if not videos:
+                partial = bool(
+                    has_cookie
+                    and videos
+                    and api_meta.get("complete") is False
+                    and (not limit or len(videos) < limit)
+                )
+                if partial:
+                    log("[抖音] 接口返回的作品不完整, 改用无头 Edge 补充 ...")
+                    extra = douyin_user_videos_headless(
+                        sec_uid,
+                        limit=limit,
+                        cookie_file=url_opts.cookie_file,
+                        cookie=url_opts.cookie,
+                        stealth_js=getattr(args, "stealth_js", False),
+                        headless=not getattr(args, "browser_visible", False),
+                        profile_dir=getattr(args, "browser_profile", None),
+                        fingerprint=getattr(args, "fingerprint", "auto"),
+                    )
+                    seen_ids = {item["aweme_id"] for item in videos}
+                    for item in extra:
+                        if item["aweme_id"] in seen_ids:
+                            continue
+                        seen_ids.add(item["aweme_id"])
+                        videos.append(item)
+                        if limit and len(videos) >= limit:
+                            break
+                elif not videos:
                     if has_cookie:
                         log("[抖音] 接口被限制, 改用无头 Edge 渲染主页 ...")
                     else:
@@ -311,6 +342,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     videos_only=args.videos_only,
                     audio_only=args.audio_only,
                     audio_format=args.audio_format,
+                    image_format=douyin_image_format,
+                    video_format=video_format,
                 )
                 log(f"[抖音] 主页下载完成: 成功 {done}/{len(videos)}"
                     + (f", 跳过 {skipped} 个图文" if skipped else ""))
@@ -423,7 +456,9 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 image_opts = replace(
                     url_opts, headers={**url_opts.headers, "Referer": "https://www.douyin.com/"}
                 )
-                saved = douyin_save_images(images, post_dir, image_opts)
+                saved = douyin_save_images(
+                    images, post_dir, image_opts, image_format=douyin_image_format
+                )
                 log(f"[抖音] 图文下载完成: {saved}/{len(images)} -> {post_dir}")
                 continue
             log("       策略: 抖音分享页解析 (play 接口)")
@@ -442,6 +477,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     name=name,
                     audio_only=args.audio_only,
                     audio_format=args.audio_format,
+                    container=video_format,
                 ):
                     break
                 log("[提示] 该播放地址失败, 尝试备用地址 ...")
@@ -456,6 +492,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     "images",
                     [info["final_url"]],
                     replace(url_opts, workers=1),
+                    convert_format=image_format,
                 )
             elif kind in ("video", "stream"):
                 if args.images_only:
@@ -473,6 +510,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     audio_only=args.audio_only,
                     audio_format=args.audio_format,
                     aac_adtstoasc=is_stream,
+                    container=video_format,
                 )
             elif kind == "page":
                 if iqiyi_site:
@@ -483,6 +521,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         name=args.name,
                         audio_only=args.audio_only,
                         audio_format=args.audio_format,
+                        container=video_format,
                     )
                 elif recipe_site:
                     video_download_urls(
@@ -492,6 +531,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         name=args.name,
                         audio_only=args.audio_only,
                         audio_format=args.audio_format,
+                        container=video_format,
                     )
                 elif method == "yt-dlp" and not args.images_only and ensure_ytdlp():
                     video_download_urls(
@@ -501,6 +541,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         name=args.name,
                         audio_only=args.audio_only,
                         audio_format=args.audio_format,
+                        container=video_format,
                     )
                 else:
                     scrape_page_media(info["final_url"], session, url_opts, args)
@@ -801,6 +842,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--name", help="视频/音乐输出文件名 (不含扩展名)")
     p_auto.add_argument("--audio-only", action="store_true", help="只下载音频")
     p_auto.add_argument("--audio-format", choices=["mp3", "m4a", "wav", "flac"], default="mp3", help="音频格式")
+    p_auto.add_argument(
+        "--image-format",
+        choices=["jpg", "jpeg", "png", "webp", "bmp"],
+        default=None,
+        help="图片输出格式 (抖音默认 jpg; 其他来源留空保留原格式)",
+    )
+    p_auto.add_argument(
+        "--video-format",
+        choices=["mp4", "mkv", "mov", "webm", "avi", "flv", "ts"],
+        default="mp4",
+        help="视频输出格式 (抖音默认 mp4, 其他来源也按此转换, 默认 mp4)",
+    )
     p_auto.add_argument("--audio-quality", default="0", help="音乐质量: 0 最好, 或 320K/192K (默认 0)")
     p_auto.add_argument("--playlist", action="store_true", help="音乐站点下载整个播放列表/专辑")
     p_auto.add_argument(
@@ -853,6 +906,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_img.add_argument("-n", "--workers", type=int, default=12, help="并发数 (默认 12)")
     p_img.add_argument("--ext", default="jpg,jpeg,png,gif,webp,bmp", help="保留的扩展名, 逗号分隔")
     p_img.add_argument("--min-kb", type=int, default=0, help="跳过小于该大小(KB)的图片")
+    p_img.add_argument(
+        "--image-format",
+        choices=["jpg", "jpeg", "png", "webp", "bmp"],
+        default=None,
+        help="把下载的图片统一转换为指定格式 (留空保留原格式)",
+    )
     p_img.set_defaults(func=cmd_images)
 
     # video
@@ -868,7 +927,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_vd.add_argument("--cookies-from-browser", help="yt-dlp 从浏览器读取 Cookie, 如 chrome / edge / firefox")
     p_vd.add_argument("--cookies-file", dest="cookie_file", help="Cookie 文件: Netscape cookies.txt 或浏览器扩展导出的 JSON (自动转换)")
     p_vd.add_argument("--format", help="yt-dlp 的格式选择, 如 bestvideo+bestaudio/best")
-    p_vd.add_argument("--container", default="mp4", help="ffmpeg 输出容器 (默认 mp4)")
+    p_vd.add_argument(
+        "--container", "--video-format", dest="container", default="mp4",
+        help="输出视频格式/容器 (默认 mp4)",
+    )
     p_vd.add_argument("--audio-only", action="store_true", help="只下载音频")
     p_vd.add_argument("--audio-format", choices=["mp3", "m4a", "wav", "flac"], default="mp3", help="音频格式")
     p_vd.add_argument("--codec", default="copy", help="视频编码: copy 或 libx264 等 (默认 copy)")

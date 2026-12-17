@@ -236,7 +236,7 @@ class _WebSocket:
 class _Cdp:
     """CDP 客户端: 后台线程读消息, 区分命令响应和事件。"""
 
-    def __init__(self, ws_url: str, timeout: float = 20.0, max_events: int = 5000):
+    def __init__(self, ws_url: str, timeout: float = 20.0, max_events: int = 50000):
         self.ws = _WebSocket(ws_url, timeout=timeout)
         self._next_id = 0
         self._lock = threading.Lock()
@@ -353,16 +353,34 @@ def _free_port() -> int:
 
 
 _SCROLL_JS = """(() => {
-  const candidates = [document.querySelector("[data-e2e='scroll-list']"),
-                      document.scrollingElement, document.documentElement];
+  const scrollable = (el) => {
+    if (!el || el === document.body) return false;
+    const oy = getComputedStyle(el).overflowY;
+    return (oy === 'auto' || oy === 'scroll' || oy === 'overlay')
+      && el.scrollHeight > el.clientHeight + 20;
+  };
   let target = null;
-  for (const el of candidates) {
-    if (!el) continue;
-    target = el; break;
+  const list = document.querySelector("[data-e2e='scroll-list']");
+  for (let el = list; el && el !== document.body; el = el.parentElement) {
+    if (scrollable(el)) { target = el; break; }
   }
+  if (!target) {
+    const doc = document.scrollingElement || document.documentElement;
+    if (doc && doc.scrollHeight > doc.clientHeight + 20) target = doc;
+  }
+  if (!target) {
+    for (const el of document.querySelectorAll('*')) {
+      if (!scrollable(el)) continue;
+      if (!target || el.scrollHeight > target.scrollHeight) target = el;
+    }
+  }
+  if (!target) target = document.scrollingElement || document.documentElement;
   if (!target) return 0;
   target.scrollTop = target.scrollHeight;
-  window.scrollTo(0, document.documentElement.scrollHeight);
+  if (target === document.scrollingElement || target === document.documentElement) {
+    window.scrollTo(0, target.scrollHeight);
+  }
+  try { target.dispatchEvent(new Event('scroll', {bubbles: true})); } catch (e) {}
   return Math.round(target.scrollTop);
 })()"""
 
@@ -808,18 +826,26 @@ class Browser:
         """
         captured: list[dict[str, Any]] = []
         done: set[str] = seen if seen is not None else set()
+        skip_mimes = ("html", "javascript", "ecmascript", "css", "image/", "video/", "audio/", "font/", "wasm")
         for item in self.responses(pattern):
             request_id = item["request_id"]
             if not request_id or request_id in done:
                 continue
-            done.add(request_id)
             if item["status"] and int(item["status"]) >= 400:
+                done.add(request_id)
                 continue
-            if json_only and "json" not in item["mime"].lower():
-                continue
+            mime = str(item.get("mime") or "").lower()
+            if json_only:
+                if any(token in mime for token in skip_mimes):
+                    done.add(request_id)
+                    continue
+                if mime and "json" not in mime and "text/plain" not in mime and "octet-stream" not in mime:
+                    done.add(request_id)
+                    continue
             try:
                 raw = self.body(request_id)
             except BrowserError:
+                # 响应体暂时还取不到 (如页面尚未加载完成), 保留 requestId 下次重试
                 continue
             entry = dict(item)
             entry["body"] = raw
@@ -828,7 +854,9 @@ class Browser:
                 try:
                     entry["json"] = json.loads(entry["text"])
                 except ValueError:
-                    entry["json"] = None
+                    done.add(request_id)
+                    continue
+            done.add(request_id)
             captured.append(entry)
             if limit and len(captured) >= limit:
                 break

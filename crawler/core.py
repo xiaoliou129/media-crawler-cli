@@ -69,6 +69,7 @@ _REQUIRED = {
     "bs4": "beautifulsoup4",
     "tqdm": "tqdm",
     "urllib3": "urllib3",
+    "PIL": "pillow",
 }
 
 
@@ -108,7 +109,7 @@ def _bundle_dir() -> Path:
 APP_DIR = _app_dir()
 BUNDLE_DIR = _bundle_dir()
 CONFIG_FILE = APP_DIR / "crawler_tool_config.json"
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 DEFAULT_CONFIG = {"ffmpeg": "", "ffprobe": "", "ffplay": ""}
 DEBUG = False
 

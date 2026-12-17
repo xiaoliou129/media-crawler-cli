@@ -39,6 +39,7 @@ import crawler.scanner as scanner_mod  # noqa: E402
 import crawler.stealth as stealth_mod  # noqa: E402
 import crawler.wasm as wasm_mod  # noqa: E402
 import crawler.web as web_mod  # noqa: E402
+from stealth import browser as browser_mod  # noqa: E402
 
 # 测试默认不启用 stealth, 避免意外联网; 相关用例会显式 patch。
 os.environ.setdefault("CRAWLER_STEALTH", "off")
@@ -295,6 +296,47 @@ class TestDownloadImageList(unittest.TestCase):
         res = self._download([url])
         self.assertEqual((res.succeeded, res.failed), (0, 1))
 
+    def test_convert_formats_default_jpg_and_custom(self):
+        from PIL import Image
+
+        png = self.src / "rgba.png"
+        Image.new("RGBA", (4, 4), (255, 0, 0, 128)).save(png)
+        webp = self.src / "pic.webp"
+        Image.new("RGB", (4, 4), (0, 128, 255)).save(webp, format="WEBP")
+        opts = ct.DownloadOptions(out_dir=self.root / "conv")
+        with mock.patch.object(img_mod, "tqdm", DummyBar), mock.patch.object(img_mod, "log"):
+            res = ct.download_image_list(
+                [png.as_uri(), webp.as_uri()],
+                opts,
+                names=["001.png", "002.webp"],
+                convert_format="jpg",
+            )
+        self.assertEqual((res.succeeded, res.failed), (2, 0))
+        out = self.root / "conv"
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["001.jpg", "002.jpg"])
+        for path in out.iterdir():
+            with Image.open(path) as img:
+                self.assertEqual(img.format, "JPEG")
+                self.assertEqual(img.mode, "RGB")
+
+        jpg = self.src / "real.jpg"
+        Image.new("RGB", (4, 4), (10, 20, 30)).save(jpg, format="JPEG")
+        opts_png = ct.DownloadOptions(out_dir=self.root / "conv_png")
+        with mock.patch.object(img_mod, "tqdm", DummyBar), mock.patch.object(img_mod, "log"):
+            res = ct.download_image_list(
+                [jpg.as_uri()],
+                opts_png,
+                convert_format="png",
+            )
+        self.assertTrue(res.succeeded)
+        png_out = list((self.root / "conv_png").iterdir())[0]
+        self.assertEqual(png_out.suffix, ".png")
+        with Image.open(png_out) as img:
+            self.assertEqual(img.format, "PNG")
+
+        with self.assertRaises(ValueError):
+            ct.download_image_list([], opts, convert_format="tiff")
+
 
 # ============================ 图片: cmd_images 本地 HTML ============================
 class TestCmdImagesLocalHtml(unittest.TestCase):
@@ -325,6 +367,59 @@ class TestCmdImagesLocalHtml(unittest.TestCase):
             self.assertTrue(all(u.startswith("file://") for u in captured["urls"]))
             self.assertTrue(any(u.endswith("/img/a.jpg") for u in captured["urls"]))
             self.assertTrue(any(u.endswith("/b.png") for u in captured["urls"]))
+
+    def test_format_flags_parse_and_propagate(self):
+        parser = ct.build_parser()
+        auto = parser.parse_args(
+            ["auto", "https://x/v", "--image-format", "png", "--video-format", "webm"]
+        )
+        self.assertEqual(auto.image_format, "png")
+        self.assertEqual(auto.video_format, "webm")
+        img = parser.parse_args(["images", "https://x", "--image-format", "webp"])
+        self.assertEqual(img.image_format, "webp")
+        vd = parser.parse_args(["video", "download", "https://x", "--video-format", "mkv"])
+        self.assertEqual(vd.container, "mkv")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            video_args = parser.parse_args([
+                "auto", "https://example.com/v.mp4",
+                "--video-format", "webm", "-o", tmp,
+            ])
+            info = {
+                "kind": "video", "final_url": "https://example.com/v.mp4",
+                "size": 100, "content_type": "video/mp4", "filename": "v.mp4",
+            }
+            seen = {}
+
+            def fake_video(urls, opts, **kwargs):
+                seen.update(kwargs)
+                return ct.DownloadResult(True, 1, 0)
+
+            with mock.patch.object(cli_mod, "analyze_url", return_value=info), \
+                    mock.patch.object(cli_mod, "video_download_urls", fake_video), \
+                    mock.patch.object(core_mod, "log", lambda msg: None):
+                ct.cmd_auto(video_args)
+            self.assertEqual(seen["container"], "webm")
+
+            image_args = parser.parse_args([
+                "auto", "https://example.com/a.webp",
+                "--image-format", "jpg", "-o", tmp,
+            ])
+            image_info = {
+                "kind": "image", "final_url": "https://example.com/a.webp",
+                "size": 100, "content_type": "image/webp", "filename": "a.webp",
+            }
+            img_seen = {}
+
+            def fake_download(kind, urls, opts, **kwargs):
+                img_seen.update(kwargs)
+                return ct.DownloadResult(True, 1, 0)
+
+            with mock.patch.object(cli_mod, "analyze_url", return_value=image_info), \
+                    mock.patch.object(cli_mod, "download", fake_download), \
+                    mock.patch.object(core_mod, "log", lambda msg: None):
+                ct.cmd_auto(image_args)
+            self.assertEqual(img_seen["convert_format"], "jpg")
 
     def test_txt_list_relative_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -388,6 +483,37 @@ class TestVideoDownloadUrls(unittest.TestCase):
         self.assertIn("-vn", cmd)
         self.assertIn("libmp3lame", cmd)
         self.assertTrue(cmd[-1].endswith("a.mp3"))
+
+    def test_ffmpeg_default_mp4_copy_and_custom_containers(self):
+        self._run(["https://x/a.mp4"], [0], method="ffmpeg")
+        cmd = self.cmds[0]
+        self.assertEqual(cmd[cmd.index("-c") + 1], "copy")
+        self.assertIn("-movflags", cmd)
+        self.assertTrue(cmd[-1].endswith("a.mp4"))
+
+        self._run(["https://x/a.mp4"], [0], method="ffmpeg", container="webm")
+        cmd = self.cmds[1]
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "libvpx-vp9")
+        self.assertIn("libopus", cmd)
+        self.assertNotIn("-movflags", cmd)
+        self.assertNotIn("copy", cmd)
+        self.assertTrue(cmd[-1].endswith("a.webm"))
+
+        self._run(["https://x/a.mp4"], [0], method="ffmpeg", container="mkv")
+        cmd = self.cmds[2]
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "libx264")
+        self.assertNotIn("-movflags", cmd)
+        self.assertTrue(cmd[-1].endswith("a.mkv"))
+
+    def test_ytdlp_custom_container_options(self):
+        self._run(["https://x/v"], [0], method="yt-dlp", container="mkv")
+        cmd = self.cmds[0]
+        self.assertEqual(cmd[cmd.index("--merge-output-format") + 1], "mkv")
+        self.assertEqual(cmd[cmd.index("--remux-video") + 1], "mkv")
+        self._run(["https://x/v"], [0], method="yt-dlp", container="webm")
+        cmd = self.cmds[1]
+        self.assertEqual(cmd[cmd.index("--merge-output-format") + 1], "webm")
+        self.assertEqual(cmd[cmd.index("--recode-video") + 1], "webm")
 
     def test_ffmpeg_dns_failure_falls_back_to_http(self):
         tmp_media = self.out / "part.bin"
@@ -2068,8 +2194,39 @@ class TestDouyinProfile(unittest.TestCase):
 
     def test_signature_blocked_returns_empty(self):
         session = _SeqSession([{"status_code": 11110, "status_msg": "shark_fail_1"}])
+        meta = {}
         with mock.patch.object(core_mod, "log", lambda msg: None):
-            self.assertEqual(ct.douyin_user_videos(self.SEC, session), [])
+            self.assertEqual(ct.douyin_user_videos(self.SEC, session, _meta=meta), [])
+        self.assertFalse(meta["complete"])
+        self.assertIn("status", meta["reason"])
+
+    def test_partial_api_marks_incomplete(self):
+        page = {
+            "status_code": 0,
+            "has_more": 1,
+            "max_cursor": 100,
+            "aweme_list": [{"aweme_id": "111111", "desc": "a"}],
+        }
+        meta = {}
+        session = _SeqSession([page, {"status_code": 11110, "status_msg": "shark_fail_1"}])
+        with mock.patch.object(core_mod, "log", lambda msg: None):
+            videos = ct.douyin_user_videos(self.SEC, session, _meta=meta)
+        self.assertEqual([v["aweme_id"] for v in videos], ["111111"])
+        self.assertFalse(meta["complete"])
+
+    def test_duplicate_cursor_marks_incomplete(self):
+        page = {
+            "status_code": 0,
+            "has_more": 1,
+            "max_cursor": 100,
+            "aweme_list": [{"aweme_id": "111111", "desc": "a"}],
+        }
+        meta = {}
+        session = _SeqSession([page, page])
+        with mock.patch.object(core_mod, "log", lambda msg: None):
+            videos = ct.douyin_user_videos(self.SEC, session, _meta=meta)
+        self.assertEqual(len(videos), 1)
+        self.assertFalse(meta["complete"])
 
     def test_request_error_returns_empty(self):
         session = _SeqSession([RuntimeError("boom")])
@@ -2113,9 +2270,10 @@ class TestDouyinProfile(unittest.TestCase):
     def test_save_images_uses_ordered_names(self):
         calls = {}
 
-        def fake_download(urls, opts, names=None):
+        def fake_download(urls, opts, names=None, *, convert_format=None):
             calls["urls"] = list(urls)
             calls["names"] = names
+            calls["convert_format"] = convert_format
             return ct.DownloadResult(True, len(urls), 0)
 
         with mock.patch.object(dy_mod, "download_image_list", fake_download):
@@ -2124,8 +2282,19 @@ class TestDouyinProfile(unittest.TestCase):
                 Path("out"),
                 ct.DownloadOptions(out_dir=Path("out")),
             )
-        self.assertEqual(saved, 3)
-        self.assertEqual(calls["names"], ["001.webp", "002.png", "003.jpg"])
+            self.assertEqual(saved, 3)
+            self.assertEqual(calls["names"], ["001.jpg", "002.jpg", "003.jpg"])
+            self.assertEqual(calls["convert_format"], "jpg")
+
+            saved = ct.douyin_save_images(
+                ["https://p/1.webp", "https://p/2.png"],
+                Path("out"),
+                ct.DownloadOptions(out_dir=Path("out")),
+                image_format="png",
+            )
+        self.assertEqual(saved, 2)
+        self.assertEqual(calls["names"], ["001.png", "002.png"])
+        self.assertEqual(calls["convert_format"], "png")
 
     def test_batch_parallel_when_more_than_threshold(self):
         videos = [{"aweme_id": str(100000 + i), "title": f"v{i}"} for i in range(10)]
@@ -2185,14 +2354,21 @@ class TestDouyinProfile(unittest.TestCase):
 
         calls = {}
 
-        def fake_save(images, out_dir, opts):
+        def fake_save(images, out_dir, opts, **kwargs):
             calls["out"] = out_dir
+            calls["save_kwargs"] = kwargs
             return 1
+
+        video_calls = []
+
+        def fake_video(urls, opts, **kwargs):
+            video_calls.append(kwargs)
+            return result
 
         result = mock.Mock(ok=True, succeeded=1)
         with mock.patch.object(dy_mod, "douyin_extract", fake_extract), \
                 mock.patch.object(dy_mod, "douyin_save_images", fake_save), \
-                mock.patch.object(dy_mod, "video_download_urls", lambda *a, **kw: result), \
+                mock.patch.object(dy_mod, "video_download_urls", fake_video), \
                 mock.patch.object(core_mod, "log", lambda msg: None):
             status, message = ct.douyin_download_item(
                 1, 2, {"aweme_id": "111111", "title": "t"},
@@ -2200,12 +2376,25 @@ class TestDouyinProfile(unittest.TestCase):
             )
             self.assertEqual(status, "ok")
             self.assertIn("图文: 1/1", message)
+            self.assertEqual(calls["save_kwargs"]["image_format"], "jpg")
 
             status, message = ct.douyin_download_item(
                 2, 2, {"aweme_id": "222222", "title": "t"},
                 mock.Mock(), ct.DownloadOptions(),
             )
             self.assertEqual(status, "ok")
+            self.assertEqual(video_calls[-1]["container"], "mp4")
+
+            ct.douyin_download_item(
+                1, 2, {"aweme_id": "111111", "title": "t"},
+                mock.Mock(), ct.DownloadOptions(), image_format="png",
+            )
+            self.assertEqual(calls["save_kwargs"]["image_format"], "png")
+            ct.douyin_download_item(
+                2, 2, {"aweme_id": "222222", "title": "t"},
+                mock.Mock(), ct.DownloadOptions(), video_format="webm",
+            )
+            self.assertEqual(video_calls[-1]["container"], "webm")
 
             status, message = ct.douyin_download_item(
                 1, 2, {"aweme_id": "111111", "title": "t"},
@@ -2729,6 +2918,141 @@ class TestHeadlessCapture(unittest.TestCase):
                 mock.patch.object(core_mod, "log", lambda msg: None):
             videos = ct.douyin_user_videos_headless("SEC")
         self.assertEqual(videos, [{"aweme_id": "1", "title": "t"}])
+
+    def test_capture_has_more_stops_and_merges_dom(self):
+        class Page(self.FakePage):
+            def __init__(self):
+                super().__init__(
+                    [
+                        [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "has_more": 1,
+                                        "aweme_list": [
+                                            {"aweme_id": "7715036932287237414", "desc": "a"}
+                                        ],
+                                    }
+                                )
+                            }
+                        ],
+                        [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "has_more": 0,
+                                        "aweme_list": [
+                                            {"aweme_id": "7715036932287237415", "desc": "b"}
+                                        ],
+                                    }
+                                )
+                            }
+                        ],
+                    ]
+                )
+
+            def html(self):
+                return '<a href="/video/7715036932287237416">c</a>'
+
+        page = Page()
+        with mock.patch.object(stealth_mod, "normalize_mode", lambda mode: "auto"), \
+                mock.patch.object(stealth_mod, "browser_class", lambda: (lambda **kw: page)), \
+                mock.patch.object(core_mod, "log", lambda msg: None), \
+                mock.patch.object(ct.time, "sleep", lambda *a, **kw: None):
+            videos = ct.douyin_user_videos_headless("SEC")
+        self.assertEqual(
+            [v["aweme_id"] for v in videos],
+            ["7715036932287237414", "7715036932287237415", "7715036932287237416"],
+        )
+        self.assertEqual(page.scrolls, 1)
+
+    def test_aweme_has_more_helper(self):
+        self.assertIs(dy_mod._aweme_has_more({"has_more": 0}), False)
+        self.assertIs(dy_mod._aweme_has_more({"data": {"has_more": 1}}), True)
+        self.assertIsNone(dy_mod._aweme_has_more({"data": {}}))
+
+    def test_browser_capture_retries_body_and_accepts_text_plain_json(self):
+        page = object.__new__(browser_mod.Browser)
+        page.responses = lambda pattern="", method="Network.responseReceived": [
+            {"request_id": "r1", "url": "https://x/aweme/post", "status": 200, "mime": "text/plain", "type": "XHR"},
+            {"request_id": "r2", "url": "https://x/page", "status": 200, "mime": "text/html", "type": "Document"},
+            {"request_id": "r3", "url": "https://x/bad", "status": 200, "mime": "application/json", "type": "XHR"},
+        ]
+        attempts = {"r1": 0}
+
+        def fake_body(request_id):
+            if request_id == "r1":
+                attempts["r1"] += 1
+                if attempts["r1"] == 1:
+                    raise browser_mod.BrowserError("not ready")
+                return b'{"has_more": 0, "aweme_list": []}'
+            if request_id == "r3":
+                return b"not json"
+            return b"<html></html>"
+
+        page.body = fake_body
+        seen = set()
+        first = page.capture("/aweme/post", json_only=True, seen=seen)
+        self.assertEqual(first, [])
+        self.assertNotIn("r1", seen)
+        self.assertIn("r2", seen)
+        second = page.capture("/aweme/post", json_only=True, seen=seen)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0]["json"]["has_more"], 0)
+        self.assertIn("r1", seen)
+        self.assertEqual(attempts["r1"], 2)
+
+        page.responses = lambda pattern="", method="Network.responseReceived": [
+            {"request_id": "r3", "url": "https://x/bad", "status": 200, "mime": "application/json", "type": "XHR"},
+            {"request_id": "r4", "url": "https://x/bad2", "status": 200, "mime": "application/json", "type": "XHR"},
+        ]
+        page.body = lambda request_id: b"not json"
+        seen2 = set()
+        self.assertEqual(page.capture("", json_only=True, seen=seen2), [])
+        self.assertIn("r3", seen2)
+        self.assertIn("r4", seen2)
+
+    def test_scroll_js_selects_actual_scrollable_target(self):
+        for script in (browser_mod._SCROLL_JS, dy_mod._DOUYIN_SCROLL_JS):
+            self.assertIn("scrollable", script)
+            self.assertIn("overflowY", script)
+            self.assertIn("scrollHeight > el.clientHeight", script)
+            self.assertNotIn("el || document.scrollingElement", script)
+
+    def test_auto_supplements_partial_douyin_api_with_headless(self):
+        url = "https://www.douyin.com/user/SEC123"
+        captured = {}
+
+        def fake_api(sec_uid, session, **kwargs):
+            kwargs["_meta"]["complete"] = False
+            kwargs["_meta"]["reason"] = "status_11110"
+            return [{"aweme_id": "111111", "title": "a"}]
+
+        def fake_headless(sec_uid, **kwargs):
+            captured["headless_called"] = True
+            return [
+                {"aweme_id": "111111", "title": "a"},
+                {"aweme_id": "222222", "title": "b"},
+            ]
+
+        args = cli_mod.build_parser().parse_args(
+            ["auto", url, "--cookie", "c=1", "--dry-run"]
+        )
+        info = {
+            "kind": "page",
+            "final_url": url,
+            "size": 0,
+            "content_type": "text/html",
+            "filename": "user.html",
+        }
+        logs = []
+        with mock.patch.object(cli_mod, "analyze_url", return_value=info), \
+                mock.patch.object(cli_mod, "douyin_user_videos", fake_api), \
+                mock.patch.object(cli_mod, "douyin_user_videos_headless", fake_headless), \
+                mock.patch.object(core_mod, "log", lambda msg: logs.append(msg)):
+            cli_mod.cmd_auto(args)
+        self.assertTrue(captured.get("headless_called"))
+        self.assertTrue(any("共 2 个作品" in line for line in logs))
 
 
 class TestStealthBridge(unittest.TestCase):
