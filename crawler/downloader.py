@@ -218,17 +218,25 @@ def _chunk_len(index: int, chunk_size: int, total: int) -> int:
     return min(chunk_size, total - index * chunk_size)
 
 
+def _validator_matches(state: dict, info: dict, key: str) -> bool:
+    """校验器只有双方都有值时才能比较; 单侧缺失说明无法确认是同一份内容。"""
+    old = state.get(key)
+    new = info.get(key)
+    if old and new:
+        return old == new
+    return not old and not new
+
+
 def _state_matches(state: dict, url: str, info: dict) -> bool:
     if state.get("url") != url:
         return False
     total = int(info.get("total") or 0)
     if total and int(state.get("total") or 0) != total:
         return False
-    etag = info.get("etag")
-    if etag and state.get("etag") and etag != state.get("etag"):
+    # 服务器不再返回 ETag/Last-Modified 时无法校验内容是否已变, 宁可重下
+    if not _validator_matches(state, info, "etag"):
         return False
-    last_modified = info.get("last_modified")
-    if last_modified and state.get("last_modified") and last_modified != state.get("last_modified"):
+    if not _validator_matches(state, info, "last_modified"):
         return False
     return True
 
@@ -278,6 +286,7 @@ def probe_download(session: requests.Session, url: str, timeout: float) -> dict:
                 allow_redirects=True,
                 timeout=timeout,
             )
+            r.raise_for_status()
             info["etag"] = r.headers.get("ETag")
             info["last_modified"] = r.headers.get("Last-Modified")
             info["total"] = int(r.headers.get("Content-Length", 0) or 0)
@@ -352,6 +361,23 @@ def _finish_state(
         _remove_state(ctx.state_path)
 
 
+def _fail_state(
+    ctx: _DownloadCtx,
+    mode: str,
+    chunk_size: int = 0,
+    done: set[int] | None = None,
+) -> None:
+    """失败收尾: keep_parts 为真时保存状态以便续传, 否则清掉状态和不完整文件。"""
+    if ctx.keep_parts:
+        _save_state(ctx.state_path, _payload(ctx, mode, chunk_size, done))
+        log(f"[提示] 已保留状态文件: {ctx.state_path}")
+        return
+    _remove_state(ctx.state_path)
+    if mode == "multi":
+        # 多线程模式会预分配成完整大小, 没有状态就无法区分缺块, 必须删掉
+        ctx.output.unlink(missing_ok=True)
+
+
 def _download_single(ctx: _DownloadCtx) -> bool:
     start = ctx.output.stat().st_size if ctx.output.exists() else 0
     if ctx.total and start == ctx.total:
@@ -392,12 +418,17 @@ def _download_single(ctx: _DownloadCtx) -> bool:
         with session.get(ctx.url, headers=req_headers, stream=True, timeout=ctx.timeout) as r:
             if start and r.status_code == 416:
                 match = re.search(r"/\s*(\d+)\s*$", r.headers.get("Content-Range", ""))
-                if match and start >= int(match.group(1)):
+                remote_total = int(match.group(1)) if match else 0
+                if remote_total and start == remote_total:
                     bar.close()
                     log(f"[跳过] 文件已完整: {ctx.output}")
                     _finish_state(ctx, "single")
                     return True
-                r.raise_for_status()
+                # 本地文件比服务器上的大, 或拿不到服务端总长: 不能判定已完成, 删掉重下
+                bar.close()
+                log("[续传] 服务器拒绝续传 (416)，本地文件与服务端不一致，重新下载。")
+                ctx.output.unlink(missing_ok=True)
+                return _download_single(ctx)
             r.raise_for_status()
             if start and r.status_code != 206:
                 log("[续传] 服务器忽略 Range，从头下载。")
@@ -420,15 +451,15 @@ def _download_single(ctx: _DownloadCtx) -> bool:
                         bar.update(len(data))
     except Exception as exc:  # noqa: BLE001
         bar.close()
-        _save_state(ctx.state_path, _payload(ctx, "single"))
-        log(f"[错误] 下载失败: {exc} (已保留进度，重跑可续传)")
+        _fail_state(ctx, "single")
+        log(f"[错误] 下载失败: {exc}")
         return False
 
     bar.close()
     size = ctx.output.stat().st_size if ctx.output.exists() else 0
     if ctx.total and size != ctx.total:
-        _save_state(ctx.state_path, _payload(ctx, "single"))
-        log(f"[错误] 下载不完整: {human_size(size)} / {human_size(ctx.total)}，重跑可续传。")
+        _fail_state(ctx, "single")
+        log(f"[错误] 下载不完整: {human_size(size)} / {human_size(ctx.total)}。")
         return False
     _finish_state(ctx, "single")
     log(f"[完成] {ctx.output}  ({human_size(size)})")
@@ -599,20 +630,29 @@ def _download_multi(ctx: _DownloadCtx, state: dict | None) -> bool:
         log("[提示] 服务器中途不再支持 Range，改为单线程重新下载。")
         _remove_state(ctx.state_path)
         ctx.output.unlink(missing_ok=True)
+        ctx.range_ok = False
         return _download_single(ctx)
 
-    save_if_needed(force=True)
     if failed:
-        log(f"[错误] 有 {len(failed)} 个分块下载失败，已保留进度，重跑可续传。")
+        log(
+            f"[错误] 有 {len(failed)} 个分块下载失败"
+            + ("，已保留进度，重跑可续传。" if ctx.keep_parts else "。")
+        )
+        _fail_state(ctx, "multi", chunk_size, done)
         return False
     with done_lock:
         missing_after = [i for i in range(nchunks) if i not in done]
     if missing_after:
-        log(f"[错误] 仍有 {len(missing_after)} 个分块未完成，重跑可续传。")
+        log(
+            f"[错误] 仍有 {len(missing_after)} 个分块未完成"
+            + ("，重跑可续传。" if ctx.keep_parts else "。")
+        )
+        _fail_state(ctx, "multi", chunk_size, done)
         return False
     size = ctx.output.stat().st_size
     if size != ctx.total:
         log(f"[错误] 文件大小不符: {human_size(size)} / {human_size(ctx.total)}")
+        _fail_state(ctx, "multi", chunk_size, done)
         return False
     _finish_state(ctx, "multi", chunk_size, done)
     log(f"[完成] {ctx.output}  ({human_size(size)})")

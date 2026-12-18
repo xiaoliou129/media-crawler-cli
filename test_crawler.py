@@ -177,13 +177,17 @@ class TestHelpers(unittest.TestCase):
 
     def test_state_matches(self):
         state = {"url": "u", "total": 100, "etag": "e1", "last_modified": "m1"}
-        self.assertTrue(ct._state_matches(state, "u", {"total": 100, "etag": "e1"}))
-        self.assertFalse(ct._state_matches(state, "other", {"total": 100}))
+        full = {"total": 100, "etag": "e1", "last_modified": "m1"}
+        self.assertTrue(ct._state_matches(state, "u", full))
+        self.assertFalse(ct._state_matches(state, "other", full))
         self.assertFalse(ct._state_matches(state, "u", {"total": 200}))
-        self.assertFalse(ct._state_matches(state, "u", {"total": 100, "etag": "e2"}))
-        self.assertFalse(ct._state_matches(state, "u", {"last_modified": "m2"}))
-        # 服务器没给 etag/last_modified 时不应误判
-        self.assertTrue(ct._state_matches(state, "u", {}))
+        self.assertFalse(ct._state_matches(state, "u", {**full, "etag": "e2"}))
+        self.assertFalse(ct._state_matches(state, "u", {**full, "last_modified": "m2"}))
+        # 服务器不再返回校验头时无法确认内容是否变化, 必须重下而不是误续传
+        self.assertFalse(ct._state_matches(state, "u", {"total": 100}))
+        self.assertFalse(ct._state_matches(state, "u", {}))
+        # 双方都没有校验头 (探测时就没拿到) 时按 URL/total 判断
+        self.assertTrue(ct._state_matches({"url": "u", "total": 100}, "u", {"total": 100}))
 
 
 # ============================ 站点识别 ============================
@@ -1854,6 +1858,79 @@ class TestProbeDownload(unittest.TestCase):
         self.assertEqual(info["total"], 42)
         self.assertTrue(info["range"])
 
+    def test_head_error_status_not_trusted(self):
+        head = FakeResponse(404, {"Content-Length": "99", "Accept-Ranges": "bytes"})
+        info = ct.probe_download(
+            FakeSession(get_exc=RuntimeError("boom"), head=head), "https://x/f", 5
+        )
+        self.assertEqual(info["total"], 0)
+        self.assertFalse(info["range"])
+
+
+class TestDownloaderResume(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def _ctx(self, total=0, keep_parts=False, content=b"0123456789"):
+        out = self.dir / "f.bin"
+        if content is not None:
+            out.write_bytes(content)
+        return dl_mod._DownloadCtx(
+            url="https://x/f", output=out, total=total, range_ok=True,
+            etag=None, last_modified=None, headers=None, cookie=None,
+            proxy=None, timeout=5.0, retries=0, ua=None, parts=1,
+            keep_parts=keep_parts, limiter=dl_mod.RateLimiter(0),
+            state_path=Path(str(out) + dl_mod._STATE_SUFFIX),
+        )
+
+    def _run_single(self, ctx, responses):
+        class SeqSession:
+            def get(self, url, **kw):
+                return responses.pop(0)
+
+        with mock.patch.object(dl_mod, "make_session", lambda *a, **k: SeqSession()), \
+                mock.patch.object(dl_mod, "tqdm", lambda *a, **k: DummyBar()), \
+                mock.patch.object(core_mod, "log", lambda m: None):
+            return dl_mod._download_single(ctx)
+
+    def test_fail_state_removes_state_without_keep_parts(self):
+        ctx = self._ctx()
+        dl_mod._save_state(ctx.state_path, {"url": "x"})
+        dl_mod._fail_state(ctx, "single")
+        self.assertFalse(ctx.state_path.exists())
+        # 单线程残片保留, 下次可按文件大小续传
+        self.assertTrue(ctx.output.exists())
+
+    def test_fail_state_keeps_state_with_keep_parts(self):
+        ctx = self._ctx(keep_parts=True)
+        dl_mod._fail_state(ctx, "single")
+        self.assertTrue(ctx.state_path.exists())
+
+    def test_fail_state_multi_drops_preallocated_file(self):
+        ctx = self._ctx(total=10, content=b"\0" * 10)
+        dl_mod._save_state(ctx.state_path, {"url": "x"})
+        dl_mod._fail_state(ctx, "multi", 10, {0})
+        self.assertFalse(ctx.state_path.exists())
+        # 预分配文件大小等于总长, 没有状态会被误判为已完成, 必须删除
+        self.assertFalse(ctx.output.exists())
+
+    def test_single_416_larger_local_restarts(self):
+        ctx = self._ctx(total=0, content=b"x" * 100)
+        ok = self._run_single(ctx, [
+            FakeResponse(416, {"Content-Range": "bytes */50"}),
+            FakeResponse(200, {}, text="abc"),
+        ])
+        self.assertTrue(ok)
+        self.assertEqual(ctx.output.read_bytes(), b"abc")
+
+    def test_single_416_equal_size_marks_complete(self):
+        ctx = self._ctx(total=0, content=b"x" * 50)
+        ok = self._run_single(ctx, [FakeResponse(416, {"Content-Range": "bytes */50"})])
+        self.assertTrue(ok)
+        self.assertEqual(ctx.output.read_bytes(), b"x" * 50)
+
 
 class TestAnalyzeUrl(unittest.TestCase):
     def _analyze(self, head=None, get=None, head_exc=None):
@@ -2117,9 +2194,13 @@ class TestUnifiedDownload(unittest.TestCase):
         ):
             self.assertIn(flag, cmd, flag)
             self.assertEqual(cmd[cmd.index(flag) + 1], value)
-        hdr = cmd[cmd.index("--add-headers") + 1]
-        self.assertIn("Referer: https://r", hdr)
-        self.assertIn("Cookie: c=1", hdr)
+        hdrs = [cmd[i + 1] for i, flag in enumerate(cmd) if flag == "--add-headers"]
+        self.assertIn("Referer: https://r", hdrs)
+        self.assertIn("Cookie: c=1", hdrs)
+        # yt-dlp 的 --add-headers 每次只接受一条 FIELD:VALUE, 不能是 CRLF 拼接的多行串
+        for hdr in hdrs:
+            self.assertNotIn("\r", hdr)
+            self.assertNotIn("\n", hdr)
 
 
 
@@ -2697,6 +2778,35 @@ class TestDouyinAnonymousShare(unittest.TestCase):
             )
         self.assertIsNotNone(info)
         self.assertEqual(info["title"], "Cookie 标题")
+
+    def _extract_item(self, item):
+        with mock.patch.object(dy_mod, "load_cookie_dict", lambda *a, **kw: {}), \
+                mock.patch.object(dy_mod, "_parse_cookie_string", lambda value: {}), \
+                mock.patch.object(dy_mod, "_douyin_detail_api", lambda *a, **kw: None), \
+                mock.patch.object(dy_mod, "_anonymous_share_items", lambda *a, **kw: [item]), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            return ct.douyin_extract(
+                "https://www.iesdouyin.com/share/video/7716118809911790863/",
+                object(),
+            )
+
+    def test_extract_images_only_work(self):
+        """纯图文作品没有 play_addr, 不能因缺少播放地址被提前判失败。"""
+        info = self._extract_item({
+            "desc": "图文作品",
+            "author": {"nickname": "作者"},
+            "images": [
+                {"url_list": ["https://p/1.jpg"]},
+                {"download_url_list": ["https://p/2-water.jpg", "https://p/2.jpg"]},
+            ],
+        })
+        self.assertIsNotNone(info)
+        self.assertEqual(info["play_url"], "")
+        self.assertEqual(info["play_720_url"], "")
+        self.assertEqual(info["images"], ["https://p/1.jpg", "https://p/2.jpg"])
+
+    def test_extract_rejects_item_without_video_or_images(self):
+        self.assertIsNone(self._extract_item({"desc": "空作品"}))
 
 
 class _FakeCapturePage:

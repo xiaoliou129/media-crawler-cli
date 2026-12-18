@@ -72,6 +72,17 @@ def _is_direct_http_media(url: str) -> bool:
     return not parsed.path.lower().endswith((".m3u8", ".m3u"))
 
 
+def _ytdlp_header_args(opts: DownloadOptions) -> list[str]:
+    """yt-dlp 的 --add-headers 每次只接受一条 FIELD:VALUE, 多行请求头要逐行拆开。"""
+    text = opts.ffmpeg_headers() or ""
+    args: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line and ":" in line:
+            args += ["--add-headers", line]
+    return args
+
+
 def _ffmpeg_media_command(
     ffmpeg: str,
     opts: DownloadOptions,
@@ -149,12 +160,6 @@ def _fetch_media_to_temp(
     os.close(fd)
     dest = Path(name)
     session = opts.session()
-    if opts.cookie_file:
-        cookie_dict = load_cookie_dict(opts.cookie_file)
-        if cookie_dict:
-            session.headers["Cookie"] = "; ".join(
-                f"{key}={value}" for key, value in cookie_dict.items()
-            )
     done = False
     try:
         cookie_header = opts.cookie
@@ -163,6 +168,9 @@ def _fetch_media_to_temp(
             if file_cookies:
                 joined = "; ".join(f"{key}={value}" for key, value in file_cookies.items())
                 cookie_header = f"{cookie_header}; {joined}" if cookie_header else joined
+        # stealth 与 requests 两条路共用同一份合并后的 Cookie (含 --cookie)
+        if cookie_header:
+            session.headers["Cookie"] = cookie_header
         if opts.stealth != "off":
             resp = stealth_bridge.download(
                 url,
@@ -398,8 +406,7 @@ def video_download_urls(
                     base_cmd += ["--cookies", normalize_cookie_file(opts.cookie_file)]
                 if opts.proxy:
                     base_cmd += ["--proxy", opts.proxy]
-                if hdr_str:
-                    base_cmd += ["--add-headers", hdr_str]
+                base_cmd += _ytdlp_header_args(opts)
                 if opts.timeout:
                     base_cmd += ["--socket-timeout", str(opts.timeout)]
                 if opts.retries:
@@ -537,7 +544,6 @@ def music_download(
 
     out_dir = Path(opts.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
-    hdr_str = opts.ffmpeg_headers()
 
     if name:
         if playlist:
@@ -567,8 +573,7 @@ def music_download(
         base_cmd += ["--cookies", normalize_cookie_file(opts.cookie_file)]
     if opts.proxy:
         base_cmd += ["--proxy", opts.proxy]
-    if hdr_str:
-        base_cmd += ["--add-headers", hdr_str]
+    base_cmd += _ytdlp_header_args(opts)
     if opts.ua and opts.ua != DEFAULT_UA:
         base_cmd += ["--user-agent", opts.ua]
     if opts.timeout:

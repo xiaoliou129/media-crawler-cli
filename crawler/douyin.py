@@ -499,10 +499,6 @@ def douyin_extract(
             "https://aweme.snssdk.com/aweme/v1/playwm/"
             f"?line=0&ratio=720p&video_id={video_id}"
         )
-    if not playwm_url:
-        log("[抖音] 未找到播放地址。")
-        return None
-
     # playwm 带水印; 换成 play 得到无水印版本 (两者都会 302 到 CDN)
     # 先请求 1080p, 失败再退回 720p / 带水印地址
     play_url = playwm_url.replace("/playwm/", "/play/").replace("ratio=720p", "ratio=1080p")
@@ -520,6 +516,11 @@ def douyin_extract(
                 continue
             images.append(text)
             break
+
+    # 图文作品没有 play_addr/url_list，只有 images; 两者都没有才算解析失败。
+    if not playwm_url and not images:
+        log("[抖音] 未找到播放地址或图片。")
+        return None
 
     return {
         "aweme_id": aweme_id,
