@@ -309,6 +309,7 @@ Firefox）。它的核心结论不是"加噪声"，而是**整台设备前后一
 | 硬件 | `hardwareConcurrency`、`deviceMemory` |
 | 语言/时区 | `languages`、`Intl` 时区、locale |
 | GPU | WebGL/WebGL2 的 vendor/renderer 与常见 `MAX_*` 参数 |
+| Canvas | 2D 读取/导出（`getImageData` / `toDataURL` / `toBlob`）按 seed 的稳定微弱扰动 |
 | 其它 | plugins、mimeTypes、`navigator.webdriver`、touch 点数、权限查询 |
 
 ```python
@@ -335,8 +336,10 @@ with Browser(headless=True, fingerprint="windows", fingerprint_seed=7) as page:
 - Camoufox 在 Firefox C++ 层改写字段；这里通过 CDP + 页面脚本实现。
   时区/locale 用 `Emulation.setTimezoneOverride` / `setLocaleOverride` 原生覆盖，
   其余字段由 `Page.addScriptToEvaluateOnNewDocument` 注入。
-- **Canvas / Audio 不做噪声**。Camoufox 明确说明噪声本身就是罕见指纹，真实浏览器
-  不会在 `toDataURL()` 的像素里加扰动；本实现同样只覆盖 API 返回值。
+- **Canvas 使用按 seed 稳定的微弱扰动**。`getImageData` / `toDataURL` / `toBlob`
+  返回的 2D 像素按指纹 seed 每 173 个像素选一个通道 ±1（不透明度不变），同一身份
+  在会话内结果稳定、不同 seed 得到不同画布哈希；WebGL 仍只覆盖 vendor/renderer，
+  不改写 `readPixels`。**Audio 不做噪声**：噪声本身就是罕见指纹，且容易破坏音频站点。
 - **字体不伪造**。Camoufox 会打包目标系统的整套字体；这里跟随宿主系统字体，
   因此默认 `auto` 才自洽。强行声称 macOS 字体列表会与文本测量结果冲突。
 - **WebRTC 不改写**。srflx 候选暴露的公网 IP 与 HTTP 出口相同，对爬虫不是额外泄漏，

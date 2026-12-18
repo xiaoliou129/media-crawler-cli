@@ -4,9 +4,10 @@
 - 真正难被识别的不是加噪声, 而是所有字段互相自洽;
   例如 UA 说是 Windows, platform 却是 MacIntel, 屏幕 4K 但 WebGL 是手机 GPU,
   这种矛盾比"不伪装"更容易被判定为机器人。
-- Canvas / Audio 默认**不做**噪声处理。Camoufox 的结论是: 噪声本身就是
-  一种罕见指纹, 真实浏览器不会在像素里加扰动。
-- 字体也不伪造。Camoufox 会打包一整套目标系统字体; 我们默认使用宿主系统
+- Canvas 默认加入按指纹 seed 确定的微弱像素扰动 (每张图约 1/173 的像素
+  单通道 ±1, 不透明度通道不变), 使同一身份在会话内保持稳定、不同 seed
+  产生不同画布哈希; 可用 ``canvas_noise=False`` 关闭。Audio 默认不做噪声。
+- 字体不伪造。Camoufox 会打包一整套目标系统字体; 我们默认使用宿主系统
   (Windows) 的真实字体, 因此身份选择跟随宿主 OS 才自洽。
 
 与 Camoufox 的差异:
@@ -144,6 +145,8 @@ class Fingerprint:
     webgl_params: dict[int, int] = field(default_factory=dict)
 
     plugins: list[str] = field(default_factory=list)
+    canvas_noise: bool = True
+    canvas_seed: int = 0
 
     def __post_init__(self) -> None:
         if not self.webgl_params:
@@ -254,6 +257,10 @@ class Fingerprint:
                 "params": {str(key): value for key, value in self.webgl_params.items()},
             },
             "plugins": self.plugins,
+            "canvas": {
+                "enabled": bool(self.canvas_noise),
+                "seed": int(self.canvas_seed),
+            },
             "brands": self.ua_brands,
             "fullVersionList": self.ua_full_version_list,
             "uaPlatform": self.ua_platform,
@@ -437,6 +444,86 @@ _SCRIPT = r"""
   patchGL(g.WebGLRenderingContext && g.WebGLRenderingContext.prototype);
   patchGL(g.WebGL2RenderingContext && g.WebGL2RenderingContext.prototype);
 
+  // ---------------- Canvas 指纹 ----------------
+  // 对 2D 画布的读取结果和导出结果加入确定性微弱扰动:
+  // 同一 seed + 同一画布内容每次得到相同结果, 不同 seed 得到不同哈希。
+  const canvasCfg = FP.canvas || { enabled: true, seed: 0 };
+  const applyCanvasNoise = (img, seed) => {
+    try {
+      if (!img || !img.data) return img;
+      const data = img.data;
+      const total = (img.width | 0) * (img.height | 0);
+      if (!total) return img;
+      const step = 173;
+      let idx = (seed >>> 0) % step;
+      if (idx >= total) idx = 0;
+      for (; idx < total; idx += step) {
+        let x = (Math.imul(idx + 1, 374761393) + Math.imul(seed >>> 0, 668265263)) >>> 0;
+        x = Math.imul(x ^ (x >>> 13), 1274126177) >>> 0;
+        x = (x ^ (x >>> 16)) >>> 0;
+        const p = idx * 4 + (x % 3);
+        const delta = (x & 4) ? 1 : -1;
+        const cur = data[p];
+        if (cur === 0 && delta < 0) data[p] = 1;
+        else if (cur === 255 && delta > 0) data[p] = 254;
+        else data[p] = cur + delta;
+      }
+    } catch (e) {}
+    return img;
+  };
+  const ctx2d = g.CanvasRenderingContext2D && g.CanvasRenderingContext2D.prototype;
+  if (canvasCfg.enabled && ctx2d && ctx2d.getImageData) {
+    const origGetImageData = ctx2d.getImageData;
+    ctx2d.getImageData = native(function () {
+      const img = origGetImageData.apply(this, arguments);
+      return applyCanvasNoise(img, canvasCfg.seed);
+    }, "getImageData");
+
+    const canvasProto = g.HTMLCanvasElement && g.HTMLCanvasElement.prototype;
+    if (canvasProto) {
+      const canvas2d = typeof WeakSet === "function" ? new WeakSet() : null;
+      const origGetContext = canvasProto.getContext;
+      if (origGetContext) {
+        canvasProto.getContext = native(function (type) {
+          const ctx = origGetContext.apply(this, arguments);
+          if (canvas2d && ctx && /^2d$/i.test(String(type))) canvas2d.add(this);
+          return ctx;
+        }, "getContext");
+      }
+      const noisyCopy = (canvas) => {
+        if (!canvas2d || !canvas2d.has(canvas) || !canvas.width || !canvas.height) return null;
+        try {
+          const copy = g.document.createElement("canvas");
+          copy.width = canvas.width;
+          copy.height = canvas.height;
+          const ctx = copy.getContext("2d");
+          if (!ctx) return null;
+          ctx.drawImage(canvas, 0, 0);
+          const img = origGetImageData.call(ctx, 0, 0, copy.width, copy.height);
+          applyCanvasNoise(img, canvasCfg.seed);
+          ctx.putImageData(img, 0, 0);
+          return copy;
+        } catch (e) {
+          return null;
+        }
+      };
+      const origToDataURL = canvasProto.toDataURL;
+      if (origToDataURL) {
+        canvasProto.toDataURL = native(function () {
+          const copy = noisyCopy(this);
+          return origToDataURL.apply(copy || this, arguments);
+        }, "toDataURL");
+      }
+      const origToBlob = canvasProto.toBlob;
+      if (origToBlob) {
+        canvasProto.toBlob = native(function () {
+          const copy = noisyCopy(this);
+          return origToBlob.apply(copy || this, arguments);
+        }, "toBlob");
+      }
+    }
+  }
+
   // ---------------- permissions ----------------
   if (nav && nav.permissions && nav.permissions.query) {
     const origQuery = nav.permissions.query.bind(nav.permissions);
@@ -454,8 +541,7 @@ _SCRIPT = r"""
     }, "query");
   }
 
-  // 备注: Canvas / Audio 不做噪声; 字体不伪造 (与 Camoufox 的结论一致),
-  // 噪声和假字体只会制造真实浏览器不会出现的一致性矛盾。
+  // 备注: Audio 不做噪声, 字体不伪造; Canvas 使用按 seed 稳定的微弱扰动。
 })();
 """
 
@@ -508,6 +594,7 @@ def generate(
         device_memory=8,
         webgl_vendor=gpu_vendor,
         webgl_renderer=gpu_renderer,
+        canvas_seed=rng.randrange(1, 2**31 - 1),
     )
 
 

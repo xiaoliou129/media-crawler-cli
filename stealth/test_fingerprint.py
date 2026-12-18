@@ -51,6 +51,14 @@ class TestConsistency(unittest.TestCase):
         first = fp_mod.generate("windows", seed=42).as_dict()
         second = fp_mod.generate("windows", seed=42).as_dict()
         self.assertEqual(first, second)
+        self.assertEqual(first["canvas"], second["canvas"])
+        self.assertGreater(first["canvas"]["seed"], 0)
+        other = fp_mod.generate("windows", seed=43).as_dict()
+        self.assertNotEqual(first["canvas"]["seed"], other["canvas"]["seed"])
+
+    def test_canvas_noise_can_be_disabled(self):
+        fp = fp_mod.Fingerprint(canvas_noise=False, canvas_seed=7)
+        self.assertEqual(fp.as_dict()["canvas"], {"enabled": False, "seed": 7})
 
     def test_accept_language(self):
         fp = fp_mod.generate("windows", seed=1)
@@ -98,10 +106,17 @@ class TestScript(unittest.TestCase):
             "37446",
             "getHighEntropyValues",
             "permissions",
+            "Canvas 指纹",
+            "getImageData",
+            "toDataURL",
+            "toBlob",
+            "applyCanvasNoise",
+            "canvasCfg.seed",
         ):
             self.assertIn(token, js)
-        # 明确不对 canvas/audio 加噪声
-        self.assertNotIn("toDataURL", js)
+        fp = fp_mod.generate("windows", seed=1)
+        self.assertIn(f'\"seed\": {fp.canvas_seed}', js.replace('\\"', '"'))
+        # Audio 仍不加噪声
         self.assertNotIn("AudioBuffer", js)
 
 

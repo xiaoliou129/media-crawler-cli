@@ -318,7 +318,7 @@ python CrawlerTool.py auto "https://example.com/watch/67890"
 | `--stealth-js` | 无头浏览器注入反检测 JS（默认关） |
 | `--browser-visible` | 显示无头浏览器窗口，便于手动完成验证 |
 | `--browser-profile DIR` | 浏览器配置目录（复用 Cookie/登录态，默认 `%LOCALAPPDATA%\CrawlerTool\browser-profile`） |
-| `--fingerprint` | 设备指纹：`auto`（默认，跟随本机系统）/ `windows` / `macos` / `linux` / `off` |
+| `--fingerprint` | 设备指纹：`auto`（默认，跟随本机系统）/ `windows` / `macos` / `linux` / `off`；开启时包含按 seed 稳定的 Canvas 指纹扰动 |
 | `--dry-run` | 只分析，不下载 |
 
 ## 统一请求头
@@ -358,6 +358,9 @@ CrawlerTool.py auto "https://..." --stealth off
 抖音主页枚举使用内置无头浏览器（`stealth/browser.py`，纯 CDP，无需 Playwright）：
 优先拦截页面自己的 `/aweme/post` JSON，失败回退 DOM 解析。
 `--stealth-js` 可注入 `stealth/stealth.js` 增强反检测（默认关闭）。
+无头浏览器默认 `--fingerprint auto`，按宿主系统生成前后一致的 UA/UA-CH、屏幕、时区、
+WebGL 与 Canvas 指纹；Canvas 的 2D 读取/导出扰动由指纹 seed 决定（同一身份稳定、
+不同 seed 不同），`--fingerprint off` 时整体关闭。
 
 被抖音要求安全验证时，可加 `--browser-visible` 弹出窗口手动完成一次验证，
 登录态与验证结果会保存在 `--browser-profile` 目录里供后续复用。

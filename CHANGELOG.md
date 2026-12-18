@@ -1,5 +1,11 @@
 # 更新日志
 
+## 2026-12-18
+
+### 新增
+- 设备指纹新增 Canvas 指纹伪装：按指纹 seed 对 2D 画布的 `getImageData` / `toDataURL` / `toBlob` 结果加入确定性微弱扰动（每 173 个像素选一个颜色通道 ±1，不透明度不变），同一身份在会话内结果稳定、不同 seed 得到不同画布哈希；默认随 `--fingerprint auto|windows|macos|linux` 开启，`--fingerprint off` 时关闭，也可通过 `Fingerprint(canvas_noise=False, canvas_seed=...)` 单独控制。
+- `stealth/test_fingerprint.py` 新增 Canvas 配置随 seed 确定/可关闭、注入脚本覆盖读取与导出路径的用例（67 → 68）。
+
 ## 2026-12-17
 
 ### 新增
