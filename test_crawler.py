@@ -5169,6 +5169,93 @@ class TestHeaders(unittest.TestCase):
         self.assertEqual(headers_mod.merge_headers(*mappings), {"x-b": "2", "x-a": "3"})
 
 
+# ============================ 打包配置 ============================
+class TestBundleSpec(unittest.TestCase):
+    @staticmethod
+    def _run_spec(root: Path, bundle_env: str | None):
+        spec = Path(__file__).resolve().parent / "CrawlerTool.spec"
+        captured = {}
+
+        class DummyAnalysis:
+            def __init__(self, *args, **kwargs):
+                captured["binaries"] = list(kwargs.get("binaries") or [])
+                captured["datas"] = list(kwargs.get("datas") or [])
+                self.pure = []
+                self.scripts = []
+                self.binaries = []
+                self.datas = []
+
+        def dummy_pyz(*args, **kwargs):
+            return object()
+
+        def dummy_exe(*args, **kwargs):
+            return object()
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            if bundle_env is None:
+                os.environ.pop("CRAWLERTOOL_BUNDLE_ASSETS", None)
+            else:
+                os.environ["CRAWLERTOOL_BUNDLE_ASSETS"] = bundle_env
+            code = spec.read_text(encoding="utf-8")
+            namespace = {
+                "__file__": str(spec),
+                "SPECPATH": str(root),
+                "Analysis": DummyAnalysis,
+                "PYZ": dummy_pyz,
+                "EXE": dummy_exe,
+            }
+            exec(compile(code, str(spec), "exec"), namespace)
+        bundled = [
+            Path(src).name for src, dest in captured["binaries"] if dest == "."
+        ]
+        return bundled, captured
+
+    @staticmethod
+    def _make_root(assets=()):
+        root = Path(tempfile.mkdtemp())
+        (root / "build_assets").mkdir()
+        for name in assets:
+            (root / "build_assets" / name).write_bytes(b"x")
+        return root
+
+    def test_auto_and_explicit_modes_bundle_complete_assets(self):
+        full_assets = ("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe")
+        for env_value in (None, "auto", "1", "true", "yes", "full", "on"):
+            root = self._make_root(full_assets)
+            bundled, _ = self._run_spec(root, env_value)
+            self.assertEqual(sorted(bundled), sorted(full_assets), env_value)
+        for env_value in ("0", "false", "no", "basic", "off"):
+            root = self._make_root(full_assets)
+            bundled, _ = self._run_spec(root, env_value)
+            self.assertEqual(bundled, [], env_value)
+
+    def test_auto_without_assets_bundles_none(self):
+        root = self._make_root()
+        bundled, _ = self._run_spec(root, None)
+        self.assertEqual(bundled, [])
+
+    def test_invalid_or_incomplete_assets_fail_loudly(self):
+        for env_value in ("full", "1", "true"):
+            root = self._make_root(("ffmpeg.exe", "ffprobe.exe"))
+            with self.assertRaises(SystemExit):
+                self._run_spec(root, env_value)
+        root = self._make_root(("ffmpeg.exe",))
+        with self.assertRaises(SystemExit):
+            self._run_spec(root, "auto")
+        root = self._make_root(("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe"))
+        with self.assertRaises(SystemExit):
+            self._run_spec(root, "typo")
+        # basic/off 模式不要求资产齐全
+        root = self._make_root(("ffmpeg.exe",))
+        bundled, _ = self._run_spec(root, "0")
+        self.assertEqual(bundled, [])
+
+    def test_build_bat_checks_required_and_optional_deps(self):
+        bat = (Path(__file__).resolve().parent / "打包.bat").read_text(encoding="utf-8")
+        for token in ("PIL", "yt_dlp", "curl_cffi"):
+            self.assertIn(token, bat)
+
+
 # ============================ 原生加速模块 ============================
 class TestNative(unittest.TestCase):
     EXTS = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"}

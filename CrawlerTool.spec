@@ -6,9 +6,11 @@
 
 可用环境变量 (打包.bat 会自动设置):
     CRAWLERTOOL_BUNDLE_ASSETS=0|1
-        0 = 基础版, 不打包 ffmpeg / ffprobe / yt-dlp
-        1 = 全依赖版, 打包 build_assets/ 下的 ffmpeg / ffprobe / yt-dlp
-        未设置 = auto, build_assets 里有就打包 (兼容旧行为)
+        0/false/no/basic/off = 基础版, 不打包 ffmpeg / ffprobe / yt-dlp
+        1/true/yes/full/on   = 全依赖版, 必须存在 build_assets 下 ffmpeg /
+                               ffprobe / yt-dlp 三件套, 缺任意一个即报错
+        未设置/auto          = 自动: build_assets 三件齐全才打包; 部分存在
+                               或其它未知取值均报错, 避免静默产出不完整 exe
     CRAWLERTOOL_EXE_NAME=名称
         输出 exe 文件名, 默认 CrawlerTool
 
@@ -33,7 +35,7 @@ for name in ("stealth.js", "tls_fetch.py", "profiles.py", "browser.py", "fingerp
     path = STEALTH / name
     if path.is_file():
         datas.append((str(path), "stealth"))
-# Chromium 150 Public Suffix List 数据 (SchemefulSite / same_site 使用)
+# Chromium Public Suffix List 数据 (SchemefulSite / same_site 使用)
 psl_data = CRAWLER / "effective_tld_names.dat"
 if psl_data.is_file():
     datas.append((str(psl_data), "crawler"))
@@ -55,13 +57,45 @@ if wasm_exe.is_file():
 
 # 外部可执行依赖 (静态 ffmpeg / yt-dlp), 打进 _MEIPASS 根目录。
 # 基础版通过 CRAWLERTOOL_BUNDLE_ASSETS=0 跳过, 由用户自行放到 exe 同目录或 PATH。
-_bundle_env = os.environ.get("CRAWLERTOOL_BUNDLE_ASSETS", "auto").strip().lower()
-_bundle_assets = _bundle_env not in ("0", "false", "no", "basic", "off")
-if _bundle_assets:
-    for name in ("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe"):
-        path = ASSETS / name
-        if path.is_file():
-            binaries.append((str(path), "."))
+_bundle_env = os.environ.get("CRAWLERTOOL_BUNDLE_ASSETS", "auto").strip().lower() or "auto"
+_BUNDLE_OFF = {"0", "false", "no", "basic", "off"}
+_BUNDLE_ON = {"1", "true", "yes", "full", "on"}
+_ASSET_NAMES = ("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe")
+_asset_paths = [ASSETS / name for name in _ASSET_NAMES]
+_missing_assets = [str(path) for path in _asset_paths if not path.is_file()]
+
+
+def _resolve_bundle_mode(raw):
+    if raw == "auto":
+        return "auto"
+    if raw in _BUNDLE_OFF:
+        return "basic"
+    if raw in _BUNDLE_ON:
+        return "full"
+    raise SystemExit(
+        f"CRAWLERTOOL_BUNDLE_ASSETS 无效: {raw!r}; "
+        "可选 auto / 0 / 1 / false / true / no / yes / basic / full / off / on"
+    )
+
+
+_bundle_mode = _resolve_bundle_mode(_bundle_env)
+if _bundle_mode == "full":
+    if _missing_assets:
+        raise SystemExit(
+            "CRAWLERTOOL_BUNDLE_ASSETS=full 缺少打包资产: " + ", ".join(_missing_assets)
+        )
+    _bundle_asset_paths = _asset_paths
+elif _bundle_mode == "auto":
+    if _missing_assets and len(_missing_assets) != len(_asset_paths):
+        raise SystemExit(
+            "CRAWLERTOOL_BUNDLE_ASSETS=auto 检测到不完整的打包资产, 缺少: "
+            + ", ".join(_missing_assets)
+        )
+    _bundle_asset_paths = [] if _missing_assets else _asset_paths
+else:
+    _bundle_asset_paths = []
+for _path in _bundle_asset_paths:
+    binaries.append((str(_path), "."))
 
 _exe_name = os.environ.get("CRAWLERTOOL_EXE_NAME", "CrawlerTool").strip() or "CrawlerTool"
 

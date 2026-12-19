@@ -32,7 +32,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python -c "import requests, bs4, tqdm, urllib3" >nul 2>nul
+python -c "import requests, bs4, tqdm, urllib3, PIL, yt_dlp" >nul 2>nul
 if errorlevel 1 (
     echo [INFO] Installing requirements.txt ...
     python -m pip install -r requirements.txt
@@ -41,6 +41,17 @@ if errorlevel 1 (
         pause
         exit /b 1
     )
+    python -c "import requests, bs4, tqdm, urllib3, PIL, yt_dlp" >nul 2>nul
+    if errorlevel 1 (
+        echo [ERROR] Required dependencies still missing after install; check requirements.txt.
+        pause
+        exit /b 1
+    )
+)
+
+python -c "import curl_cffi" >nul 2>nul
+if errorlevel 1 (
+    echo [INFO] Optional dependency curl_cffi not found; TLS stealth will use the bundled tls_client.exe fallback.
 )
 
 set "ASSETS_OK=1"
