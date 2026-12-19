@@ -188,17 +188,6 @@ ACCEPT_SCRIPT = "*/*"
 ACCEPT_FETCH = "*/*"
 ACCEPT_MEDIA = "*/*"
 
-_SEC_FETCH_MODES = {
-    "navigate": ("navigate", "document"),
-    "cors": ("cors", "empty"),
-    "same-origin": ("same-origin", "empty"),
-    "no-cors-image": ("no-cors", "image"),
-    "no-cors-script": ("no-cors", "script"),
-    "no-cors-style": ("no-cors", "style"),
-    "no-cors-video": ("no-cors", "video"),
-    "no-cors-audio": ("no-cors", "audio"),
-}
-
 # 兼容旧代码直接引用的静态预设; 实际请求请用下方构造函数以正确计算 Site。
 SEC_FETCH_NAVIGATE = {
     "Sec-Fetch-Site": "none",
@@ -409,14 +398,16 @@ def _load_psl() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     """
     path = _find_psl_data()
     if path is None:
-        raise RuntimeError(
-            f"缺少 Public Suffix List 数据 {_PSL_FILENAME}; "
-            "请确认 crawler 目录/打包 datas 包含该文件"
-        )
+        # 资源缺失时退化为内置默认 "*" 规则, 不让整个抓取流程因缺少数据文件崩溃
+        return frozenset(), frozenset(), frozenset()
     exact: set[str] = set()
     wildcard: set[str] = set()
     exception: set[str] = set()
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
+    try:
+        handle = path.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return frozenset(), frozenset(), frozenset()
+    with handle:
         for raw in handle:
             line = raw.strip()
             if not line or line.startswith("//"):
@@ -770,11 +761,31 @@ def compute_referrer(
 
 
 def merge_headers(*mappings: Mapping[str, str] | None) -> dict[str, str]:
-    """按顺序合并非空 headers, 后者覆盖前者 (值保持原样)。"""
+    """按顺序合并非空 headers, 后者覆盖前者 (头名大小写不敏感, 值保持原样)。"""
     merged: dict[str, str] = {}
     for mapping in mappings:
-        if mapping:
-            merged.update(mapping)
+        if not mapping:
+            continue
+        for key, value in mapping.items():
+            lower = str(key).lower()
+            for existing in [k for k in merged if str(k).lower() == lower]:
+                merged.pop(existing, None)
+            merged[key] = value
+    return merged
+
+
+def _merge_extra(
+    headers: dict[str, str],
+    extra: Mapping[str, str] | None,
+    url: str | None,
+) -> dict[str, str]:
+    """合并调用方附加头；目标不可信时移除 Sec-Fetch-*/sec-ch-*，防止 extra 重新注回。"""
+    merged = merge_headers(headers, extra)
+    if not is_potentially_trustworthy(url):
+        for key in list(merged):
+            lower = str(key).lower()
+            if lower.startswith("sec-fetch-") or lower.startswith("sec-ch-"):
+                merged.pop(key, None)
     return merged
 
 
@@ -808,9 +819,9 @@ def request_headers(
             headers["Referer"] = trimmed
     if origin:
         headers["Origin"] = origin
-    if client_hints and agent == DEFAULT_UA:
+    if client_hints and agent == DEFAULT_UA and is_potentially_trustworthy(url):
         headers.update(CLIENT_HINTS)
-    return merge_headers(headers, extra)
+    return _merge_extra(headers, extra, url)
 
 
 def session_headers(ua: str | None = None) -> dict[str, str]:
@@ -881,7 +892,8 @@ def navigation_headers(
     # third_party/blink/renderer/core/loader/frame_loader.cc
     # FrameLoader::ModifyRequestForCSP (L1869-1891): 仅导航请求 (frame_type !=
     # kNone) 且尚无 Upgrade-Insecure-Requests 时添加 "1"。
-    headers["Upgrade-Insecure-Requests"] = "1"
+    if url is None or _scheme_of(url) in ("http", "https"):
+        headers["Upgrade-Insecure-Requests"] = "1"
     _apply_sec_fetch(
         headers,
         url=url,
@@ -893,7 +905,7 @@ def navigation_headers(
         dest="document",
         user_activation=bool(user_activation),
     )
-    return merge_headers(headers, extra)
+    return _merge_extra(headers, extra, url)
 
 
 def _normalize_request_origin(raw: str | None, *, allow_raw: bool = False) -> str | None:
@@ -933,6 +945,7 @@ def fetch_headers(
     mode: str = "cors",
     referrer_policy: str | None = None,
     extra: Mapping[str, str] | None = None,
+    client_hints: bool = True,
 ) -> dict[str, str]:
     """页面内 fetch/XHR 头, 支持 ``mode`` = cors / no-cors / same-origin。
 
@@ -959,6 +972,7 @@ def fetch_headers(
         accept=ACCEPT_FETCH,
         url=url,
         referrer_policy=referrer_policy,
+        client_hints=client_hints,
     )
     _apply_sec_fetch(
         headers,
@@ -971,7 +985,7 @@ def fetch_headers(
         dest="empty",
         user_activation=True if user_activation else None,
     )
-    return merge_headers(headers, extra)
+    return _merge_extra(headers, extra, url)
 
 
 def image_headers(
@@ -982,6 +996,7 @@ def image_headers(
     site: str | None = None,
     referrer_policy: str | None = None,
     extra: Mapping[str, str] | None = None,
+    client_hints: bool = True,
 ) -> dict[str, str]:
     """图片/图标子资源头 (no-cors)。"""
     headers = request_headers(
@@ -990,6 +1005,7 @@ def image_headers(
         accept=ACCEPT_IMAGE,
         url=url,
         referrer_policy=referrer_policy,
+        client_hints=client_hints,
     )
     _apply_sec_fetch(
         headers,
@@ -1001,7 +1017,7 @@ def image_headers(
         mode="no-cors",
         dest="image",
     )
-    return merge_headers(headers, extra)
+    return _merge_extra(headers, extra, url)
 
 
 def media_headers(
@@ -1013,6 +1029,7 @@ def media_headers(
     dest: str = "video",
     referrer_policy: str | None = None,
     extra: Mapping[str, str] | None = None,
+    client_hints: bool = True,
 ) -> dict[str, str]:
     """video/audio 子资源头; 编码仍由底层 HTTP 栈决定。"""
     headers = request_headers(
@@ -1021,6 +1038,7 @@ def media_headers(
         accept=ACCEPT_MEDIA,
         url=url,
         referrer_policy=referrer_policy,
+        client_hints=client_hints,
     )
     _apply_sec_fetch(
         headers,
@@ -1032,7 +1050,7 @@ def media_headers(
         mode="no-cors",
         dest="video" if dest == "video" else "audio",
     )
-    return merge_headers(headers, extra)
+    return _merge_extra(headers, extra, url)
 
 
 def desktop_headers(

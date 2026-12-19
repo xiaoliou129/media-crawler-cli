@@ -2232,7 +2232,7 @@ class TestWarnPreviewClips(unittest.TestCase):
 
 # ============================ Cookie 文件 ============================
 class TestCookieFile(unittest.TestCase):
-    def test_json_to_netscape_stable_name(self):
+    def test_json_to_netscape_creates_unique_temp(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "cookies.json"
             src.write_text(
@@ -2246,13 +2246,65 @@ class TestCookieFile(unittest.TestCase):
             )
             first = ct.normalize_cookie_file(str(src))
             second = ct.normalize_cookie_file(str(src))
-            self.assertEqual(first, second)
-            text = Path(first).read_text(encoding="utf-8")
-            self.assertTrue(text.startswith("# Netscape HTTP Cookie File"))
-            self.assertIn("MUSIC_U", text)
-            self.assertIn(".music.163.com", text)
-            self.assertNotIn("skip", text)
-            self.assertEqual(len([ln for ln in text.splitlines() if ln and not ln.startswith("#")]), 1)
+            try:
+                self.assertNotEqual(first, second)
+                text = Path(first).read_text(encoding="utf-8")
+                self.assertTrue(text.startswith("# Netscape HTTP Cookie File"))
+                self.assertIn("MUSIC_U", text)
+                self.assertIn(".music.163.com", text)
+                self.assertNotIn("skip", text)
+                self.assertEqual(len([ln for ln in text.splitlines() if ln and not ln.startswith("#")]), 1)
+                self.assertEqual(text, Path(second).read_text(encoding="utf-8"))
+            finally:
+                Path(first).unlink(missing_ok=True)
+                Path(second).unlink(missing_ok=True)
+
+    def test_json_to_netscape_string_host_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "cookies.json"
+            src.write_text(
+                json.dumps([
+                    {"name": "HOSTONLY", "value": "1", "domain": ".example.com",
+                     "hostOnly": "true"},
+                    {"name": "DOMAIN", "value": "2", "domain": ".example.com",
+                     "hostOnly": "false"},
+                    {"name": "DEFAULT", "value": "3", "domain": ".example.com"},
+                ]),
+                encoding="utf-8",
+            )
+            out = ct.normalize_cookie_file(str(src))
+            try:
+                rows = {
+                    parts[5]: parts for parts in (
+                        ln.split("\t") for ln in Path(out).read_text(encoding="utf-8").splitlines()
+                        if ln and not ln.startswith("#")
+                    )
+                }
+                self.assertEqual(rows["HOSTONLY"][1], "FALSE")
+                self.assertEqual(rows["DOMAIN"][1], "TRUE")
+                self.assertEqual(rows["DEFAULT"][1], "TRUE")
+            finally:
+                Path(out).unlink(missing_ok=True)
+
+    def test_load_cookie_dict_domain_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "cookies.json"
+            src.write_text(
+                json.dumps([
+                    {"name": "a", "value": "1", "domain": ".douyin.com"},
+                    {"name": "b", "value": "2", "domain": "live.douyin.com"},
+                    {"name": "c", "value": "3", "domain": "notdouyin.com"},
+                    {"name": "d", "value": "4", "domain": "douyin.com.evil.com"},
+                ]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                ct.load_cookie_dict(str(src), domains=("douyin",)),
+                {"a": "1", "b": "2"},
+            )
+            self.assertEqual(ct.load_cookie_dict(str(src)), {
+                "a": "1", "b": "2", "c": "3", "d": "4",
+            })
 
     def test_netscape_passthrough(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4198,6 +4250,14 @@ class TestHeaders(unittest.TestCase):
         self.assertEqual(headers, {"User-Agent": "CustomUA"})
         merged = headers_mod.merge_headers({"A": "1"}, None, {"A": "2", "B": "3"})
         self.assertEqual(merged, {"A": "2", "B": "3"})
+        merged = headers_mod.merge_headers(
+            {"User-Agent": "one", "Accept": "*/*"},
+            {"user-agent": "two", "accept": "text/html"},
+        )
+        self.assertEqual(len(merged), 2)
+        self.assertEqual({k.lower(): v for k, v in merged.items()}, {
+            "user-agent": "two", "accept": "text/html",
+        })
 
     def test_mobile_headers(self):
         headers = headers_mod.mobile_headers(referer="https://www.douyin.com/")
@@ -4349,6 +4409,62 @@ class TestHeaders(unittest.TestCase):
             url="http://example.com/a.png", referer="https://example.com/p"
         )
         self.assertNotIn("Sec-Fetch-Site", untrusted_image)
+
+    def test_subresource_headers_client_hints_and_extra_sanitized(self):
+        for builder in (
+            lambda **kw: headers_mod.fetch_headers(url="https://x.com/api", **kw),
+            lambda **kw: headers_mod.image_headers(url="https://x.com/a.png", **kw),
+            lambda **kw: headers_mod.media_headers(url="https://x.com/v.mp4", **kw),
+        ):
+            with_hints = builder()
+            for key, value in headers_mod.CLIENT_HINTS.items():
+                self.assertEqual(with_hints[key], value)
+            without_hints = builder(client_hints=False)
+            self.assertNotIn("sec-ch-ua", without_hints)
+
+        injected = {
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-User": "?1",
+            "sec-ch-ua": '"Chromium";v="1"',
+            "X-Test": "1",
+        }
+        for untrusted in (
+            headers_mod.navigation_headers(url="http://example.com/a", extra=injected),
+            headers_mod.fetch_headers(url="http://example.com/api", extra=injected),
+            headers_mod.image_headers(url="http://example.com/a.png", extra=injected),
+            headers_mod.media_headers(url="http://example.com/v.mp4", extra=injected),
+        ):
+            self.assertFalse([
+                k for k in untrusted
+                if k.lower().startswith(("sec-fetch-", "sec-ch-"))
+            ])
+            self.assertEqual(untrusted["X-Test"], "1")
+        self.assertFalse([
+            k for k in headers_mod.desktop_headers(url="http://example.com/a")
+            if k.lower().startswith(("sec-fetch-", "sec-ch-"))
+        ])
+
+    def test_navigation_upgrade_header_only_http_schemes(self):
+        for url in ("http://example.com/a", "https://example.com/a"):
+            self.assertEqual(
+                headers_mod.navigation_headers(url=url)["Upgrade-Insecure-Requests"], "1"
+            )
+        for url in ("file:///tmp/a.html", "about:blank", "data:text/html,x"):
+            self.assertNotIn(
+                "Upgrade-Insecure-Requests", headers_mod.navigation_headers(url=url)
+            )
+
+    def test_missing_psl_degrades_without_raising(self):
+        headers_mod._load_psl.cache_clear()
+        try:
+            with mock.patch.object(headers_mod, "_find_psl_data", return_value=None):
+                headers_mod._load_psl.cache_clear()
+                self.assertTrue(headers_mod.same_site(
+                    "https://a.example.com/x", "https://b.example.com/y"
+                ))
+        finally:
+            headers_mod._load_psl.cache_clear()
 
     def test_same_site_uses_psl_and_schemeful_site(self):
         self.assertTrue(

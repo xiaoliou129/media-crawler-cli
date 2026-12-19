@@ -1,8 +1,8 @@
 """Cookie: JSON -> Netscape 转换、Cookie 字符串/文件解析。"""
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -55,7 +55,10 @@ def normalize_cookie_file(path: str) -> str:
         host_only = item.get("hostOnly")
         if host_only is None:
             host_only = not domain.startswith(".")
-        host_only = bool(host_only)
+        elif isinstance(host_only, str):
+            host_only = host_only.strip().lower() in ("1", "true", "yes")
+        else:
+            host_only = bool(host_only)
         flag = "FALSE" if host_only else "TRUE"
 
         cpath = str(item.get("path", "/") or "/")
@@ -76,15 +79,28 @@ def normalize_cookie_file(path: str) -> str:
 
     if not count:
         return path
-    out = (
-        Path(tempfile.gettempdir())
-        / f"crawler_cookies_{hashlib.md5(str(p.resolve()).encode('utf-8')).hexdigest()[:8]}.txt"
-    )
+    # 使用 mkstemp 生成不可预测的 0600 临时文件, 避免共享 temp 目录下固定文件名被抢占/符号链接覆盖
+    tmp_fd = -1
+    tmp_name = ""
     try:
-        out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix="crawler_cookies_", suffix=".txt")
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+            tmp_fd = -1
+            handle.write("\n".join(lines) + "\n")
     except Exception as exc:  # noqa: BLE001
+        if tmp_fd != -1:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
         log(f"[Cookie] JSON 转换失败: {exc}")
         return path
+    out = Path(tmp_name)
     log(f"[Cookie] 已将 JSON 转换为 Netscape 格式: {out} ({count} 条)")
     return str(out)
 
@@ -119,11 +135,23 @@ def load_cookie_dict(
     except Exception:  # noqa: BLE001
         return {}
 
+    normalized_domains = tuple(
+        str(item).strip().lower().lstrip(".") for item in (domains or ()) if str(item).strip()
+    )
+
     def keep(domain: str) -> bool:
-        if not domains or not domain:
+        if not normalized_domains:
             return True
-        low = domain.lower()
-        return any(key in low for key in domains)
+        host = str(domain or "").strip().lower().lstrip(".")
+        if not host:
+            return False
+        # 按域名边界匹配, 防止 "douyin" 误命中 notdouyin.com
+        return any(
+            host == key
+            or host.endswith("." + key)
+            or ("." not in key and len(host.split(".")) >= 2 and host.split(".")[-2] == key)
+            for key in normalized_domains
+        )
 
     if raw.lstrip()[:1] in ("[", "{"):
         try:
