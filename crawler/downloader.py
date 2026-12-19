@@ -209,9 +209,11 @@ def _choose_chunk_size(total: int, parts: int) -> int:
     size = total // max(parts * 8, 1)
     size = max(_CHUNK_MIN, min(_CHUNK_MAX, size))
     size = ((size + 65535) // 65536) * 65536
-    while (total + size - 1) // size > 20000:
-        size *= 2
-    return max(size, 1)
+    # 分块数过多时放大分块, 但不能突破 _CHUNK_MAX; 超大文件宁可多几个分块,
+    # 也不要让单个 Range 请求大到无法重试。
+    while (total + size - 1) // size > 20000 and size < _CHUNK_MAX:
+        size = min(size * 2, _CHUNK_MAX)
+    return max(min(size, _CHUNK_MAX), 1)
 
 
 def _chunk_len(index: int, chunk_size: int, total: int) -> int:
@@ -454,6 +456,8 @@ def _download_single(ctx: _DownloadCtx) -> bool:
         _fail_state(ctx, "single")
         log(f"[错误] 下载失败: {exc}")
         return False
+    finally:
+        session.close()
 
     bar.close()
     size = ctx.output.stat().st_size if ctx.output.exists() else 0
@@ -488,10 +492,16 @@ def _download_multi(ctx: _DownloadCtx, state: dict | None) -> bool:
 
     # 多连接模式要求目标文件已预分配为完整大小; 大小不符说明状态不可信。
     if not ctx.output.exists() or ctx.output.stat().st_size != ctx.total:
-        if ctx.output.exists():
-            ctx.output.unlink()
-        with open(ctx.output, "wb") as f:
-            f.truncate(ctx.total)
+        try:
+            if ctx.output.exists():
+                ctx.output.unlink()
+            with open(ctx.output, "wb") as f:
+                f.truncate(ctx.total)
+        except OSError as exc:
+            # 磁盘满 / 权限不足等预分配失败不能把异常抛给上层, 否则整批 URL 中断
+            log(f"[错误] 预分配文件失败: {exc}")
+            _fail_state(ctx, "multi", chunk_size, done)
+            return False
         done = set()
 
     missing = [i for i in range(nchunks) if i not in done]
@@ -541,7 +551,12 @@ def _download_multi(ctx: _DownloadCtx, state: dict | None) -> bool:
             ctx.ua,
             browser_headers=False,
         )
-        handle = open(ctx.output, "r+b", buffering=0)
+        try:
+            handle = open(ctx.output, "r+b", buffering=0)
+        except OSError as exc:
+            session.close()
+            log(f"[错误] 打开目标文件失败: {exc}")
+            return
         try:
             while not range_lost[0]:
                 try:
@@ -615,6 +630,7 @@ def _download_multi(ctx: _DownloadCtx, state: dict | None) -> bool:
                         break
         finally:
             handle.close()
+            session.close()
 
     threads = [
         threading.Thread(target=worker, daemon=True)
@@ -670,7 +686,10 @@ def download_one(url: str, output: Path, opts: DownloadOptions) -> bool:
 
     log(f"\n[下载] {url}")
     session = opts.session(browser_headers=False)
-    info = probe_download(session, url, opts.timeout)
+    try:
+        info = probe_download(session, url, opts.timeout)
+    finally:
+        session.close()
     total = int(info.get("total") or 0)
     range_ok = bool(info.get("range"))
     log(

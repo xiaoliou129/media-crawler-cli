@@ -172,6 +172,12 @@ class TestHelpers(unittest.TestCase):
         self.assertLessEqual(size, total)
         self.assertEqual(size % 65536, 0)
 
+    def test_choose_chunk_size_never_exceeds_max(self):
+        size = ct._choose_chunk_size(10 * 1024 ** 4, 8)
+        self.assertLessEqual(size, dl_mod._CHUNK_MAX)
+        self.assertGreater(size, 0)
+        self.assertEqual(size % 65536, 0)
+
     def test_chunk_len(self):
         self.assertEqual(ct._chunk_len(0, 100, 250), 100)
         self.assertEqual(ct._chunk_len(2, 100, 250), 50)
@@ -621,6 +627,32 @@ class TestVideoDownloadUrls(unittest.TestCase):
         ok = self._run(["https://x/a.mp4", "https://x/b.mp4"], [0, 0], method="ffmpeg")
         self.assertTrue(ok)
 
+    def test_missing_ffmpeg_does_not_abort_batch(self):
+        calls: list[list[str]] = []
+        attempts = {"n": 0}
+
+        def fake_run(cmd, capture=False):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def fake_require(name):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("未找到 ffmpeg")
+            return "ffmpeg"
+
+        with mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(media_mod, "require_bin", fake_require), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            res = ct.video_download_urls(
+                ["https://x/a.mp4", "https://x/b.mp4"],
+                ct.DownloadOptions(out_dir=self.out),
+                method="ffmpeg",
+            )
+        self.assertEqual((res.succeeded, res.failed), (1, 1))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(attempts["n"], 2)
+
     def test_ffmpeg_audio_only_command(self):
         self._run(["https://x/a.m4a"], [0], method="ffmpeg", audio_only=True, audio_format="mp3")
         cmd = self.cmds[0]
@@ -778,6 +810,29 @@ class TestVideoDownloadUrls(unittest.TestCase):
             )
         self.assertTrue(ok)
         self.assertIn("https://www.iqiyi.com/playShare.html?tvid=789", seen[0])
+
+    def test_video_audio_unknown_format_does_not_raise(self):
+        messages: list[str] = []
+        args = argparse.Namespace(
+            input="in.mp4", output=str(self.out / "out.ogg"), format="ogg", bitrate="192k"
+        )
+        with mock.patch.object(media_mod, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(
+                    media_mod, "run_command", side_effect=AssertionError("不应调用 ffmpeg")
+                ), mock.patch.object(core_mod, "log", messages.append):
+            media_mod.video_audio(args)
+        self.assertTrue(any("不支持" in m for m in messages), messages)
+
+    def test_video_info_handles_null_fields(self):
+        messages: list[str] = []
+        payload = '{"format":{"duration":null,"size":null,"bit_rate":null},"streams":[]}'
+        result = subprocess.CompletedProcess(["ffprobe"], 0, stdout=payload, stderr="")
+        args = argparse.Namespace(input="x.mp4")
+        with mock.patch.object(media_mod, "require_bin", lambda name: "ffprobe"), \
+                mock.patch.object(media_mod, "run_command", return_value=result), \
+                mock.patch.object(core_mod, "log", messages.append):
+            media_mod.video_info(args)
+        self.assertTrue(any("0.0 秒" in m for m in messages), messages)
 
 
 def _iqiyi_ev(payload: dict) -> str:
@@ -1788,6 +1843,7 @@ class TestDnsFallback(unittest.TestCase):
     def test_is_direct_http_media(self):
         self.assertTrue(media_mod._is_direct_http_media("https://x/a.mp4"))
         self.assertFalse(media_mod._is_direct_http_media("https://x/a.m3u8"))
+        self.assertFalse(media_mod._is_direct_http_media("https://x/a.mpd"))
         self.assertFalse(media_mod._is_direct_http_media("ftp://x/a.mp4"))
 
     def test_resolve_uses_doh_and_cache(self):
@@ -1846,6 +1902,25 @@ class TestDnsFallback(unittest.TestCase):
             )
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_fetch_media_catches_non_requests_errors(self):
+        class Sess:
+            headers: dict[str, str] = {}
+
+            def close(self):
+                pass
+
+        opts = mock.Mock(cookie_file=None, timeout=10, stealth="auto")
+        opts.session.return_value = Sess()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(
+                    media_mod.stealth_bridge, "download",
+                    side_effect=RuntimeError("stealth boom"),
+                ), mock.patch.object(media_mod, "log"):
+            self.assertIsNone(
+                media_mod._fetch_media_to_temp("https://x/a.mp4", Path(tmp), opts)
+            )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
 
 # ============================ 音乐下载 ============================
 class TestMusicDownload(unittest.TestCase):
@@ -1891,7 +1966,8 @@ class TestMusicDownload(unittest.TestCase):
         self.assertIn("mp3", cmd)
         outtmpl = cmd[cmd.index("-o") + 1]
         self.assertIn("%(artist,uploader,channel)s - %(title)s.%(ext)s", outtmpl)
-        self.assertNotIn("--print-to-file", cmd)
+        # 始终记录实际落盘文件, 用于统计成功数量与试听检测
+        self.assertIn("--print-to-file", cmd)
 
     def test_playlist_and_name_templates(self):
         self.assertTrue(self._run(ffprobe=False, playlist=True))
@@ -1954,6 +2030,27 @@ class TestMusicDownload(unittest.TestCase):
             second,
             first[:-2] + ["--cookies-from-browser", "edge", "https://x/a", "https://x/b"],
         )
+
+    def test_success_count_uses_actual_printed_files(self):
+        def fake_run(cmd, capture=False):
+            self.cmds.append(list(cmd))
+            info = Path(cmd[cmd.index("--print-to-file") + 2])
+            info.write_text(
+                "180.0\x1f/a.mp3\x1fa\n200.0\x1f/b.mp3\x1fb\n", encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(media_mod, "ensure_ytdlp", lambda: True), \
+                mock.patch.object(media_mod, "resolve_bin", lambda name, cfg=None: name), \
+                mock.patch.object(media_mod, "run_command", fake_run), \
+                mock.patch.object(core_mod, "log", self.log):
+            res = ct.music_download(
+                ["https://music.163.com/playlist?id=1"],
+                ct.DownloadOptions(out_dir=self.out),
+                detect_preview=False,
+            )
+        self.assertTrue(res.ok)
+        self.assertEqual((res.succeeded, res.failed), (2, 0))
 
 
 # ============================ 试听片段提示 ============================
@@ -2078,6 +2175,9 @@ class TestDownloaderResume(unittest.TestCase):
             def get(self, url, **kw):
                 return responses.pop(0)
 
+            def close(self):
+                pass
+
         with mock.patch.object(dl_mod, "make_session", lambda *a, **k: SeqSession()), \
                 mock.patch.object(dl_mod, "tqdm", lambda *a, **k: DummyBar()), \
                 mock.patch.object(core_mod, "log", lambda m: None):
@@ -2118,6 +2218,17 @@ class TestDownloaderResume(unittest.TestCase):
         ok = self._run_single(ctx, [FakeResponse(416, {"Content-Range": "bytes */50"})])
         self.assertTrue(ok)
         self.assertEqual(ctx.output.read_bytes(), b"x" * 50)
+
+    def test_multi_preallocation_error_returns_false(self):
+        ctx = self._ctx(total=100, content=b"x" * 10)
+        messages: list[str] = []
+        with mock.patch("builtins.open", side_effect=OSError("disk full")), \
+                mock.patch.object(dl_mod, "log", messages.append):
+            ok = dl_mod._download_multi(ctx, None)
+        self.assertFalse(ok)
+        self.assertFalse(ctx.output.exists())
+        self.assertFalse(ctx.state_path.exists())
+        self.assertTrue(any("disk full" in m for m in messages), messages)
 
 
 class TestAnalyzeUrl(unittest.TestCase):

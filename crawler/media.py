@@ -7,11 +7,8 @@ import os
 import shutil
 import sys
 import tempfile
-import time
 from pathlib import Path
 from urllib.parse import urlparse
-
-import requests
 
 from . import core
 from . import iqiyi as iqiyi_mod
@@ -69,7 +66,7 @@ def _is_direct_http_media(url: str) -> bool:
         return False
     if parsed.scheme not in ("http", "https"):
         return False
-    return not parsed.path.lower().endswith((".m3u8", ".m3u"))
+    return not parsed.path.lower().endswith((".m3u8", ".m3u", ".mpd"))
 
 
 def _ytdlp_header_args(opts: DownloadOptions) -> list[str]:
@@ -213,7 +210,8 @@ def _fetch_media_to_temp(
         log(f"[下载] HTTP 回退完成 ({human_size(size)})。")
         done = True
         return dest
-    except requests.RequestException as exc:
+    except Exception as exc:  # noqa: BLE001
+        # stealth/requests/磁盘写入都可能抛不同异常, 统一转成回退失败
         log(f"[提示] HTTP 下载失败: {exc}")
         return None
     finally:
@@ -429,7 +427,13 @@ def video_download_urls(
                 base_cmd += ["-o", outtmpl]
                 cmd = base_cmd + [effective_url]
             else:
-                ffmpeg = require_bin("ffmpeg")
+                try:
+                    ffmpeg = require_bin("ffmpeg")
+                except RuntimeError as exc:
+                    # 单个链接缺少 ffmpeg 不应中断整批 URL
+                    log(f"[错误] {exc}")
+                    failed += 1
+                    continue
                 target_container = (container or "mp4").strip().lower().lstrip(".")
                 ext = target_container
                 if audio_only:
@@ -597,16 +601,15 @@ def music_download(
         archive_path = Path(archive).expanduser()
         archive_path.parent.mkdir(parents=True, exist_ok=True)
         base_cmd += ["--download-archive", str(archive_path)]
-    info_path: Path | None = None
-    if detect_preview and resolve_bin("ffprobe"):
-        fd, info_name = tempfile.mkstemp(prefix="crawler_music_", suffix=".txt")
-        os.close(fd)
-        info_path = Path(info_name)
-        base_cmd += [
-            "--print-to-file",
-            "after_move:%(duration)s\x1f%(filepath)s\x1f%(title)s",
-            str(info_path),
-        ]
+    # 始终记录实际落盘文件: 既用于试听片段检测, 也用于统计真实成功数量
+    fd, info_name = tempfile.mkstemp(prefix="crawler_music_", suffix=".txt")
+    os.close(fd)
+    info_path = Path(info_name)
+    base_cmd += [
+        "--print-to-file",
+        "after_move:%(duration)s\x1f%(filepath)s\x1f%(title)s",
+        str(info_path),
+    ]
     base_cmd += ["--windows-filenames", "--no-overwrites", "-o", outtmpl]
     cmd = base_cmd + urls
 
@@ -637,16 +640,23 @@ def music_download(
         log("       1) 完全关闭浏览器后重试: --cookies-from-browser edge")
         log("       2) 用浏览器扩展导出 cookies.txt 或 JSON: --cookies-file cookies.txt")
         log("       注: Spotify/Apple Music/Tidal 等有 DRM, 不支持直接下载; 请用 YouTube Music/SoundCloud/Bandcamp 等。")
-        if info_path is not None:
-            info_path.unlink(missing_ok=True)
+        info_path.unlink(missing_ok=True)
         return DownloadResult(False)
     log("[完成] 音乐下载成功。")
-    if info_path is not None:
-        try:
+    succeeded = 0
+    try:
+        if detect_preview:
             _warn_preview_clips(info_path)
-        finally:
-            info_path.unlink(missing_ok=True)
-    return DownloadResult(True, len(urls), 0)
+        try:
+            text = info_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        succeeded = sum(1 for line in text.splitlines() if line.strip())
+    finally:
+        info_path.unlink(missing_ok=True)
+    if succeeded <= 0:
+        succeeded = len(urls)
+    return DownloadResult(True, succeeded, 0)
 
 
 def cmd_music(args: argparse.Namespace) -> None:
@@ -671,8 +681,8 @@ def video_merge(args: argparse.Namespace) -> None:
     ffmpeg = require_bin("ffmpeg")
     output = Path(args.output).expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = output.parent / f".crawlertool_merge_{int(time.time())}"
-    tmp_dir.mkdir(exist_ok=True)
+    # mkdtemp 保证并发合并时临时目录不会因秒级时间戳相同而碰撞
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".crawlertool_merge_", dir=str(output.parent)))
     try:
         inputs = list(args.files)
         if args.reencode:
@@ -731,7 +741,12 @@ def video_audio(args: argparse.Namespace) -> None:
     ffmpeg = require_bin("ffmpeg")
     output = Path(args.output).expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
-    codec = {"mp3": "libmp3lame", "m4a": "aac", "wav": "pcm_s16le", "flac": "flac"}[args.format]
+    codec = {"mp3": "libmp3lame", "m4a": "aac", "wav": "pcm_s16le", "flac": "flac"}.get(
+        getattr(args, "format", "")
+    )
+    if not codec:
+        log(f"[错误] 不支持的音频格式: {getattr(args, 'format', '')}")
+        return
     cmd = [ffmpeg, "-y", "-i", args.input, "-vn", "-c:a", codec]
     if args.format == "mp3":
         cmd += ["-b:a", args.bitrate]
@@ -757,13 +772,32 @@ def video_info(args: argparse.Namespace) -> None:
     except json.JSONDecodeError as exc:
         log(f"[错误] 解析 ffprobe 输出失败: {exc}")
         return
-    fmt = data.get("format", {})
+    def as_float(value) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def as_int(value) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    fmt = data.get("format")
+    if not isinstance(fmt, dict):
+        fmt = {}
     log(f"文件: {args.input}")
-    log(f"时长: {float(fmt.get('duration', 0)):.1f} 秒")
-    log(f"大小: {human_size(int(fmt.get('size', 0)))}")
-    log(f"码率: {human_size(int(fmt.get('bit_rate', 0)))}/s")
+    log(f"时长: {as_float(fmt.get('duration')):.1f} 秒")
+    log(f"大小: {human_size(as_int(fmt.get('size')))}")
+    log(f"码率: {human_size(as_int(fmt.get('bit_rate')))}/s")
     log("流信息:")
-    for stream in data.get("streams", []):
+    streams = data.get("streams")
+    if not isinstance(streams, list):
+        streams = []
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
         kind = stream.get("codec_type")
         codec = stream.get("codec_name")
         if kind == "video":
