@@ -20,7 +20,6 @@ from . import native
 from . import stealth as stealth_bridge
 from .headers import navigation_headers
 from .core import (
-    DEBUG,
     DownloadOptions,
     DownloadResult,
     _HTML_EXT,
@@ -52,6 +51,16 @@ __all__ = [
 _IMG_EXT = ("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg")
 _IMAGE_FORMATS = {"jpg": "jpg", "jpeg": "jpg", "png": "png", "webp": "webp", "bmp": "bmp"}
 _IMAGE_PIL_FORMAT = {"jpg": "JPEG", "png": "PNG", "webp": "WEBP", "bmp": "BMP"}
+MAX_IMAGE_WORKERS = 64
+
+
+def _is_image_response(content_type: str | None, url: str) -> bool:
+    """非图片 Content-Type 一律拒绝, 不能因为 URL 以 .jpg 结尾就放行错误页。"""
+    ctype = (content_type or "").strip().lower()
+    if ctype:
+        return "image" in ctype
+    # 服务端未给 Content-Type 时才退回扩展名判断
+    return urlparse(url).path.lower().endswith(tuple(_IMG_EXT))
 
 
 def normalize_image_format(fmt: str | None, default: str | None = None) -> str | None:
@@ -177,21 +186,15 @@ def download_image_list(
     target_format = normalize_image_format(convert_format)
     out_dir = Path(opts.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
-    workers = max(1, int(opts.workers))
+    workers = min(max(1, int(opts.workers)), MAX_IMAGE_WORKERS, max(1, len(urls)))
     limiter = RateLimiter(opts.speed_limit)
     log(f"[下载] 共 {len(urls)} 张图片 -> {out_dir}  (并发 {workers})")
 
     used: set[str] = set()
     name_lock = threading.Lock()
 
-    def reserve_name(url: str, idx: int) -> str:
+    def reserve_name(base: str, idx: int) -> str:
         """在锁内完成判重 + 占用, 避免并发线程写同名文件。"""
-        base = safe_name(name_from_url(url, f"image_{idx}"))
-        if target_format:
-            stem = os.path.splitext(base)[0] or f"image_{idx}"
-            base = f"{stem}.{target_format}"
-        elif "." not in base:
-            base += ".jpg"
         stem, ext = os.path.splitext(base)
         with name_lock:
             name = base
@@ -202,17 +205,22 @@ def download_image_list(
             used.add(name)
         return name
 
+    def normalize_base(raw: str, idx: int) -> str:
+        base = safe_name(raw, f"image_{idx}")
+        if target_format:
+            stem = os.path.splitext(base)[0] or f"image_{idx}"
+            base = f"{stem}.{target_format}"
+        elif "." not in base:
+            base += ".jpg"
+        return base
+
     def save_one(item: tuple[int, str]) -> str:
         idx, url = item
         if names is not None and 0 < idx <= len(names):
-            name = safe_name(names[idx - 1], f"image_{idx}")
-            if target_format:
-                stem = os.path.splitext(name)[0] or f"image_{idx}"
-                name = f"{stem}.{target_format}"
-            elif "." not in name:
-                name += ".jpg"
+            # 显式文件名同样要经过判重, 否则同名列表会并发写同一个文件
+            name = reserve_name(normalize_base(names[idx - 1], idx), idx)
         else:
-            name = reserve_name(url, idx)
+            name = reserve_name(normalize_base(name_from_url(url, f"image_{idx}"), idx), idx)
         dest = out_dir / name
         try:
             if url.lower().startswith("file:"):
@@ -230,21 +238,31 @@ def download_image_list(
                     backend=opts.stealth,
                 )
                 if resp is not None and resp.status < 400:
-                    if "image" not in resp.content_type and not urlparse(url).path.lower().endswith(tuple(_IMG_EXT)):
+                    if not _is_image_response(getattr(resp, "content_type", ""), url):
                         dest.unlink(missing_ok=True)
                         return f"[跳过] 非图片内容: {url}"
+                    limiter.consume(dest.stat().st_size)
                 else:
                     s = opts.session()
-                    r = s.get(url, stream=True, timeout=opts.timeout)
-                    r.raise_for_status()
-                    ctype = r.headers.get("Content-Type", "")
-                    if "image" not in ctype and not urlparse(url).path.lower().endswith(tuple(_IMG_EXT)):
-                        return f"[跳过] 非图片内容: {url}"
-                    with open(dest, "wb") as f:
-                        for chunk in r.iter_content(1024 * 32):
-                            if chunk:
-                                limiter.consume(len(chunk))
-                                f.write(chunk)
+                    try:
+                        r = s.get(url, stream=True, timeout=opts.timeout)
+                        try:
+                            r.raise_for_status()
+                            if not _is_image_response(r.headers.get("Content-Type", ""), url):
+                                return f"[跳过] 非图片内容: {url}"
+                            with open(dest, "wb") as f:
+                                for chunk in r.iter_content(1024 * 32):
+                                    if chunk:
+                                        limiter.consume(len(chunk))
+                                        f.write(chunk)
+                        finally:
+                            close_r = getattr(r, "close", None)
+                            if close_r is not None:
+                                close_r()
+                    finally:
+                        close_s = getattr(s, "close", None)
+                        if close_s is not None:
+                            close_s()
             if target_format:
                 convert_image_file(dest, target_format)
             if opts.min_kb > 0 and dest.stat().st_size < opts.min_kb * 1024:
@@ -265,8 +283,7 @@ def download_image_list(
                     ok += 1
                 else:
                     fail += 1
-                    if DEBUG:
-                        log(msg)
+                    log(msg)
                 bar.update(1)
     log(f"[完成] 成功 {ok} 张, 失败/跳过 {fail} 张。")
     return DownloadResult(fail == 0 and ok > 0, ok, fail)
@@ -275,6 +292,19 @@ def download_image_list(
 def cmd_images(args: argparse.Namespace) -> None:
     opts = DownloadOptions.from_args(args, out_dir=args.output)
     session = opts.session()
+    try:
+        _cmd_images_with_session(args, opts, session)
+    finally:
+        close = getattr(session, "close", None)
+        if close is not None:
+            close()
+
+
+def _cmd_images_with_session(
+    args: argparse.Namespace,
+    opts: DownloadOptions,
+    session,
+) -> None:
     exts = {e.strip().lower().lstrip(".") for e in args.ext.split(",") if e.strip()} or set(_IMG_EXT)
 
     pages: list[str] = []   # 需要抓取的网页
@@ -322,10 +352,15 @@ def cmd_images(args: argparse.Namespace) -> None:
                 page_url = resp.url or page
             if not page_html:
                 r = session.get(page, headers=nav_headers, timeout=opts.timeout)
-                r.raise_for_status()
-                r.encoding = r.apparent_encoding or r.encoding
-                page_html = r.text
-                page_url = r.url
+                try:
+                    r.raise_for_status()
+                    r.encoding = r.apparent_encoding or r.encoding
+                    page_html = r.text
+                    page_url = r.url
+                finally:
+                    close_r = getattr(r, "close", None)
+                    if close_r is not None:
+                        close_r()
             urls = extract_image_urls(page_html, page_url, exts)
             log(f"       发现 {len(urls)} 张图片")
             all_urls.extend(urls)

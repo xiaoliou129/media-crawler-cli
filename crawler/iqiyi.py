@@ -305,13 +305,23 @@ def resolve_iqiyi(
         }
         jar = getattr(session, "cookies", None)
         saved_cookies = None
-        if jar is not None and hasattr(jar, "clear"):
-            if hasattr(jar, "copy"):
-                try:
-                    saved_cookies = jar.copy()
-                except Exception:  # noqa: BLE001
-                    saved_cookies = None
-            jar.clear()
+        cleared = False
+        # 只有在成功备份后才清空, 否则宁可带着 Cookie 请求也不能永久清掉调用方的 Cookie
+        if (
+            jar is not None
+            and hasattr(jar, "clear")
+            and hasattr(jar, "copy")
+            and hasattr(jar, "update")
+        ):
+            try:
+                saved_cookies = jar.copy()
+                if saved_cookies is None:
+                    raise ValueError("cookie jar copy returned None")
+                jar.clear()
+                cleared = True
+            except Exception:  # noqa: BLE001
+                saved_cookies = None
+                cleared = False
         try:
             resp = _http_get(
                 session,
@@ -321,7 +331,7 @@ def resolve_iqiyi(
                 timeout=timeout,
             )
         finally:
-            if jar is not None and saved_cookies is not None and hasattr(jar, "update"):
+            if cleared and jar is not None and hasattr(jar, "update"):
                 try:
                     jar.update(saved_cookies)
                 except Exception:  # noqa: BLE001

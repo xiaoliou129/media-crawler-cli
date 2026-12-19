@@ -272,6 +272,19 @@ class TestDownloadAtomic(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertFalse(target.with_name(".file.bin.part").exists())
 
+    def test_error_status_does_not_replace_target(self):
+        target = Path(tempfile.mkdtemp()) / "file.bin"
+
+        def fake_run(url, *, out_path=None, **kwargs):
+            out_path.write_bytes(b"<html>503</html>")
+            return tls_fetch.Response(status=503, body=b"<html>503</html>")
+
+        with mock.patch.object(tls_fetch, "_run", fake_run):
+            resp = tls_fetch.download("https://example.com/a.bin", target)
+        self.assertEqual(resp.status, 503)
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_name(".file.bin.part").exists())
+
 
 class TestRetryPolicy(unittest.TestCase):
     def test_retries_on_503_then_succeeds(self):

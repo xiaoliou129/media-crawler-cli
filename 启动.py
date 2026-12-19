@@ -7,11 +7,14 @@ CrawlerTool PyQt6 图形外壳【增强完整版·修复优化】
 - 多行网址输入、队列执行、实时日志、配置持久化
 依赖：pip install PyQt6
 """
+import argparse
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
 from collections import namedtuple
 from PyQt6.QtCore import Qt, pyqtSignal, QProcess, QProcessEnvironment
@@ -72,166 +75,344 @@ def parse_entries(text: str):
 
 Field = namedtuple("Field", "key label kind flag default hint")
 
-# -------------------------- 命令元数据，全部参数UI化 --------------------------
-# 注意：choice 类型用 hint 以 "/" 分隔选项；选项中的空字符串表示“不使用该参数”，
-# UI 上会显示为 "(不使用)"。
-COMMANDS = {
-    "auto": {
-        "desc": "自动分析网址：文件 / 视频 / 图片 / 网页媒体",
-        "fields": [
-            Field("url", "网址", "url", None, "", "每行一个链接"),
-            Field("out", "输出目录", "dir", "-o", "", "留空使用当前目录"),
-            Field("dry_run", "只分析不下载", "check", "--dry-run", False, ""),
-            Field("workers", "图片并发数", "number", "-n", 12, ""),
-            Field("parts", "下载分块数", "number", "--parts", 8, ""),
-            Field("keep_parts", "保留续传状态文件", "check", "--keep-parts", False, ""),
-            Field("min_kb", "图片最小KB", "number", "--min-kb", 0, ""),
-            Field("ext", "图片扩展名", "text", "--ext", "jpg,jpeg,png,gif,webp,bmp", ""),
-            Field("limit", "媒体最大下载数", "number", "--limit", 0, "0=不限制"),
-            Field("method", "视频策略", "choice", "--method", "auto", "auto/ffmpeg/yt-dlp"),
-            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", "json/txt"),
-            Field("cookies_from_browser", "从浏览器读取Cookie", "choice",
-                  "--cookies-from-browser", "", "/edge/chrome/firefox/safari"),
-            Field("name", "输出文件名", "text", "--name", "", "不含扩展名"),
-            Field("audio_only", "仅下载音频", "check", "--audio-only", False, ""),
-            Field("audio_format", "音频格式", "choice", "--audio-format", "mp3",
-                  "mp3/m4a/opus/flac/wav/aac"),
-            Field("audio_quality", "音频质量", "text", "--audio-quality", "0", ""),
-            Field("playlist", "下载播放列表", "check", "--playlist", False, ""),
-            Field("douyin_limit", "抖音主页下载上限", "number", "--douyin-limit", 0, "0全部"),
-            Field("douyin_workers", "抖音并行数", "number", "--douyin-workers", 4, "并发下载线程"),
-            Field("collection", "B站合集数量", "opt_number", "--collection", "", "留空=只下当前视频；0=全部；N=前N个"),
-            Field("images_only", "仅处理图片", "check", "--images-only", False, ""),
-            Field("videos_only", "仅处理视频", "check", "--videos-only", False, ""),
-        ],
-    },
-    "file": {
-        "desc": "多线程断点续传文件下载器",
-        "fields": [
-            Field("url", "文件网址", "url", None, "", ""),
-            Field("out", "输出目录/文件", "dir", "-o", "", ""),
-            Field("parts", "分块连接数", "number", "-n", 8, ""),
-            Field("keep_parts", "保留续传状态", "check", "--keep-parts", False, ""),
-            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", ""),
-        ],
-    },
-    "images": {
-        "desc": "批量下载网页 / 列表中的图片",
-        "fields": [
-            Field("url", "网页/本地txt/html", "url", None, "", ""),
-            Field("out", "输出目录", "dir", "-o", "images", ""),
-            Field("workers", "并发数", "number", "-n", 12, ""),
-            Field("ext", "图片扩展名", "text", "--ext", "jpg,jpeg,png,gif,webp,bmp", ""),
-            Field("min_kb", "图片最小KB", "number", "--min-kb", 0, ""),
-            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", ""),
-        ],
-    },
-    "video": {
-        "desc": "视频 / 音频下载与处理",
-        "actions": ["download", "merge", "convert", "audio", "info"],
-        "fields": [
-            Field("url", "网址/本地文件", "url", None, "", "merge多行填本地文件路径"),
-            Field("out", "输出目录/文件", "save", "-o", "", ""),
-            Field("name", "输出文件名", "text", "--name", "", ""),
-            Field("method", "下载方式", "choice", "--method", "ffmpeg", "ffmpeg/yt-dlp"),
-            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", ""),
-            Field("cookies_from_browser", "浏览器读取Cookie", "choice",
-                  "--cookies-from-browser", "", "/edge/chrome/firefox/safari"),
-            Field("format", "yt-dlp格式筛选", "text", "--format", "", ""),
-            Field("container", "输出容器", "text", "--container", "mp4", ""),
-            Field("audio_only", "仅音频", "check", "--audio-only", False, ""),
-            Field("audio_format", "音频格式", "choice", "--audio-format", "mp3",
-                  "mp3/m4a/opus/flac/wav/aac"),
-            Field("codec", "视频编码", "text", "--codec", "copy", ""),
-            Field("crf", "CRF质量", "number", "--crf", 23, ""),
-            Field("width", "缩放宽度", "number", "--width", 0, "0不缩放"),
-            Field("height", "缩放高度", "number", "--height", 0, "0不缩放"),
-            Field("aac_adtstoasc", "AAC修复(m3u8)", "check", "--aac-adtstoasc", False, ""),
-            Field("reencode", "重新编码(merge)", "check", "--reencode", False, ""),
-            Field("fps", "帧率(convert)", "number", "--fps", 0, "0不修改"),
-            Field("no_audio", "去除音频(convert)", "check", "--no-audio", False, ""),
-            Field("bitrate", "音频码率(audio)", "text", "--bitrate", "192k", ""),
-        ],
-    },
-    "music": {
-        "desc": "下载音乐：单曲 / 专辑 / 播放列表",
-        "fields": [
-            Field("url", "音乐网址", "url", None, "", ""),
-            Field("out", "输出目录", "dir", "-o", "music", ""),
-            Field("audio_format", "音频格式", "choice", "--audio-format", "mp3",
-                  "mp3/m4a/opus/flac/wav/aac"),
-            Field("quality", "音频质量", "text", "--quality", "0", ""),
-            Field("playlist", "下载播放列表", "check", "--playlist", False, ""),
-            Field("name", "文件名/专辑目录名", "text", "--name", "", ""),
-            Field("source_format", "yt-dlp源格式", "text", "--source-format", "", ""),
-            Field("no_metadata", "不写入标签", "check", "--no-metadata", False, ""),
-            Field("no_cover", "不嵌入封面", "check", "--no-cover", False, ""),
-            Field("write_cover", "保存封面图片", "check", "--write-cover", False, ""),
-            Field("archive", "归档文件路径", "file", "--archive", "", ""),
-            Field("no_preview_check", "关闭试听片段检测", "check", "--no-preview-check", False, ""),
-            Field("cookies_file", "Cookie文件", "file", "--cookies-file", "", ""),
-            Field("cookies_from_browser", "浏览器读取Cookie", "choice",
-                  "--cookies-from-browser", "", "/edge/chrome/firefox/safari"),
-        ],
-    },
-    "wasm": {
-        "desc": "通用 WASM：发现模块 / 解析导出 / 调用签名函数",
-        "actions": ["inspect", "run", "discover"],
-        "fields": [
-            Field("url", "模块 / 网页 / HTML", "url", None, "",
-                  "本地 .wasm、http(s) 链接；discover 填网页"),
-            Field("export_name", "导出函数名", "text", "--export", "", "run 必填"),
-            Field("data", "文本输入", "text", "--data", "", "按 UTF-8 传入"),
-            Field("data_hex", "十六进制输入", "text", "--data-hex", "", "如 616263"),
-            Field("data_file", "二进制输入文件", "file", "--data-file", "", ""),
-            Field("args", "参数模式", "text", "--args", "bytes",
-                  "bytes / none / i32:ptr,len,..."),
-            Field("ret", "返回模式", "text", "--ret", "cstr",
-                  "cstr / i32 / i64 / void / cstr_len:x / fixed:addr:len"),
-            Field("malloc_export", "malloc 导出名", "text", "--malloc", "", ""),
-            Field("input_ptr", "输入地址", "text", "--ptr", "", "留空自动，如 0x1000"),
-            Field("init", "初始化导出", "text", "--init", "", "逗号分隔，如 __wasm_call_ctors"),
-            Field("exec_timeout", "执行超时秒", "number", "--exec-timeout", 20, ""),
-            Field("describe", "解析每个模块", "check", "--describe", False, "discover 用"),
-        ],
-    },
-    "config": {
-        "desc": "查看 / 设置 ffmpeg 工具路径",
-        "fields": [
-            Field("ffmpeg", "ffmpeg路径", "file", "--ffmpeg", "", ""),
-            Field("ffprobe", "ffprobe路径", "file", "--ffprobe", "", ""),
-            Field("ffplay", "ffplay路径", "file", "--ffplay", "", ""),
-            Field("autodetect", "自动检测ffmpeg", "check", "--autodetect", False, ""),
-        ],
-    },
-    "deps": {
-        "desc": "检查第三方库是否齐全（只检查）",
-        "fields": [],
-    },
+# 参数定义唯一来源是 crawler.cli.build_parser()：GUI 只补充中文标签/控件类型/提示，
+# 选项名、choices、默认值、必选性全部从 argparse 动作派生，避免与 CLI 漂移。
+COMMON_DESTS = (
+    "header", "cookie", "proxy", "timeout", "retries", "ua", "speed_limit",
+    "stealth", "stealth_js", "browser_visible", "browser_profile", "fingerprint",
+)
+POSITIONAL_DESTS = ("urls", "target", "files", "input")
+
+COMMAND_DESCS = {
+    "auto": "自动分析网址：文件 / 视频 / 图片 / 网页媒体",
+    "scan": "扫描网址接口并保存可复用站点配方",
+    "file": "多线程断点续传文件下载器",
+    "images": "批量下载网页 / 列表中的图片",
+    "video": "视频 / 音频下载与处理",
+    "music": "下载音乐：单曲 / 专辑 / 播放列表",
+    "wasm": "通用 WASM：发现模块 / 解析导出 / 调用签名函数",
+    "config": "查看 / 设置 ffmpeg 工具路径",
+    "deps": "检查第三方库是否齐全（只检查）",
 }
 
-# 公共网络高级参数，所有下载命令共用
-NET_FIELDS = [
-    Field("proxy", "代理地址", "text", "--proxy", "", "http://127.0.0.1:7890"),
-    Field("timeout", "超时秒数", "number", "--timeout", 30, ""),
-    Field("retries", "重试次数", "number", "--retries", 3, ""),
-    Field("ua", "User-Agent", "text", "--ua", "", "留空使用内置UA"),
-    Field("speed_limit", "下载限速", "text", "--speed-limit", "", "2M / 500K"),
-    Field("cookie", "Cookie字符串", "text", "--cookie", "", "name=value; ..."),
-    Field("header", "自定义请求头", "text", "-H", "", "如 Referer: https://x.com"),
-    Field("stealth", "TLS指纹后端", "choice", "--stealth", "", "/auto/curl_cffi/exe/off"),
-    Field("stealth_js", "无头浏览器反检测JS", "check", "--stealth-js", False, "实验性, 可能影响渲染"),
-    Field("browser_visible", "显示浏览器窗口", "check", "--browser-visible", False, "手动过安全验证用"),
-    Field("browser_profile", "浏览器配置目录", "dir", "--browser-profile", "", "留空用默认目录"),
-    Field("fingerprint", "设备指纹", "choice", "--fingerprint", "", "/auto/windows/macos/linux/off"),
-]
+# dest -> (中文标签, 提示)
+OPTION_UI = {
+    "header": ("自定义请求头", "如 Referer: https://x.com"),
+    "cookie": ("Cookie字符串", "name=value; ..."),
+    "proxy": ("代理地址", "http://127.0.0.1:7890"),
+    "timeout": ("超时秒数", ""),
+    "retries": ("重试次数", ""),
+    "ua": ("User-Agent", "留空使用内置UA"),
+    "speed_limit": ("下载限速", "2M / 500K"),
+    "stealth": ("TLS指纹后端", ""),
+    "stealth_js": ("无头浏览器反检测JS", "实验性, 可能影响渲染"),
+    "browser_visible": ("显示浏览器窗口", "手动过安全验证用"),
+    "browser_profile": ("浏览器配置目录", "留空用默认目录"),
+    "fingerprint": ("设备指纹", ""),
+    "output": ("输出目录", "留空使用当前目录"),
+    "workers": ("并发数", ""),
+    "parts": ("分块连接数", ""),
+    "keep_parts": ("保留续传状态文件", ""),
+    "min_kb": ("图片最小KB", ""),
+    "ext": ("图片扩展名", ""),
+    "limit": ("媒体最大下载数", "0=不限制"),
+    "method": ("下载方式", ""),
+    "cookies_from_browser": ("从浏览器读取Cookie", ""),
+    "cookie_file": ("Cookie文件", "json/txt"),
+    "name": ("输出文件名", "不含扩展名"),
+    "audio_only": ("仅下载音频", ""),
+    "audio_format": ("音频格式", ""),
+    "image_format": ("图片输出格式", "留空保留原格式"),
+    "video_format": ("视频输出格式", ""),
+    "audio_quality": ("音乐质量", "0 最好, 或 320K/192K"),
+    "playlist": ("下载播放列表", ""),
+    "collection": ("B站合集数量", "留空=只下当前; 0=全部; N=前N个"),
+    "douyin_limit": ("抖音主页下载上限", "0=全部"),
+    "douyin_workers": ("抖音并行数", "作品数>8 时生效"),
+    "images_only": ("仅处理图片", ""),
+    "videos_only": ("仅处理视频", ""),
+    "dry_run": ("只分析不下载", ""),
+    "recipe_dir": ("配方保存目录", "留空用 sites/"),
+    "no_save": ("只扫描不保存配方", ""),
+    "no_scripts": ("不下载页面JS脚本", ""),
+    "max_scripts": ("最多抓取脚本数", ""),
+    "max_candidates": ("最多探测候选数", ""),
+    "format": ("格式筛选", ""),
+    "container": ("输出容器", ""),
+    "codec": ("视频编码", "copy 或 libx264"),
+    "crf": ("CRF质量", "越小越好"),
+    "width": ("缩放宽度", "0=不缩放"),
+    "height": ("缩放高度", "0=不缩放"),
+    "aac_adtstoasc": ("AAC修复(m3u8)", ""),
+    "reencode": ("重新编码(merge)", ""),
+    "fps": ("帧率(convert)", "0=不修改"),
+    "no_audio": ("去除音频", ""),
+    "bitrate": ("音频码率", "192k; wav/flac 无效"),
+    "quality": ("音频质量", "0 最好, 或 320K/192K"),
+    "source_format": ("yt-dlp源格式", "留空 bestaudio/best"),
+    "no_metadata": ("不写入标签", ""),
+    "no_cover": ("不嵌入封面", ""),
+    "write_cover": ("保存封面图片", ""),
+    "archive": ("归档文件", "避免重复下载"),
+    "no_preview_check": ("关闭试听片段检测", ""),
+    "ffmpeg": ("ffmpeg路径", ""),
+    "ffprobe": ("ffprobe路径", ""),
+    "ffplay": ("ffplay路径", ""),
+    "autodetect": ("自动检测ffmpeg", ""),
+    "export_name": ("导出函数名", "run 必填"),
+    "data": ("文本输入", "按 UTF-8 传入"),
+    "data_hex": ("十六进制输入", "如 616263"),
+    "data_file": ("二进制输入文件", ""),
+    "args": ("参数模式", "bytes / none / i32:ptr,len,..."),
+    "ret": ("返回模式", "cstr / i32 / i64 / void ..."),
+    "malloc_export": ("malloc 导出名", ""),
+    "input_ptr": ("输入地址", "留空自动, 如 0x1000"),
+    "init": ("初始化导出", "逗号分隔, 如 __wasm_call_ctors"),
+    "exec_timeout": ("执行超时秒", ""),
+    "describe": ("解析每个模块", "discover 用"),
+}
+
+# (子命令, 动作, dest) -> 标签覆盖（同一 dest 在不同子命令语义不同时用）
+LABEL_OVERRIDE = {
+    ("auto", "", "workers"): "图片并发数",
+    ("auto", "", "parts"): "下载分块数",
+    ("video", "download", "format"): "yt-dlp格式筛选",
+    ("video", "audio", "format"): "音频格式",
+    ("video", "merge", "output"): "输出文件",
+    ("video", "convert", "output"): "输出视频",
+    ("video", "audio", "output"): "输出音频文件",
+    ("images", "", "output"): "输出目录",
+    ("file", "", "output"): "输出目录/文件",
+}
+
+# (子命令, 动作) -> (位置参数标签, 提示)
+POSITIONAL_UI = {
+    ("auto", ""): ("网址", "每行一个链接"),
+    ("scan", ""): ("待扫描网址", "每行一个链接"),
+    ("file", ""): ("文件网址", "每行一个链接"),
+    ("images", ""): ("网页/本地txt/html", "每行一个目标"),
+    ("video", "download"): ("视频网址", "每行一个链接"),
+    ("video", "merge"): ("视频文件(按顺序)", "每行一个文件"),
+    ("video", "convert"): ("输入视频", "每行一个文件"),
+    ("video", "audio"): ("输入视频", "每行一个文件"),
+    ("video", "info"): ("媒体文件", "每行一个文件"),
+    ("music", ""): ("音乐网址", "每行一个链接"),
+    ("wasm", "inspect"): ("模块路径/网址", "本地 .wasm 或 http(s)"),
+    ("wasm", "run"): ("模块路径/网址", "本地 .wasm 或 http(s)"),
+    ("wasm", "discover"): ("网页/本地HTML", "URL 或文件路径"),
+}
+
+# 无 choices 但希望用下拉框的字段（首项空串 = 不使用）
+CHOICE_OVERRIDE = {
+    "cookies_from_browser": ["", "edge", "chrome", "firefox", "safari"],
+}
+
+
+def _primary_flag(action) -> str:
+    longs = [s for s in action.option_strings if s.startswith("--")]
+    return longs[0] if longs else action.option_strings[0]
+
+
+def _field_kind(sub: str, act: str, dest: str, action):
+    if dest == "output" and sub == "video" and act in ("merge", "convert", "audio"):
+        return "save"
+    if dest in ("ffmpeg", "ffprobe", "ffplay", "data_file", "archive"):
+        return "file"
+    if dest in ("browser_profile", "recipe_dir"):
+        return "dir"
+    if action.nargs == 0:
+        return "check"
+    if action.choices is not None or dest in CHOICE_OVERRIDE:
+        return "choice"
+    if action.type is int:
+        return "opt_number" if action.nargs == "?" else "number"
+    if action.type is float:
+        return "float"
+    return "text"
+
+
+def _normalize_default(kind: str, default, required: bool):
+    if kind == "check":
+        return bool(default)
+    if isinstance(default, (list, tuple, dict, set)):
+        # append/多值参数的默认容器不能显示成 "[]" 之类文本
+        return ""
+    if kind == "number":
+        return int(default) if default is not None else 0
+    if kind == "float":
+        return float(default) if default is not None else 0.0
+    if kind == "opt_number":
+        return "" if default is None else str(int(default))
+    if kind == "choice":
+        if default is None:
+            return ""
+        return str(default)
+    return "" if default is None else str(default)
+
+
+def _derive_field(sub: str, act: str, action, positional: bool = False) -> Field:
+    dest = action.dest
+    if positional:
+        label, hint = POSITIONAL_UI.get((sub, act), ("输入", "每行一个"))
+        return Field("url", label, "url", None, "", hint)
+    label, hint = OPTION_UI.get(dest, (dest.replace("_", " "), ""))
+    label = LABEL_OVERRIDE.get((sub, act, dest), label)
+    kind = _field_kind(sub, act, dest, action)
+    if kind == "choice":
+        options = CHOICE_OVERRIDE.get(dest)
+        if options is None:
+            options = [str(x) for x in (action.choices or [])]
+            if action.default is None and not action.required:
+                options = [""] + options
+        hint = "/".join(options)
+        default = _normalize_default(kind, action.default, action.required)
+        if default not in options:
+            default = options[0] if options else ""
+    else:
+        default = _normalize_default(kind, action.default, action.required)
+    return Field(dest, label, kind, _primary_flag(action), default, hint)
+
+
+def _derive_fields(sub: str, act: str, parser) -> list[Field]:
+    fields: list[Field] = []
+    optionals: list[Field] = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction) or action.dest == "help":
+            continue
+        if not action.option_strings:
+            if action.dest in POSITIONAL_DESTS:
+                fields.append(_derive_field(sub, act, action, positional=True))
+            continue
+        if action.dest in COMMON_DESTS:
+            continue
+        optionals.append(_derive_field(sub, act, action))
+    return fields + optionals
+
+
+def _derive_net_fields(sample_parser) -> list[Field]:
+    by_dest = {}
+    for action in sample_parser._actions:
+        if action.option_strings and action.dest in COMMON_DESTS:
+            # 公共参数统一用 (cmd="", act="") 的规则，避免按子命令切 kind
+            field = _derive_field("", "", action)
+            if field.key == "output":
+                continue
+            by_dest[action.dest] = field
+    return [by_dest[d] for d in COMMON_DESTS if d in by_dest]
+
+
+def load_cli_metadata():
+    """从 crawler.cli.build_parser() 派生 COMMANDS 与 NET_FIELDS。"""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from crawler.cli import build_parser
+
+    parser = build_parser()
+    subs = None
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subs = action.choices
+            break
+    if not subs:
+        raise RuntimeError("crawler.cli.build_parser() 没有子命令")
+
+    commands: dict[str, dict] = {}
+    net_fields: list[Field] | None = None
+    for sub, sp in subs.items():
+        nested = None
+        for action in sp._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                nested = action.choices
+                break
+        supports_net = any(
+            a.option_strings and a.dest in COMMON_DESTS for a in sp._actions
+        )
+        if supports_net and net_fields is None:
+            net_fields = _derive_net_fields(sp)
+        entry: dict = {"desc": COMMAND_DESCS.get(sub, sub), "net": supports_net}
+        if nested:
+            entry["actions"] = list(nested.keys())
+            entry["fields_by_action"] = {
+                act: _derive_fields(sub, act, asp) for act, asp in nested.items()
+            }
+            entry["net_by_action"] = {
+                act: any(
+                    a.option_strings and a.dest in COMMON_DESTS for a in asp._actions
+                )
+                for act, asp in nested.items()
+            }
+        else:
+            entry["fields"] = _derive_fields(sub, "", sp)
+        commands[sub] = entry
+    if not net_fields:
+        raise RuntimeError("crawler.cli 公共网络参数缺失")
+    return commands, net_fields
+
+
+COMMANDS, NET_FIELDS = load_cli_metadata()
+
+
+def _version_key(name: str):
+    nums = re.findall(r"\d+", name)
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def _python_exes_in(base: str):
+    out = []
+    try:
+        entries = sorted(os.listdir(base), key=_version_key, reverse=True)
+    except OSError:
+        return out
+    for name in entries:
+        low = name.lower()
+        p = os.path.join(base, name)
+        if low.startswith("python3") and os.path.isdir(p):
+            for fn in ("python.exe", "python3.exe"):
+                exe = os.path.join(p, fn)
+                if os.path.isfile(exe):
+                    out.append(exe)
+        elif low in ("python.exe", "python3.exe") and os.path.isfile(p):
+            out.append(p)
+    return out
+
+
+def _common_python_paths():
+    """冻结版自身不是解释器，PATH 缺失时再探测常见安装位置。"""
+    paths = []
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "")
+        if local:
+            paths.extend(_python_exes_in(os.path.join(local, "Programs", "Python")))
+        for root in (
+            os.environ.get("ProgramFiles", ""),
+            os.environ.get("ProgramFiles(x86)", ""),
+            "C:\\",
+        ):
+            if root:
+                paths.extend(_python_exes_in(root))
+    else:
+        for p in (
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python",
+            "/usr/bin/python",
+        ):
+            paths.append(p)
+    return paths
 
 
 def python_exe() -> str:
     if getattr(sys, "frozen", False):
-        for name in ("python", "python3"):
+        env = os.environ.get("CRAWLERTOOL_PYTHON", "").strip()
+        if env and os.path.isfile(env):
+            return env
+        for name in ("python", "python3", "py"):
             p = shutil.which(name)
             if p:
+                return p
+        for p in _common_python_paths():
+            if os.path.isfile(p):
                 return p
         return "python"
     exe = sys.executable or "python"
@@ -265,6 +446,62 @@ def format_cmd_for_log(args) -> str:
             return '"' + s.replace('"', '\\"') + '"'
         return s
     return " ".join(q(a) for a in args)
+
+
+LEGACY_FIELD_ALIASES = {"out": "output", "cookies_file": "cookie_file"}
+
+
+def migrate_cached_fields(cache):
+    """迁移旧版状态文件中的字段 key，避免升级后参数丢失。"""
+    if not isinstance(cache, dict):
+        return {}
+    out = {}
+    for sub, vals in cache.items():
+        if not isinstance(vals, dict):
+            continue
+        fixed = dict(vals)
+        for old, new in LEGACY_FIELD_ALIASES.items():
+            if old in fixed:
+                if new not in fixed:
+                    fixed[new] = fixed[old]
+                fixed.pop(old, None)
+        out[sub] = fixed
+    return out
+
+
+def _stop_process_tree(proc, new_group: bool = False) -> None:
+    """结束子进程以及它派生的 ffmpeg / yt-dlp 等整棵进程树。"""
+    if proc is None:
+        return
+    try:
+        pid = int(proc.processId())
+    except Exception:
+        pid = 0
+    if os.name == "nt":
+        if pid > 0:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=5,
+                )
+            except Exception:
+                pass
+    elif pid > 0:
+        try:
+            if new_group:
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    try:
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+    except Exception:
+        pass
 
 
 class UrlTextEdit(QPlainTextEdit):
@@ -426,12 +663,16 @@ class CrawlerWindow(QMainWindow):
         self.field_widgets = {}
         self.net_widgets = {}
         self.current_sub = None
+        self.current_action = ""
+        self._loading = True
+        self._proc_group = False
         self.proc = None
         self._queue = []
         self._total = 0
         self._index = 0
         self._build_ui()
         self._load_state()
+        self._loading = False
         if self.current_sub is None:
             self._on_cmd_changed(self.cmd_combo.currentText())
 
@@ -460,7 +701,7 @@ class CrawlerWindow(QMainWindow):
 
         self.action_label = QLabel("子命令：")
         self.action_combo = QComboBox()
-        self.action_combo.addItems(["download", "merge", "convert", "audio", "info"])
+        self.action_combo.currentTextChanged.connect(self._on_action_changed)
         row.addWidget(self.action_label)
         row.addWidget(self.action_combo)
         self.action_label.hide()
@@ -590,6 +831,17 @@ class CrawlerWindow(QMainWindow):
                 w.setValue(int(f.default or 0))
             h.addWidget(w)
             h.addStretch()
+        elif f.kind == "float":
+            w = QDoubleSpinBox()
+            w.setRange(0, 9999)
+            w.setDecimals(2)
+            w.setSingleStep(0.5)
+            try:
+                w.setValue(float(val))
+            except (ValueError, TypeError):
+                w.setValue(float(f.default or 0))
+            h.addWidget(w)
+            h.addStretch()
         elif f.kind == "opt_number":
             w = QLineEdit()
             w.setValidator(QIntValidator(0, 99999, w))
@@ -612,32 +864,95 @@ class CrawlerWindow(QMainWindow):
             h.addWidget(w, 1)
         return cell, w
 
-    def _on_cmd_changed(self, sub: str):
-        if self.current_sub:
-            self.cache[self.current_sub] = self._collect_values()
-        self.current_sub = sub
+    def _fields_for(self, sub: str, action: str = ""):
         info = COMMANDS[sub]
+        if info.get("actions"):
+            return info.get("fields_by_action", {}).get(action, [])
+        return info.get("fields", [])
+
+    def _net_enabled(self, sub: str, action: str | None = None) -> bool:
+        info = COMMANDS.get(sub)
+        if not info:
+            return False
+        if info.get("actions"):
+            if action is None:
+                action = self.current_action
+            return bool(info.get("net_by_action", {}).get(action, False))
+        return bool(info.get("net"))
+
+    def _sync_net_group(self):
+        self.net_group.setVisible(self._net_enabled(self.current_sub))
+
+    def _cache_key(self, sub=None, action=None) -> str:
+        sub = self.current_sub if sub is None else sub
+        info = COMMANDS.get(sub or "", {})
+        if info.get("actions"):
+            action = self.current_action if action is None else action
+            return f"{sub}:{action}"
+        return sub or ""
+
+    def _stash_current(self):
+        if self._loading or not self.current_sub:
+            return
+        if COMMANDS[self.current_sub].get("actions") and not self.current_action:
+            return
+        self.cache[self._cache_key(self.current_sub, self.current_action)] = (
+            self._collect_values()
+        )
+
+    def _apply_command(self, sub: str, preferred_action: str = ""):
+        info = COMMANDS[sub]
+        self.current_sub = sub
         self.desc_label.setText(info["desc"])
-        show_action = bool(info.get("actions"))
-        if show_action:
-            self.action_combo.clear()
-            self.action_combo.addItems(info["actions"])
+        actions = list(info.get("actions") or [])
+        self.action_combo.blockSignals(True)
+        self.action_combo.clear()
+        if actions:
+            self.action_combo.addItems(actions)
+            if preferred_action in actions:
+                self.action_combo.setCurrentText(preferred_action)
+        self.action_combo.blockSignals(False)
+        self.current_action = self.action_combo.currentText() if actions else ""
+        show_action = bool(actions)
         self.action_label.setVisible(show_action)
         self.action_combo.setVisible(show_action)
-        self._rebuild_params(sub)
+        self._rebuild_params()
+        self._sync_net_group()
 
-    def _rebuild_params(self, sub: str):
+    def _on_cmd_changed(self, sub: str):
+        if sub not in COMMANDS:
+            return
+        self._stash_current()
+        self._apply_command(sub)
+
+    def _on_action_changed(self, action: str):
+        if not self.current_sub or action == self.current_action:
+            return
+        self._stash_current()
+        self.current_action = action
+        self._rebuild_params()
+        self._sync_net_group()
+
+    def _rebuild_params(self):
+        sub = self.current_sub
+        if not sub:
+            return
         while self.param_layout.count():
             item = self.param_layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
         self.field_widgets.clear()
-        info = COMMANDS[sub]
-        saved = self.cache.get(sub, {})
+        action = self.current_action
+        fields = self._fields_for(sub, action)
+        key = self._cache_key(sub, action)
+        saved = self.cache.get(key)
+        if not isinstance(saved, dict):
+            legacy = self.cache.get(sub)
+            saved = legacy if isinstance(legacy, dict) else {}
         grid_row = 0
         col = 0
-        for f in info["fields"]:
+        for f in fields:
             if f.kind == "url":
                 if col != 0:
                     grid_row += 1
@@ -668,8 +983,7 @@ class CrawlerWindow(QMainWindow):
         vals = {}
         if not self.current_sub:
             return vals
-        info = COMMANDS[self.current_sub]
-        for f in info["fields"]:
+        for f in self._fields_for(self.current_sub, self.current_action):
             w = self.field_widgets.get(f.key)
             if w is None:
                 continue
@@ -678,7 +992,7 @@ class CrawlerWindow(QMainWindow):
             elif f.kind == "choice":
                 data = w.currentData()
                 vals[f.key] = "" if data is None else str(data)
-            elif f.kind == "number":
+            elif f.kind in ("number", "float"):
                 vals[f.key] = w.value()
             elif f.kind == "url" and isinstance(w, MultiUrlEdit):
                 vals[f.key] = w.text()
@@ -697,7 +1011,7 @@ class CrawlerWindow(QMainWindow):
             elif f.kind == "choice":
                 data = w.currentData()
                 vals[f.key] = "" if data is None else str(data)
-            elif f.kind == "number":
+            elif f.kind in ("number", "float"):
                 vals[f.key] = w.value()
             else:
                 vals[f.key] = w.text().strip()
@@ -706,7 +1020,8 @@ class CrawlerWindow(QMainWindow):
     def _build_task_list(self):
         tool = self.tool_edit.text().strip() or DEFAULT_TOOL
         sub = self.cmd_combo.currentText()
-        action = self.action_combo.currentText() if sub in ("video", "wasm") else ""
+        info = COMMANDS[sub]
+        action = self.current_action if info.get("actions") else ""
         url_w = self.field_widgets.get("url")
         entries = []
         if isinstance(url_w, MultiUrlEdit):
@@ -715,7 +1030,8 @@ class CrawlerWindow(QMainWindow):
         values = self._collect_values()
         net_vals = self._collect_net_values()
         values.pop("url", None)
-        info = COMMANDS[sub]
+        fields = self._fields_for(sub, action)
+        net_on = self._net_enabled(sub, action)
         bulk = (sub == "video" and action == "merge")
 
         # 拆分兜底参数：全局参数前移，其余后置；GUI 无意义的丢弃
@@ -732,12 +1048,12 @@ class CrawlerWindow(QMainWindow):
         def build_arg_list(positional_items):
             # 顶层全局参数必须在子命令之前（argparse 约束）
             args = [tool] + global_tokens + [sub]
-            if sub in ("video", "wasm"):
+            if info.get("actions"):
                 args.append(action)
             pos = list(positional_items)
             opts = []
 
-            for f in info["fields"]:
+            for f in fields:
                 if f.key == "url" or not f.flag:
                     continue
                 val = values.get(f.key)
@@ -760,17 +1076,19 @@ class CrawlerWindow(QMainWindow):
                     continue
                 opts.extend([f.flag, sval])
 
-            for nf in NET_FIELDS:
-                nv = net_vals.get(nf.key)
-                if nf.kind == "check":
-                    if bool(nv):
-                        opts.append(nf.flag)
-                    continue
-                if nv is None or nv == "":
-                    continue
-                if nf.kind == "number" and int(nv) == int(nf.default):
-                    continue
-                opts.extend([nf.flag, str(nv)])
+            if net_on:
+                for nf in NET_FIELDS:
+                    nv = net_vals.get(nf.key)
+                    if nf.kind == "check":
+                        if bool(nv):
+                            opts.append(nf.flag)
+                        continue
+                    if nv is None:
+                        continue
+                    sval = str(nv)
+                    if sval == "" or sval == str(nf.default):
+                        continue
+                    opts.extend([nf.flag, sval])
 
             args += pos + opts
             args += local_tokens
@@ -794,7 +1112,8 @@ class CrawlerWindow(QMainWindow):
         # 校验：命令有 url 字段时，必须至少填一个条目
         sub = self.cmd_combo.currentText()
         info = COMMANDS[sub]
-        need_input = any(f.kind == "url" for f in info["fields"])
+        action = self.current_action if info.get("actions") else ""
+        need_input = any(f.kind == "url" for f in self._fields_for(sub, action))
         url_w = self.field_widgets.get("url")
         if need_input and isinstance(url_w, MultiUrlEdit):
             url_w.clean_now()
@@ -826,6 +1145,13 @@ class CrawlerWindow(QMainWindow):
         self.append_log(prefix + "$ " + format_cmd_for_log([python_exe()] + args))
         self.status_label.setText(f"运行中 {self._index}/{self._total}" if self._total > 1 else "运行中…")
         self.proc = QProcess(self)
+        self._proc_group = False
+        if os.name != "nt" and hasattr(self.proc, "setChildProcessModifier"):
+            try:
+                self.proc.setChildProcessModifier(os.setsid)
+                self._proc_group = True
+            except Exception:
+                self._proc_group = False
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONIOENCODING", "utf-8")
@@ -848,7 +1174,7 @@ class CrawlerWindow(QMainWindow):
     def stop(self):
         self._queue.clear()
         if self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
-            self.proc.kill()
+            _stop_process_tree(self.proc, self._proc_group)
             self.status_label.setText("正在停止…")
 
     def _on_output(self):
@@ -871,6 +1197,7 @@ class CrawlerWindow(QMainWindow):
     def _cleanup_proc(self):
         p = self.proc
         self.proc = None
+        self._proc_group = False
         if p is not None:
             try:
                 p.deleteLater()
@@ -920,29 +1247,36 @@ class CrawlerWindow(QMainWindow):
         self.log_view.clear()
 
     def open_out(self):
-        w = self.field_widgets.get("out")
+        w = self.field_widgets.get("output")
         out = w.text().strip() if hasattr(w, "text") else ""
         if not out:
             out = os.getcwd()
+        kind = ""
+        for f in self._fields_for(self.current_sub, self.current_action):
+            if f.key == "output":
+                kind = f.kind
+                break
+        target = out
+        if os.path.isfile(target) or (kind == "save" and not os.path.isdir(target)):
+            target = os.path.dirname(os.path.abspath(target))
         try:
-            os.makedirs(out, exist_ok=True)
+            os.makedirs(target, exist_ok=True)
             if os.name == "nt":
-                os.startfile(out)
+                os.startfile(target)
             elif sys.platform == "darwin":
-                os.system(f'open "{out}"')
+                os.system(f'open "{target}"')
             else:
-                os.system(f'xdg-open "{out}"')
+                os.system(f'xdg-open "{target}"')
         except Exception as e:
             QMessageBox.warning(self, "打开失败", str(e))
 
     def _save_state(self):
-        if self.current_sub:
-            self.cache[self.current_sub] = self._collect_values()
+        self._stash_current()
         self.net_cache = self._collect_net_values()
         payload = {
             "tool": self.tool_edit.text(),
             "cmd": self.cmd_combo.currentText(),
-            "action": self.action_combo.currentText(),
+            "action": self.current_action,
             "extra": self.extra_edit.text(),
             "fields": self.cache,
             "net": self.net_cache,
@@ -960,20 +1294,23 @@ class CrawlerWindow(QMainWindow):
         except Exception:
             return
         if isinstance(d.get("fields"), dict):
-            self.cache = d["fields"]
+            self.cache = migrate_cached_fields(d["fields"])
         if isinstance(d.get("net"), dict):
             self.net_cache = d["net"]
             self._build_net_fields()
         tool = d.get("tool")
         if tool:
             self.tool_edit.setText(tool)
-        action = d.get("action")
-        if action:
-            self.action_combo.setCurrentText(action)
-        self.extra_edit.setText(d.get("extra", ""))
+        self.extra_edit.setText(d.get("extra", "") or "")
         cmd = d.get("cmd")
-        if cmd in COMMANDS:
-            self.cmd_combo.setCurrentText(cmd)
+        if cmd not in COMMANDS:
+            cmd = self.cmd_combo.currentText()
+        saved_action = d.get("action") if isinstance(d.get("action"), str) else ""
+        self.cmd_combo.blockSignals(True)
+        self.cmd_combo.setCurrentText(cmd)
+        self.cmd_combo.blockSignals(False)
+        # 先应用命令重新填充 action 列表，再恢复保存的 action，避免被重置为第一项
+        self._apply_command(cmd, saved_action)
 
     def closeEvent(self, event):
         busy = self.proc and self.proc.state() != QProcess.ProcessState.NotRunning
@@ -983,7 +1320,7 @@ class CrawlerWindow(QMainWindow):
                 event.ignore()
                 return
             self._queue.clear()
-            self.proc.kill()
+            _stop_process_tree(self.proc, self._proc_group)
             self.proc.waitForFinished(1200)
             self._cleanup_proc()
         self._save_state()

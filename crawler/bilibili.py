@@ -568,8 +568,11 @@ def _download_via_api(
         audio_path: Path | None = None
         if audio_stream is not None:
             candidate = tmpdir / "audio.m4s"
-            if _download_stream(_stream_urls(audio_stream), candidate, opts, headers, cookie):
-                audio_path = candidate
+            if not _download_stream(_stream_urls(audio_stream), candidate, opts, headers, cookie):
+                # 音频流失败时不能静默 mux 成无声 mp4 并报成功
+                core.log("[错误] 音频流下载失败，放弃本次下载。")
+                return False
+            audio_path = candidate
         return _mux_av(video_path, audio_path, out_dir / f"{stem}.mp4", opts)
 
 

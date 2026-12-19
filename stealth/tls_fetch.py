@@ -586,6 +586,10 @@ def _write_atomic(path, fetch_to: Callable[[Path], Response]) -> Response:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+    # 4xx/5xx 是错误页, 不能覆盖/落盘成目标文件; 调用方按返回的 status 判断失败
+    if resp.status >= 400:
+        tmp_path.unlink(missing_ok=True)
+        return resp
     os.replace(tmp_path, out_path)
     return resp
 

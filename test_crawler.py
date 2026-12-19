@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import socket
@@ -289,6 +290,17 @@ class TestDownloadImageList(unittest.TestCase):
         self.assertEqual(len(names), 12)
         self.assertEqual(len(set(names)), 12, names)
 
+    def test_duplicate_explicit_names_are_reserved(self):
+        a = (self.src / "a.jpg").as_uri()
+        b = (self.src / "b.png").as_uri()
+        opts = ct.DownloadOptions(out_dir=self.root / "dup")
+        with mock.patch.object(img_mod, "tqdm", DummyBar), mock.patch.object(img_mod, "log"):
+            res = ct.download_image_list([a, b], opts, names=["001.jpg", "001.jpg"])
+        self.assertEqual((res.succeeded, res.failed), (2, 0))
+        names = sorted(p.name for p in (self.root / "dup").iterdir())
+        self.assertEqual(len(names), 2, names)
+        self.assertEqual(names[0], "001.jpg")
+
     def test_min_kb_skip(self):
         url = (self.src / "a.jpg").as_uri()
         res = self._download([url], min_kb=1)
@@ -340,6 +352,89 @@ class TestDownloadImageList(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             ct.download_image_list([], opts, convert_format="tiff")
+
+    def test_stealth_non_image_content_type_rejected_even_with_jpg_url(self):
+        url = "https://example.com/page.jpg"
+        out = self.root / "ctype_stealth"
+        opts = ct.DownloadOptions(out_dir=out)
+
+        def fake_download(u, dest, **kwargs):
+            Path(dest).write_bytes(b"<html>login</html>")
+            return type("Resp", (), {"status": 200, "content_type": "text/html"})()
+
+        with mock.patch.object(img_mod.stealth_bridge, "download", fake_download), \
+                mock.patch.object(img_mod, "tqdm", DummyBar), \
+                mock.patch.object(img_mod, "log") as fake_log:
+            res = ct.download_image_list([url], opts)
+        self.assertEqual((res.succeeded, res.failed), (0, 1))
+        self.assertEqual(list(out.iterdir()), [])
+        self.assertTrue(any("非图片内容" in str(c.args[0]) for c in fake_log.call_args_list))
+
+    def test_requests_fallback_rejects_non_image_and_closes_resources(self):
+        url = "https://example.com/page.jpg"
+        out = self.root / "ctype_req"
+        opts = ct.DownloadOptions(out_dir=out)
+
+        class Resp:
+            headers = {"Content-Type": "text/html; charset=utf-8"}
+            closed = False
+
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, size):
+                yield b"<html>login</html>"
+
+            def close(self):
+                self.closed = True
+
+        class Sess:
+            closed = False
+
+            def __init__(self):
+                self.resp = Resp()
+
+            def get(self, *a, **kw):
+                return self.resp
+
+            def close(self):
+                self.closed = True
+
+        sess = Sess()
+        opts.session = lambda **kw: sess
+        with mock.patch.object(img_mod.stealth_bridge, "download", return_value=None), \
+                mock.patch.object(img_mod, "tqdm", DummyBar), \
+                mock.patch.object(img_mod, "log"):
+            res = ct.download_image_list([url], opts)
+        self.assertEqual((res.succeeded, res.failed), (0, 1))
+        self.assertEqual(list(out.iterdir()), [])
+        self.assertTrue(sess.closed)
+        self.assertTrue(sess.resp.closed)
+
+    def test_stealth_success_applies_rate_limit(self):
+        url = "https://example.com/pic.jpg"
+        out = self.root / "rate"
+        opts = ct.DownloadOptions(out_dir=out)
+        consumed = []
+
+        class Limiter:
+            def __init__(self, rate):
+                pass
+
+            def consume(self, amount):
+                consumed.append(amount)
+
+        def fake_download(u, dest, **kwargs):
+            Path(dest).write_bytes(b"123456")
+            return type("Resp", (), {"status": 200, "content_type": "image/jpeg"})()
+
+        with mock.patch.object(img_mod.stealth_bridge, "download", fake_download), \
+                mock.patch.object(img_mod, "RateLimiter", Limiter), \
+                mock.patch.object(img_mod, "tqdm", DummyBar), \
+                mock.patch.object(img_mod, "log"):
+            res = ct.download_image_list([url], opts)
+        self.assertEqual((res.succeeded, res.failed), (1, 0))
+        self.assertEqual(consumed, [6])
 
 
 # ============================ 图片: cmd_images 本地 HTML ============================
@@ -445,6 +540,51 @@ class TestCmdImagesLocalHtml(unittest.TestCase):
             self.assertEqual(len(captured["urls"]), 2)
             self.assertTrue(captured["urls"][0].startswith("file://"))
             self.assertEqual(captured["urls"][1], "https://x.com/q.png")
+
+    def test_page_fallback_closes_response_and_session(self):
+        class Resp:
+            status_code = 200
+            headers = {}
+            url = "https://example.com/page"
+            text = '<img src="https://example.com/a.jpg">'
+            encoding = "utf-8"
+            apparent_encoding = "utf-8"
+            closed = False
+
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        class Sess:
+            closed = False
+
+            def __init__(self):
+                self.resp = Resp()
+
+            def get(self, *a, **kw):
+                return self.resp
+
+            def close(self):
+                self.closed = True
+
+        sess = Sess()
+        parser = ct.build_parser()
+        args = parser.parse_args(["images", "https://example.com/page", "-o", str(self.tmp_dir())])
+        opts = ct.DownloadOptions(out_dir=Path(args.output))
+        opts.session = lambda **kw: sess
+        with mock.patch.object(img_mod.DownloadOptions, "from_args", return_value=opts), \
+                mock.patch.object(img_mod.stealth_bridge, "get", return_value=None), \
+                mock.patch.object(img_mod, "download_image_list", return_value=ct.DownloadResult(True)), \
+                mock.patch.object(img_mod, "log"):
+            ct.cmd_images(args)
+        self.assertTrue(sess.closed)
+        self.assertTrue(sess.resp.closed)
+
+    @staticmethod
+    def tmp_dir() -> str:
+        return tempfile.mkdtemp()
 
 
 # ============================ 视频下载: 命令与返回值 ============================
@@ -918,6 +1058,54 @@ class TestIqiyi(unittest.TestCase):
         api_call = session.calls[-1]
         self.assertEqual(api_call["headers"]["Cookie"], "")
         self.assertEqual(api_call["headers"]["Referer"], page_url)
+
+    def test_resolve_iqiyi_does_not_clear_uncopyable_jar(self):
+        page_url = "https://m.iqiyi.com/playShare.html?tvid=5385440692978500"
+        session = _FakeIqiyiSession({
+            iqiyi_mod._VIDEO_INFO_URL: _FakeIqiyiResponse(status_code=404, payload={}),
+            iqiyi_mod._ACCELERATOR_URL: _FakeIqiyiResponse(
+                payload={"ev": _iqiyi_ev({})}
+            ),
+        })
+
+        class _NoCopyJar:
+            cleared = False
+
+            def clear(self):
+                self.cleared = True
+
+        session.cookies = _NoCopyJar()
+        with self.assertRaises(iqiyi_mod.IqiyiError):
+            iqiyi_mod.resolve_iqiyi(page_url, session, timeout=5)
+        self.assertFalse(session.cookies.cleared)
+
+    def test_resolve_iqiyi_does_not_clear_jar_when_copy_returns_none(self):
+        page_url = "https://m.iqiyi.com/playShare.html?tvid=5385440692978500"
+        session = _FakeIqiyiSession({
+            iqiyi_mod._VIDEO_INFO_URL: _FakeIqiyiResponse(status_code=404, payload={}),
+            iqiyi_mod._ACCELERATOR_URL: _FakeIqiyiResponse(
+                payload={"ev": _iqiyi_ev({})}
+            ),
+        })
+
+        class _NoneCopyJar:
+            cleared = False
+            updated = False
+
+            def copy(self):
+                return None
+
+            def clear(self):
+                self.cleared = True
+
+            def update(self, values):
+                self.updated = True
+
+        session.cookies = _NoneCopyJar()
+        with self.assertRaises(iqiyi_mod.IqiyiError):
+            iqiyi_mod.resolve_iqiyi(page_url, session, timeout=5)
+        self.assertFalse(session.cookies.cleared)
+        self.assertFalse(session.cookies.updated)
 
     def test_resolve_iqiyi_errors(self):
         page_url = "https://www.iqiyi.com/playShare.html?tvid=123"
@@ -3484,6 +3672,31 @@ class TestBilibiliFallback(unittest.TestCase):
         self.assertTrue(result.ok)
         api.assert_not_called()
 
+    def test_download_via_api_audio_failure_is_error(self):
+        dash = {
+            "video": [{"bandwidth": 100, "baseUrl": "https://v"}],
+            "audio": [{"bandwidth": 100, "baseUrl": "https://a"}],
+        }
+        opts = core_mod.DownloadOptions(out_dir=Path(tempfile.mkdtemp()))
+
+        def fake_stream(urls, dest, *a, **k):
+            if "https://a" in urls:
+                return False
+            dest.write_bytes(b"v")
+            return True
+
+        with mock.patch.object(core_mod, "make_session", lambda *a, **k: mock.Mock()), \
+                mock.patch.object(
+                    bili_mod, "_get_json",
+                    side_effect=[{"pages": [{"cid": 1, "page": 1}]}, {"dash": dash}],
+                ), \
+                mock.patch.object(bili_mod, "_download_stream", side_effect=fake_stream), \
+                mock.patch.object(bili_mod, "_mux_av",
+                                  side_effect=AssertionError("不应 mux 无声视频")), \
+                mock.patch.object(core_mod, "log", lambda m: None):
+            ok = bili_mod._download_via_api("BV1xx", 1, opts)
+        self.assertFalse(ok)
+
 
 # ============================ 统一请求头 ============================
 class TestHeaders(unittest.TestCase):
@@ -4669,6 +4882,98 @@ class TestWasm(unittest.TestCase):
             args = cli_mod.build_parser().parse_args(["wasm", "discover", str(page)])
             args.func(args)
         self.assertIn("https://cdn.example.com/x.wasm", logs.text)
+
+
+class TestGuiMetadata(unittest.TestCase):
+    """启动.py(GUI) 与 CLI 参数同源、状态恢复与参数过滤的回归。"""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        path = Path(__file__).with_name("启动.py")
+        spec = importlib.util.spec_from_file_location("crawler_gui_test_module", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cls.gui = module
+
+    def _fields(self, sub, action=""):
+        info = self.gui.COMMANDS[sub]
+        if info.get("actions"):
+            return {f.key: f for f in info["fields_by_action"][action]}
+        return {f.key: f for f in info["fields"]}
+
+    def test_commands_include_scan_and_cli_derived_formats(self):
+        commands = self.gui.COMMANDS
+        self.assertIn("scan", commands)
+        auto = self._fields("auto")
+        self.assertIn("image_format", auto)
+        self.assertIn("video_format", auto)
+        audio = self._fields("video", "audio")
+        self.assertEqual(audio["format"].hint, "mp3/m4a/wav/flac")
+        self.assertEqual(audio["format"].label, "音频格式")
+        download = self._fields("video", "download")
+        self.assertEqual(download["audio_format"].hint, "mp3/m4a/wav/flac")
+        music = self._fields("music")
+        self.assertEqual(music["audio_format"].hint, "mp3/m4a/flac/wav/opus")
+        scan = self._fields("scan")
+        self.assertIn("url", scan)
+        self.assertIn("recipe_dir", scan)
+        # 网络公共参数只附加给支持的子命令/动作
+        self.assertTrue(commands["video"]["net_by_action"]["download"])
+        for act in ("merge", "convert", "audio", "info"):
+            self.assertFalse(commands["video"]["net_by_action"][act], act)
+        self.assertFalse(commands["config"]["net"])
+        self.assertFalse(commands["deps"]["net"])
+        self.assertTrue(commands["images"]["net"])
+
+    def test_window_restores_saved_action_and_builds_filtered_command(self):
+        from PyQt6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        gui = self.gui
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            state.write_text(
+                json.dumps({
+                    "tool": str(Path(__file__).with_name("CrawlerTool.py")),
+                    "cmd": "video",
+                    "action": "merge",
+                    "extra": "",
+                    "fields": {
+                        "video:merge": {"url": "a.mp4\nb.mp4", "output": str(Path(tmp) / "merged.mp4")},
+                        "video:audio": {"url": "v.mp4", "output": str(Path(tmp) / "a.mp3")},
+                    },
+                    "net": {"proxy": "http://127.0.0.1:7890"},
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    self.assertEqual(win.current_sub, "video")
+                    self.assertEqual(win.current_action, "merge")
+                    self.assertIn("url", win.field_widgets)
+                    self.assertNotIn("format", win.field_widgets)
+                    self.assertTrue(win.net_group.isHidden())
+                    tasks = win._build_task_list()
+                    self.assertEqual(len(tasks), 1)
+                    cmd = tasks[0]
+                    self.assertIn("merge", cmd)
+                    self.assertNotIn("--proxy", cmd)
+                    self.assertIn("a.mp4", cmd)
+                    self.assertIn("b.mp4", cmd)
+                    self.assertIn("--output", cmd)
+                    self.assertIn(str(Path(tmp) / "merged.mp4"), cmd)
+                    # 切换 action 再切回时各自缓存不串，且 action 列表来自 CLI
+                    win.action_combo.setCurrentText("download")
+                    self.assertEqual(win.current_action, "download")
+                    self.assertFalse(win.net_group.isHidden())
+                    win.cmd_combo.setCurrentText("music")
+                    self.assertIn("audio_format", win.field_widgets)
+                finally:
+                    win.close()
+                    app.processEvents()
 
 
 if __name__ == "__main__":
