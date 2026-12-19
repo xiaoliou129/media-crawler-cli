@@ -17,6 +17,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -5486,6 +5488,218 @@ class TestWasm(unittest.TestCase):
             self.assertIsNone(
                 wasm_mod.fetch_module("https://example.com/404.wasm", fail, directory=root)
             )
+
+    def test_fetch_cache_ttl_refreshes_expired(self):
+        class Response:
+            status_code = 200
+            content = _wasm_fixture()
+
+            def raise_for_status(self):
+                pass
+
+        class Session:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, url, timeout=30):
+                self.calls.append(url)
+                return Response()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            index_path = root / "index.json"
+            session = Session()
+            url = "https://example.com/ttl.wasm"
+            first = wasm_mod.fetch_module(url, session, directory=root)
+            self.assertIsNotNone(first)
+            data = json.loads(index_path.read_text("utf-8"))
+            old_time = int(time.time()) - wasm_mod._CACHE_TTL - 10
+            data[url]["fetched_at"] = old_time
+            index_path.write_text(json.dumps(data), "utf-8")
+
+            second = wasm_mod.fetch_module(url, session, directory=root)
+            self.assertEqual(second, first)
+            self.assertEqual(len(session.calls), 2)
+            refreshed = json.loads(index_path.read_text("utf-8"))[url]["fetched_at"]
+            self.assertGreater(refreshed, old_time)
+
+    def test_index_updates_merge_without_fixed_temp_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            index_path = root / "index.json"
+            original_write = wasm_mod._write_index
+
+            def slow_write(path, data):
+                time.sleep(0.05)
+                original_write(path, data)
+
+            with mock.patch.object(wasm_mod, "_write_index", side_effect=slow_write):
+                threads = [
+                    threading.Thread(
+                        target=wasm_mod._update_index,
+                        args=(index_path, f"https://example.com/{name}.wasm", {"sha256": name}),
+                    )
+                    for name in ("one", "two")
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+            data = wasm_mod._read_index(index_path)
+            self.assertEqual(
+                set(data),
+                {"https://example.com/one.wasm", "https://example.com/two.wasm"},
+            )
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["index.json"])
+
+    def test_fetch_module_owned_session_and_response_closed(self):
+        class Response:
+            status_code = 200
+            content = _wasm_fixture()
+
+            def __init__(self):
+                self.closed = False
+
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        class Session:
+            def __init__(self):
+                self.calls = []
+                self.responses = []
+
+            def get(self, url, timeout=30):
+                self.calls.append(url)
+                response = Response()
+                self.responses.append(response)
+                return response
+
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            owned = Session()
+            owned.closed = False
+            with mock.patch.object(wasm_mod.core, "make_session", return_value=owned) as make:
+                path = wasm_mod.fetch_module(
+                    "https://example.com/owned.wasm", directory=root
+                )
+            self.assertIsNotNone(path)
+            make.assert_called_once_with()
+            self.assertTrue(owned.responses[0].closed)
+            self.assertTrue(owned.closed)
+
+            external = Session()
+            external.closed = False
+            path2 = wasm_mod.fetch_module(
+                "https://example.com/external.wasm", external, directory=root
+            )
+            self.assertIsNotNone(path2)
+            self.assertTrue(external.responses[0].closed)
+            self.assertFalse(external.closed)
+
+    def test_payload_limit_is_independent_and_reported(self):
+        fake_proc = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+        with mock.patch.object(wasm_mod, "exe_path", return_value=Path("fake-wasmrun.exe")):
+            with mock.patch.object(wasm_mod, "_MAX_PAYLOAD_BYTES", 4):
+                with mock.patch.object(wasm_mod.subprocess, "run", return_value=fake_proc) as run:
+                    error = {}
+                    self.assertIsNone(
+                        wasm_mod.run(self.module, "sign", b"12345", error=error)
+                    )
+                    run.assert_not_called()
+                    self.assertEqual(error["stage"], "payload")
+                with mock.patch.object(wasm_mod.subprocess, "run", return_value=fake_proc) as run:
+                    self.assertEqual(wasm_mod.run(self.module, "sign", b"1234"), b"")
+                    run.assert_called_once()
+
+    def test_run_reports_exit_code_stderr_and_timeout(self):
+        for rc in (2, 3, 4):
+            fake_proc = mock.Mock(
+                returncode=rc, stdout=b"", stderr=f"failure-{rc}".encode("utf-8")
+            )
+            error = {}
+            with mock.patch.object(wasm_mod, "exe_path", return_value=Path("fake-wasmrun.exe")), \
+                    mock.patch.object(wasm_mod.subprocess, "run", return_value=fake_proc):
+                self.assertIsNone(wasm_mod.run(self.module, "sign", b"abc", error=error))
+            self.assertEqual(error["returncode"], rc)
+            self.assertIn(f"failure-{rc}", error["stderr"])
+
+        error = {}
+        with mock.patch.object(wasm_mod, "exe_path", return_value=Path("fake-wasmrun.exe")), \
+                mock.patch.object(
+                    wasm_mod.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired("wasmrun", 1),
+                ):
+            self.assertIsNone(wasm_mod.run(self.module, "sign", b"abc", error=error))
+        self.assertEqual(error["stage"], "timeout")
+
+    def test_cli_wasm_commands_close_sessions_and_report_exit_code(self):
+        class Resp:
+            def __init__(self):
+                self.text = "<html></html>"
+                self.url = "https://example.com/"
+                self.closed = False
+
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        class Sess:
+            def __init__(self):
+                self.closed = False
+                self.resp = Resp()
+
+            def get(self, *args, **kwargs):
+                return self.resp
+
+            def close(self):
+                self.closed = True
+
+        parser = cli_mod.build_parser()
+        logs = LogCapture()
+        with mock.patch.object(core_mod, "log", logs):
+            inspect_session = Sess()
+            with mock.patch.object(cli_mod, "_wasm_session", return_value=inspect_session), \
+                    mock.patch.object(cli_mod, "_wasm_module", return_value=None):
+                parser.parse_args(["wasm", "inspect", "x.wasm"]).func(
+                    parser.parse_args(["wasm", "inspect", "x.wasm"])
+                )
+            self.assertTrue(inspect_session.closed)
+
+            run_session = Sess()
+            args = parser.parse_args(
+                ["wasm", "run", str(self.module), "--export", "sign"]
+            )
+
+            def fake_run(*a, **kw):
+                kw["error"].update(
+                    {"stage": "run", "returncode": 4, "stderr": "unknown import env.ext"}
+                )
+                return None
+
+            with mock.patch.object(cli_mod, "_wasm_session", return_value=run_session), \
+                    mock.patch.object(cli_mod, "_wasm_module", return_value=self.module), \
+                    mock.patch.object(wasm_mod, "run", side_effect=fake_run):
+                args.func(args)
+            self.assertTrue(run_session.closed)
+            self.assertIn("退出码 4", logs.text)
+            self.assertIn("unknown import env.ext", logs.text)
+
+            discover_session = Sess()
+            with mock.patch.object(cli_mod, "_wasm_session", return_value=discover_session):
+                args = parser.parse_args(["wasm", "discover", "https://example.com/"])
+                args.func(args)
+            self.assertTrue(discover_session.closed)
+            self.assertTrue(discover_session.resp.closed)
 
     def test_cli_parser(self):
         parser = cli_mod.build_parser()

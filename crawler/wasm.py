@@ -23,6 +23,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -44,8 +45,11 @@ __all__ = [
 _EXE_NAME = "wasmrun.exe"
 _TIMEOUT = 20.0
 _MAX_MODULE_BYTES = 32 * 1024 * 1024
+_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
+_CACHE_TTL = 7 * 24 * 60 * 60
 _DEFAULT_INPUT_PTR = 0x1000
 _CACHE_INDEX = "index.json"
+_INDEX_LOCK = threading.RLock()
 
 _MISSING = object()
 _exe_cache: object = _MISSING
@@ -150,12 +154,52 @@ def _read_index(path: Path) -> dict:
 
 
 def _write_index(path: Path, data: dict) -> None:
-    try:
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        pass
+    tmp_name: str | None = None
+    with _INDEX_LOCK:
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=str(path.parent),
+                prefix=".index_",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_name = handle.name
+                handle.write(json.dumps(data, ensure_ascii=False, indent=2))
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_name, path)
+            tmp_name = None
+        except OSError:
+            pass
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+
+def _update_index(path: Path, url: str, entry: dict) -> None:
+    """在锁内重新读取并合并索引, 避免并发下载互相覆盖条目。"""
+    with _INDEX_LOCK:
+        data = _read_index(path)
+        data[url] = entry
+        _write_index(path, data)
+
+
+def _index_entry_fresh(entry, now: float | None = None) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    fetched_at = entry.get("fetched_at")
+    if isinstance(fetched_at, bool) or not isinstance(fetched_at, (int, float)):
+        return False
+    age = (time.time() if now is None else now) - float(fetched_at)
+    return 0 <= age <= _CACHE_TTL
 
 
 def fetch_module(url: str, session=None, timeout: float = 30.0, directory: Path | None = None) -> Path | None:
@@ -166,19 +210,20 @@ def fetch_module(url: str, session=None, timeout: float = 30.0, directory: Path 
     index_path = root / _CACHE_INDEX
     index = _read_index(index_path)
     entry = index.get(url)
-    if isinstance(entry, dict):
+    if _index_entry_fresh(entry):
         digest = entry.get("sha256")
         if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
             cached = root / f"{digest}.wasm"
             if cached.is_file() and cached.stat().st_size > 8:
                 return cached
+    content = None
+    response = None
+    owned_session = None
     try:
         if session is None:
-            import requests
-
-            response = session = requests.get(url, timeout=timeout)
-        else:
-            response = session.get(url, timeout=timeout)
+            owned_session = core.make_session()
+            session = owned_session
+        response = session.get(url, timeout=timeout)
         status = getattr(response, "status_code", 200)
         if isinstance(status, int) and status >= 400:
             return None
@@ -189,6 +234,21 @@ def fetch_module(url: str, session=None, timeout: float = 30.0, directory: Path 
             content = response.text.encode("utf-8")
     except Exception:  # noqa: BLE001 - 网络失败一律回退
         return None
+    finally:
+        if response is not None:
+            close = getattr(response, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+        if owned_session is not None:
+            close_session = getattr(owned_session, "close", None)
+            if close_session is not None:
+                try:
+                    close_session()
+                except Exception:  # noqa: BLE001
+                    pass
     if not isinstance(content, (bytes, bytearray)):
         return None
     if len(content) > _MAX_MODULE_BYTES or len(content) < 8:
@@ -198,18 +258,32 @@ def fetch_module(url: str, session=None, timeout: float = 30.0, directory: Path 
     digest = hashlib.sha256(content).hexdigest()
     target = root / f"{digest}.wasm"
     if not target.is_file():
+        tmp_name = None
         try:
-            tmp = root / f"{digest}.tmp"
-            tmp.write_bytes(bytes(content))
-            os.replace(tmp, target)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{digest[:12]}_", suffix=".tmp", dir=str(root)
+            )
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(bytes(content))
+            os.replace(tmp_name, target)
+            tmp_name = None
         except OSError:
             return None
-    index[url] = {
-        "sha256": digest,
-        "size": len(content),
-        "fetched_at": int(time.time()),
-    }
-    _write_index(index_path, index)
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+    _update_index(
+        index_path,
+        url,
+        {
+            "sha256": digest,
+            "size": len(content),
+            "fetched_at": int(time.time()),
+        },
+    )
     return target
 
 
@@ -430,6 +504,7 @@ def run(
     input_ptr: int | None = None,
     init=(),
     timeout: float = _TIMEOUT,
+    error: dict | None = None,
 ) -> bytes | None:
     """在独立进程里执行 wasm 导出函数, 返回原始结果字节; 失败返回 None。
 
@@ -457,7 +532,14 @@ def run(
         payload = payload.encode("utf-8")
     if not isinstance(payload, (bytes, bytearray)):
         return None
-    if len(payload) > _MAX_MODULE_BYTES:
+    if len(payload) > _MAX_PAYLOAD_BYTES:
+        if error is not None:
+            error.update(
+                {
+                    "stage": "payload",
+                    "message": f"输入数据超过上限 ({_MAX_PAYLOAD_BYTES} 字节)",
+                }
+            )
         return None
     path = Path(module)
     if not path.is_file():
@@ -495,14 +577,33 @@ def run(
             [str(exe), "run"],
             input=request,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=timeout,
             creationflags=creationflags,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except subprocess.TimeoutExpired as exc:
+        if error is not None:
+            error.update({"stage": "timeout", "message": f"执行超时: {exc}"})
+        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        if error is not None:
+            error.update({"stage": "exec", "message": f"无法启动运行器: {exc}"})
         return None
     if proc.returncode != 0:
+        raw_err = getattr(proc, "stderr", b"") or b""
+        if isinstance(raw_err, (bytes, bytearray)):
+            stderr_text = bytes(raw_err).decode("utf-8", "replace").strip()
+        else:
+            stderr_text = str(raw_err).strip()
+        if error is not None:
+            error.update(
+                {
+                    "stage": "run",
+                    "returncode": proc.returncode,
+                    "stderr": stderr_text,
+                }
+            )
         return None
     line = proc.stdout.strip()
     if not line:
@@ -510,6 +611,8 @@ def run(
     try:
         return base64.b64decode(line, validate=True)
     except (ValueError, TypeError):
+        if error is not None:
+            error.update({"stage": "decode", "message": "运行器输出不是合法 base64"})
         return None
 
 

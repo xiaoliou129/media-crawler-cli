@@ -580,6 +580,15 @@ def _wasm_session(args: argparse.Namespace):
     return DownloadOptions.from_args(args).session()
 
 
+def _wasm_close(session) -> None:
+    close = getattr(session, "close", None)
+    if close is not None:
+        try:
+            close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _wasm_signature(function: dict) -> str:
     params = ", ".join(function.get("params") or [])
     results = ", ".join(function.get("results") or [])
@@ -587,7 +596,11 @@ def _wasm_signature(function: dict) -> str:
 
 
 def cmd_wasm_inspect(args: argparse.Namespace) -> None:
-    path = _wasm_module(args, _wasm_session(args))
+    session = _wasm_session(args)
+    try:
+        path = _wasm_module(args, session)
+    finally:
+        _wasm_close(session)
     if path is None:
         return
     desc = wasm_mod.describe(path)
@@ -623,7 +636,11 @@ def cmd_wasm_inspect(args: argparse.Namespace) -> None:
 
 
 def cmd_wasm_run(args: argparse.Namespace) -> None:
-    path = _wasm_module(args, _wasm_session(args))
+    session = _wasm_session(args)
+    try:
+        path = _wasm_module(args, session)
+    finally:
+        _wasm_close(session)
     if path is None:
         return
     export = (getattr(args, "export_name", "") or "").strip()
@@ -660,6 +677,7 @@ def cmd_wasm_run(args: argparse.Namespace) -> None:
             return
     init = tuple(part.strip() for part in (args.init or "").split(",") if part.strip())
 
+    error: dict = {}
     result = wasm_mod.run(
         path,
         export,
@@ -670,9 +688,26 @@ def cmd_wasm_run(args: argparse.Namespace) -> None:
         input_ptr=input_ptr,
         init=init,
         timeout=float(args.exec_timeout or 20),
+        error=error,
     )
     if result is None:
-        log("[错误] 执行失败: 检查导出名/参数模式/返回模式, 或模块依赖的导入/初始化。")
+        rc = error.get("returncode")
+        stderr = str(error.get("stderr") or "").strip()
+        if error.get("stage") in ("timeout", "exec", "payload"):
+            reason = str(error.get("message") or "执行失败")
+        elif rc == 2:
+            reason = "参数或输入编码错误 (退出码 2)"
+        elif rc == 3:
+            reason = "模块解析、加载或执行失败 (退出码 3)"
+        elif rc == 4:
+            reason = "模块导入无法解析 (退出码 4)"
+        else:
+            reason = "检查导出名/参数模式/返回模式, 或模块依赖的导入/初始化"
+        if rc is not None and rc not in (2, 3, 4):
+            reason += f" (退出码 {rc})"
+        log(f"[错误] 执行失败: {reason}")
+        if stderr:
+            log(f"       {stderr}")
         return
     if args.ret == "void":
         log("[结果] (无返回值)")
@@ -697,54 +732,61 @@ def cmd_wasm_discover(args: argparse.Namespace) -> None:
         log("[错误] 请指定网页 URL 或本地 HTML 路径。")
         return
     session = _wasm_session(args)
-    if target.lower().startswith(("http://", "https://")):
-        try:
-            resp = session.get(
-                target,
-                headers=navigation_headers(url=target),
-                timeout=float(args.timeout or 30),
-            )
-            resp.raise_for_status()
-        except Exception as exc:  # noqa: BLE001
-            log(f"[错误] 页面抓取失败: {exc}")
-            return
-        html = resp.text
-        base_url = resp.url or target
-    else:
-        page = Path(target).expanduser()
-        try:
-            html = page.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            log(f"[错误] 读取页面失败: {exc}")
-            return
-        base_url = page.resolve().as_uri()
+    try:
+        if target.lower().startswith(("http://", "https://")):
+            resp = None
+            try:
+                resp = session.get(
+                    target,
+                    headers=navigation_headers(url=target),
+                    timeout=float(args.timeout or 30),
+                )
+                resp.raise_for_status()
+                html = resp.text
+                base_url = resp.url or target
+            except Exception as exc:  # noqa: BLE001
+                log(f"[错误] 页面抓取失败: {exc}")
+                return
+            finally:
+                if resp is not None:
+                    _wasm_close(resp)
+        else:
+            page = Path(target).expanduser()
+            try:
+                html = page.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                log(f"[错误] 读取页面失败: {exc}")
+                return
+            base_url = page.resolve().as_uri()
 
-    urls = wasm_mod.discover(html, base_url)
-    if not urls:
-        log("[提示] 页面里没有发现 .wasm 地址。")
-        return
-    log(f"[发现] {len(urls)} 个 .wasm 模块:")
-    for url in urls:
-        log(f"       {url}")
-    if not args.describe:
-        return
-    for url in urls:
-        path = wasm_mod.fetch_module(url, session, timeout=float(args.timeout or 30))
-        if path is None:
-            log(f"[失败] 下载或校验失败: {url}")
-            continue
-        desc = wasm_mod.describe(path)
-        if desc is None:
-            log(f"[失败] 不是有效的 WASM 模块: {url}")
-            continue
-        candidates = wasm_mod.candidate_exports(desc)
-        names = ", ".join(item["name"] for item in candidates) or "(未发现明显的签名函数)"
-        log(f"       {url}")
-        log(
-            f"         大小 {desc['size']} 字节, 导出函数 {len(desc['functions'])} 个,"
-            f" 导入 {len(desc['imports'])} 项"
-        )
-        log(f"         候选: {names}")
+        urls = wasm_mod.discover(html, base_url)
+        if not urls:
+            log("[提示] 页面里没有发现 .wasm 地址。")
+            return
+        log(f"[发现] {len(urls)} 个 .wasm 模块:")
+        for url in urls:
+            log(f"       {url}")
+        if not args.describe:
+            return
+        for url in urls:
+            path = wasm_mod.fetch_module(url, session, timeout=float(args.timeout or 30))
+            if path is None:
+                log(f"[失败] 下载或校验失败: {url}")
+                continue
+            desc = wasm_mod.describe(path)
+            if desc is None:
+                log(f"[失败] 不是有效的 WASM 模块: {url}")
+                continue
+            candidates = wasm_mod.candidate_exports(desc)
+            names = ", ".join(item["name"] for item in candidates) or "(未发现明显的签名函数)"
+            log(f"       {url}")
+            log(
+                f"         大小 {desc['size']} 字节, 导出函数 {len(desc['functions'])} 个,"
+                f" 导入 {len(desc['imports'])} 项"
+            )
+            log(f"         候选: {names}")
+    finally:
+        _wasm_close(session)
 
 
 # ============================ 命令行解析 ============================
