@@ -991,6 +991,37 @@ class TestIqiyi(unittest.TestCase):
         self.assertIsNone(iqiyi_mod.select_variant([{"vid": "x"}, "bad"]))
         self.assertIsNone(iqiyi_mod.select_variant(None))
 
+    def test_fetch_video_info_accepts_numeric_zero_code(self):
+        for code in (0, "0", None, "A00000"):
+            session = _FakeIqiyiSession(
+                {
+                    iqiyi_mod._VIDEO_INFO_URL: _FakeIqiyiResponse(
+                        payload={
+                            "code": code,
+                            "data": {
+                                "vn": "标题",
+                                "vu": "http://www.iqiyi.com/v_1hlt1pm6aeg.html",
+                            },
+                        }
+                    )
+                }
+            )
+            title, vu = iqiyi_mod._fetch_video_info(session, "123", "ua", 5)
+            self.assertEqual(title, "标题", code)
+            self.assertEqual(vu, "https://www.iqiyi.com/v_1hlt1pm6aeg.html", code)
+
+    def test_fetch_video_info_rejects_error_code(self):
+        session = _FakeIqiyiSession(
+            {
+                iqiyi_mod._VIDEO_INFO_URL: _FakeIqiyiResponse(
+                    payload={"code": "Q00001", "data": {"vn": "标题"}}
+                )
+            }
+        )
+        self.assertEqual(
+            iqiyi_mod._fetch_video_info(session, "123", "ua", 5), (None, None)
+        )
+
     def test_resolve_iqiyi_success_and_headers(self):
         playlist = "#EXTM3U\n#EXTINF:6,\nhttps://cdn/seg.ts\n"
         ev = _iqiyi_ev(
@@ -3492,6 +3523,20 @@ class TestStealthBridge(unittest.TestCase):
             self.assertIsNone(stealth_mod.get("https://example.com/"))
         fake.fetch.assert_called_once()
 
+    def test_get_and_download_forward_proxy(self):
+        fake = mock.MagicMock()
+        fake.fetch.return_value = "resp"
+        fake.download.return_value = "ok"
+        with mock.patch.object(stealth_mod, "_load_module", lambda: fake), \
+                mock.patch.dict(os.environ, {"CRAWLER_STEALTH": "auto"}):
+            self.assertEqual(stealth_mod.get("https://example.com/", proxy="http://p"), "resp")
+            self.assertEqual(
+                stealth_mod.download("https://example.com/a", "a.bin", proxy="http://p"),
+                "ok",
+            )
+        self.assertEqual(fake.fetch.call_args.kwargs["proxy"], "http://p")
+        self.assertEqual(fake.download.call_args.kwargs["proxy"], "http://p")
+
     def test_download_falls_back_on_error(self):
         fake = mock.MagicMock()
         fake.download.side_effect = RuntimeError("boom")
@@ -3737,8 +3782,127 @@ class TestBilibili(unittest.TestCase):
         self.assertEqual(result.failed, 1)
         self.assertFalse(result.ok)
 
+    def test_expand_collection_explicit_page_narrows(self):
+        payload = {
+            "title": "当前视频",
+            "ugc_season": {
+                "title": "合集",
+                "sections": [
+                    {
+                        "episodes": [
+                            {"bvid": "BV1YBwpzkERw", "title": "第一集"},
+                            {"bvid": "BV1nrCizAE1Z", "title": "第二集"},
+                        ]
+                    }
+                ],
+            },
+        }
+        with mock.patch.object(bili_mod, "_get_json", lambda *a, **kw: payload):
+            info = bili_mod.expand(
+                "https://www.bilibili.com/video/BV1YBwpzkERw?p=2",
+                object(),
+                5,
+            )
+        self.assertEqual(info["kind"], "single")
+        self.assertEqual(info["title"], "第二集")
+        self.assertEqual(info["videos"][0]["bvid"], "BV1nrCizAE1Z")
+
+    def test_get_json_accepts_string_code_zero(self):
+        class _Resp:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"code": "0", "data": {"ok": 1}}
+
+        session = mock.Mock()
+        session.get.return_value = _Resp()
+        with mock.patch.object(stealth_mod, "normalize_mode", lambda mode: "off"):
+            data = bili_mod._get_json("https://api.test/x", session, 5)
+        self.assertEqual(data, {"ok": 1})
+
+    def test_get_json_rejects_error_code(self):
+        class _Resp:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"code": -404, "message": "not found"}
+
+        session = mock.Mock()
+        session.get.return_value = _Resp()
+        with mock.patch.object(stealth_mod, "normalize_mode", lambda mode: "off"):
+            with self.assertRaises(bili_mod.BilibiliError):
+                bili_mod._get_json("https://api.test/x", session, 5)
+
+    def test_get_json_stealth_forwards_proxy_and_cookie(self):
+        captured = {}
+        resp = mock.Mock(status=200, body=b"{}")
+        resp.json.return_value = {"code": "0", "data": {"ok": 1}}
+
+        def fake_get(url, **kwargs):
+            captured.update(kwargs)
+            return resp
+
+        with mock.patch.object(stealth_mod, "normalize_mode", lambda mode: "auto"), \
+                mock.patch.object(stealth_mod, "get", fake_get):
+            data = bili_mod._get_json(
+                "https://api.test/x",
+                mock.Mock(),
+                5,
+                "auto",
+                cookie="SESS=1",
+                proxy="http://127.0.0.1:7890",
+            )
+        self.assertEqual(data, {"ok": 1})
+        self.assertEqual(captured["proxy"], "http://127.0.0.1:7890")
+        self.assertEqual(captured["cookie"], "SESS=1")
+        self.assertEqual(captured["headers"]["Cookie"], "SESS=1")
+
 
 class TestBilibiliFallback(unittest.TestCase):
+    def test_download_stream_proxy_and_session_closed(self):
+        class _Resp:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def iter_content(self, size=8192):
+                yield b"data"
+
+        class _Session:
+            closed = False
+
+            def get(self, url, **kwargs):
+                return _Resp()
+
+            def close(self):
+                self.closed = True
+
+        sess = _Session()
+        opts = core_mod.DownloadOptions(out_dir=Path(tempfile.mkdtemp()))
+        dest = Path(tempfile.mkdtemp()) / "v.bin"
+        seen = {}
+
+        def fake_download(url, path, **kwargs):
+            seen.update(kwargs)
+            return None
+
+        with mock.patch.object(stealth_mod, "download", fake_download), \
+                mock.patch.object(core_mod, "make_session", lambda *a, **k: sess):
+            ok = bili_mod._download_stream(["https://cdn/v"], dest, opts, {}, "")
+        self.assertTrue(ok)
+        self.assertTrue(sess.closed)
+        self.assertEqual(seen["proxy"], opts.proxy)
+
     def test_stream_urls_dedup(self):
         stream = {"baseUrl": "https://a/1", "backupUrl": ["https://b/2", "https://a/1"]}
         self.assertEqual(bili_mod._stream_urls(stream), ["https://a/1", "https://b/2"])
@@ -3807,6 +3971,93 @@ class TestBilibiliFallback(unittest.TestCase):
                 mock.patch.object(core_mod, "log", lambda m: None):
             ok = bili_mod._download_via_api("BV1xx", 1, opts)
         self.assertFalse(ok)
+
+    def test_download_via_api_missing_page_fails_and_closes_session(self):
+        class _Session:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        sess = _Session()
+        opts = core_mod.DownloadOptions(out_dir=Path(tempfile.mkdtemp()))
+        with mock.patch.object(core_mod, "make_session", lambda *a, **k: sess), \
+                mock.patch.object(
+                    bili_mod, "_get_json",
+                    return_value={"title": "t", "pages": [{"cid": 1, "page": 1}]},
+                ), \
+                mock.patch.object(core_mod, "log", lambda m: None):
+            ok = bili_mod._download_via_api("BV1xx", 2, opts)
+        self.assertFalse(ok)
+        self.assertTrue(sess.closed)
+
+    def test_download_via_api_durl_fallback(self):
+        class _Session:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        sess = _Session()
+        out = Path(tempfile.mkdtemp())
+        opts = core_mod.DownloadOptions(out_dir=out)
+
+        def fake_stream(urls, dest, *a, **k):
+            dest.write_bytes(b"video")
+            return True
+
+        mux_calls = []
+
+        def fake_mux(video_path, audio_path, output, opts):
+            mux_calls.append((audio_path, output))
+            return True
+
+        with mock.patch.object(core_mod, "make_session", lambda *a, **k: sess), \
+                mock.patch.object(
+                    bili_mod, "_get_json",
+                    side_effect=[
+                        {"title": "t", "pages": [{"cid": 1, "page": 1}]},
+                        {"durl": [{"url": "https://cdn/durl.flv"}]},
+                    ],
+                ), \
+                mock.patch.object(bili_mod, "_download_stream", side_effect=fake_stream), \
+                mock.patch.object(bili_mod, "_mux_av", side_effect=fake_mux), \
+                mock.patch.object(core_mod, "log", lambda m: None):
+            ok = bili_mod._download_via_api("BV1xx", 1, opts)
+        self.assertTrue(ok)
+        self.assertEqual(len(mux_calls), 1)
+        self.assertIsNone(mux_calls[0][0])
+        self.assertTrue(str(mux_calls[0][1]).endswith(".mp4"))
+        self.assertTrue(sess.closed)
+
+    def test_download_durl_multiple_segments_uses_concat(self):
+        tmp = Path(tempfile.mkdtemp())
+        out = tmp / "out.mp4"
+        opts = core_mod.DownloadOptions(out_dir=tmp)
+        seen = []
+
+        def fake_stream(urls, dest, *a, **k):
+            dest.write_bytes(urls[0].encode())
+            return True
+
+        def fake_mux_durl(segments, output, opts):
+            seen.append((list(segments), output))
+            output.write_bytes(b"joined")
+            return True
+
+        with mock.patch.object(bili_mod, "_download_stream", side_effect=fake_stream), \
+                mock.patch.object(bili_mod, "_mux_durl", side_effect=fake_mux_durl):
+            ok = bili_mod._download_durl(
+                [{"url": "https://cdn/1"}, {"url": "https://cdn/2"}],
+                tmp,
+                out,
+                opts,
+                {},
+                "",
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(seen[0][0]), 2)
+        self.assertEqual(seen[0][1], out)
 
 
 # ============================ 统一请求头 ============================

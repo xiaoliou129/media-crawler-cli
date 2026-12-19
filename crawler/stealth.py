@@ -146,6 +146,7 @@ def get(
     cookie: str | None = None,
     timeout: float = 30.0,
     backend: str | None = "auto",
+    proxy: str | None = None,
 ):
     """用 stealth 后端 GET; 失败返回 None, 由调用方回退 requests。"""
     mode = normalize_mode(backend)
@@ -162,6 +163,7 @@ def get(
             cookie=cookie_header,
             timeout=timeout,
             backend=mode,
+            proxy=proxy,
         )
     except Exception as exc:  # noqa: BLE001
         core.log(f"[stealth] 请求失败, 回退 requests: {exc}")
@@ -174,6 +176,7 @@ def session(
     headers: Mapping[str, str] | None = None,
     timeout: float = 30.0,
     impersonate: str | None = None,
+    proxy: str | None = None,
 ):
     """返回一个会保持 Cookie 的 stealth 会话; 不可用时返回 None。
 
@@ -196,6 +199,7 @@ def session(
             headers=dict(headers or {}),
             timeout=timeout,
             impersonate=impersonate,
+            proxy=proxy,
         )
     except Exception as exc:  # noqa: BLE001
         core.log(f"[stealth] 会话初始化失败: {exc}")
@@ -213,6 +217,7 @@ def download(
     ua: str | None = None,
     timeout: float = 60.0,
     backend: str | None = "auto",
+    proxy: str | None = None,
 ):
     """用 stealth 后端把正文流式写入 path; 失败返回 None。"""
     mode = normalize_mode(backend)
@@ -232,6 +237,7 @@ def download(
             ua=ua,
             timeout=timeout,
             backend=mode,
+            proxy=proxy,
         )
     except Exception as exc:  # noqa: BLE001
         core.log(f"[stealth] 下载失败, 回退 requests: {exc}")

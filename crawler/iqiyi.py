@@ -234,7 +234,8 @@ def _fetch_video_info(
         payload = resp.json()
         if not isinstance(payload, dict):
             return None, None
-        if str(payload.get("code") or "") != "A00000":
+        code = payload.get("code")
+        if code is not None and str(code).strip() not in ("0", "A00000"):
             return None, None
         data = payload.get("data")
         if not isinstance(data, dict):

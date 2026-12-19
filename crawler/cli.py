@@ -221,6 +221,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     stealth=getattr(args, "stealth", "auto"),
                     limit=expand_limit,
                     expand_season=collection_mode,
+                    proxy=getattr(args, "proxy", None),
                 )
             except Exception as exc:  # noqa: BLE001
                 log(f"[bilibili] 合集解析失败: {exc}")
