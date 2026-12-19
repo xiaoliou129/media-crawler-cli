@@ -323,21 +323,25 @@ def _retryable_error(exc: TlsClientError) -> bool:
 # ------------------------------------------------------------------- curl_cffi
 
 
-def _merge_headers_ci(*mappings: dict[str, str] | None) -> dict[str, str]:
-    """大小写不敏感地合并请求头, 同名后者覆盖前者且不保留重复 key。"""
-    merged: dict[str, str] = {}
-    canonical: dict[str, str] = {}
-    for mapping in mappings:
-        if not mapping:
-            continue
-        for key, value in mapping.items():
-            lower = str(key).lower()
-            old = canonical.get(lower)
-            if old is not None and old != key:
-                merged.pop(old, None)
-            merged[key] = value
-            canonical[lower] = key
-    return merged
+try:
+    from crawler.headers import merge_headers as _merge_headers_ci
+except ImportError:  # pragma: no cover - 直接在 stealth/ 目录运行时保留本地实现
+
+    def _merge_headers_ci(*mappings: dict[str, str] | None) -> dict[str, str]:
+        """大小写不敏感地合并请求头, 同名后者覆盖前者且不保留重复 key。"""
+        merged: dict[str, str] = {}
+        canonical: dict[str, str] = {}
+        for mapping in mappings:
+            if not mapping:
+                continue
+            for key, value in mapping.items():
+                lower = str(key).lower()
+                old = canonical.get(lower)
+                if old is not None and old != key:
+                    merged.pop(old, None)
+                merged[key] = value
+                canonical[lower] = key
+        return merged
 
 
 def _curl_cffi_kwargs(

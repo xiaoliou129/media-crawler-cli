@@ -7,7 +7,7 @@
 版本号与 client hints 必须和 ``stealth/fingerprint.py``、``stealth/profiles.py``
 保持一致 (``test_crawler.py`` 的 ``TestHeaders`` 会校验)。
 
-请求头行为以 Chromium 150.0.7871.181 源码为准:
+请求头行为参考 Chromium 源码规则（默认身份 Chrome 140）:
 - ``net/http/http_util.cc`` GenerateAcceptLanguageHeader / ExpandLanguageList:
   首项不带 q, 后续按 q=0.9, 0.8 ... 递减, 不会出现重复 q。
 - ``services/network/sec_header_helpers.cc`` SetFetchMetadataHeaders:
@@ -19,7 +19,7 @@
   Origin; 非 GET/HEAD 按 NeedsHTTPOrigin 补 Origin; 非 CORS GET/HEAD 不发 Origin.
 - ``net/base/schemeful_site.cc`` + ``net/base/url_util.cc`` GetOriginRelation:
   same_site 按 SchemefulSite 比较 (scheme 敏感、忽略端口、PSL 含 private 段),
-  数据直接采用 Chromium 150 的 effective_tld_names.dat.
+  数据直接采用随程序发布的 effective_tld_names.dat.
 - ``net/url_request/url_request_job.cc`` ComputeReferrerForPolicy /
   ``referrer_policy.cc`` ReferrerPolicyFromHeader: Referer 按策略裁剪 (去凭据/
   fragment、>4096 截断为 origin、8 种策略、默认 strict-origin-when-cross-origin).
@@ -31,10 +31,10 @@
 - ``net/http/http_request_headers.cc`` SetAcceptEncodingIfMissing:
   Range 请求用 ``identity``; br/zstd 仅对 https / localhost 且底层有能力时声明.
 
-裁剪后的 Chromium 150 源码树缺少 Blink 资源默认 Accept 字符串的实现
+裁剪后的 Chromium 源码树（默认身份 Chrome 140）缺少 Blink 资源默认 Accept 字符串的实现
 (``third_party/blink/common/loader/network_utils.cc`` 等), 所以
 ``ACCEPT_DOCUMENT`` / ``ACCEPT_IMAGE`` / ``ACCEPT_STYLE`` 等精确串目前标记为
-“待验证”, 沿用现有客户端的值, 不声称来自 150 源码取证。
+“待验证”, 沿用现有客户端的值, 不声称来自特定版本源码取证。
 """
 from __future__ import annotations
 
@@ -303,7 +303,7 @@ def is_potentially_trustworthy(url: str | None) -> bool:
 
     https/wss、file、data、about:*、blob/filesystem (继承内部 URL)、以及
     localhost/127.0.0.0/8/::1 (标准网络 scheme 下) 视为可信; 普通 http 域名
-    不可信, Chromium 150 不会为它添加 Sec-Fetch-*。
+    不可信, Chromium 不会为它添加 Sec-Fetch-*。
     ``None`` 表示调用方无法提供目标 URL (兼容旧工具抓取), 按可信处理。
     """
     if url is None:
@@ -370,7 +370,7 @@ _STANDARD_NETWORK_SCHEMES = {"http", "https", "ftp", "ws", "wss", "file"}
 
 
 def _find_psl_data() -> Path | None:
-    """定位随仓库/打包发布的 Chromium 150 Public Suffix List 数据。"""
+    """定位随仓库/打包发布的 Chromium Public Suffix List 数据。"""
     candidates: list[Path] = []
     try:
         candidates.append(Path(__file__).resolve().parent / _PSL_FILENAME)
@@ -803,7 +803,7 @@ def request_headers(
     """构造一组请求头。
 
     ``client_hints`` 只在使用内置桌面 UA 时生效: 换了自定义 UA 还发 Chrome 的
-    ``sec-ch-ua`` 反而会暴露身份不一致。``referer`` 会按 Chromium 150 的
+    ``sec-ch-ua`` 反而会暴露身份不一致。``referer`` 会按 Chromium 的
     Referrer 策略针对目标 ``url`` 裁剪 (默认 strict-origin-when-cross-origin)。
     """
     agent = ua or DEFAULT_UA
@@ -842,7 +842,7 @@ def _apply_sec_fetch(
     user_activation: bool | None = None,
 ) -> dict[str, str]:
     if not is_potentially_trustworthy(url):
-        # Chromium 150: 非 potentially trustworthy 目标不添加 Sec-Fetch-*/
+        # Chromium: 非 potentially trustworthy 目标不添加 Sec-Fetch-*/
         # 以及 sec-ch-* (MaybeRemoveSecHeaders 同理)。
         for key in list(headers):
             lower = key.lower()
@@ -1171,7 +1171,7 @@ def recompute_redirect_headers(
     user_activation: bool | None = None,
     site: str | None = None,
 ) -> dict[str, str]:
-    """按 Chromium 150 源码重算跨源/跨 scheme 重定向后的请求头。
+    """按 Chromium 源码重算跨源/跨 scheme 重定向后的请求头。
 
     对应:
     - ``ComputeRedirectInfo`` / ``ProcessReferrerPolicyHeaderOnRedirect``:

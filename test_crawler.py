@@ -5138,6 +5138,36 @@ class TestHeaders(unittest.TestCase):
         self.assertEqual(chrome["sec-ch-ua-platform"], '"Windows"')
         self.assertIn("Windows NT", headers_mod.DEFAULT_UA)
 
+    def test_identity_extensions_and_merge_are_derived(self):
+        from stealth import fingerprint, profiles, tls_fetch
+
+        fp = fingerprint.Fingerprint()
+        self.assertEqual(browser_mod._DESKTOP_UA, fp.user_agent)
+        self.assertEqual(browser_mod._UA_METADATA, fp.ua_metadata)
+        self.assertEqual(
+            profiles.HEADERS["chrome"]["Accept"], headers_mod.ACCEPT_DOCUMENT
+        )
+        self.assertEqual(
+            profiles.HEADERS["chrome"]["Accept-Language"],
+            headers_mod.ACCEPT_LANGUAGE,
+        )
+
+        for ext in ("mpeg", "mpg", "3gp", "wmv", "m2ts", "opus", "wma", "mka", "m3u"):
+            self.assertIn(ext, scanner_mod.MEDIA_EXTS)
+            self.assertIn(ext, core_mod._VIDEO_EXT)
+            self.assertIsNotNone(
+                core_mod._VIDEO_RE.search(f"https://example.com/a.{ext}?x=1"),
+                ext,
+            )
+        self.assertIn("ico", img_mod._IMG_EXT)
+
+        mappings = ({"X-A": "1", "x-b": "2"}, {"x-a": "3"})
+        self.assertEqual(
+            headers_mod.merge_headers(*mappings),
+            tls_fetch._merge_headers_ci(*mappings),
+        )
+        self.assertEqual(headers_mod.merge_headers(*mappings), {"x-b": "2", "x-a": "3"})
+
 
 # ============================ 原生加速模块 ============================
 class TestNative(unittest.TestCase):

@@ -6,6 +6,34 @@
 
 from __future__ import annotations
 
+# 浏览器身份常量统一以 crawler.headers 为准; 直接运行 stealth/ 目录时保留等价回退。
+try:
+    from crawler.headers import (
+        ACCEPT_DOCUMENT,
+        ACCEPT_LANGUAGE,
+        CLIENT_HINTS,
+        SEC_FETCH_NAVIGATE,
+    )
+except ImportError:  # pragma: no cover - standalone fallback
+    ACCEPT_DOCUMENT = (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,image/apng,*/*;q=0.8,"
+        "application/signed-exchange;v=b3;q=0.7"
+    )
+    ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,en;q=0.8"
+    SEC_FETCH_NAVIGATE = {
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+    }
+    CLIENT_HINTS = {
+        "sec-ch-ua": (
+            '"Chromium";v="140", "Not=A?Brand";v="24", "Google Chrome";v="140"'
+        ),
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+    }
 
 DEFAULT_PROFILE = "chrome"
 KNOWN_PROFILES = ("chrome", "firefox", "safari", "none")
@@ -21,22 +49,11 @@ IMPERSONATE = {
 # 只在调用方没有显式提供同名头时补默认值。
 HEADERS = {
     "chrome": {
-        "Accept": (
-            "text/html,application/xhtml+xml,application/xml;q=0.9,"
-            "image/avif,image/webp,image/apng,*/*;q=0.8,"
-            "application/signed-exchange;v=b3;q=0.7"
-        ),
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Accept": ACCEPT_DOCUMENT,
+        "Accept-Language": ACCEPT_LANGUAGE,
         "Upgrade-Insecure-Requests": "1",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Sec-Fetch-User": "?1",
-        "sec-ch-ua": (
-            '"Chromium";v="140", "Not=A?Brand";v="24", "Google Chrome";v="140"'
-        ),
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Windows"',
+        **SEC_FETCH_NAVIGATE,
+        **CLIENT_HINTS,
     },
     "firefox": {
         "Accept": (

@@ -50,6 +50,8 @@ __all__ = [
     "DownloadOptions",
     "DownloadResult",
     "download",
+    "_VIDEO_ONLY_EXT",
+    "_AUDIO_EXT",
     "_VIDEO_EXT",
     "_STREAM_EXT",
     "_HTML_EXT",
@@ -410,11 +412,13 @@ def download(
 
 
 
-_VIDEO_EXT = (
-    "mp4", "webm", "mkv", "flv", "mov", "avi", "m4v", "ts", "m3u8", "mpd",
-    "mp3", "m4a", "aac", "wav", "flac", "ogg",
+_VIDEO_ONLY_EXT = (
+    "mp4", "webm", "mkv", "flv", "mov", "avi", "m4v", "ts", "mpeg", "mpg",
+    "3gp", "wmv", "m2ts",
 )
-_STREAM_EXT = ("m3u8", "mpd")
+_AUDIO_EXT = ("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "mka")
+_STREAM_EXT = ("m3u8", "m3u", "mpd")
+_VIDEO_EXT = _VIDEO_ONLY_EXT + _AUDIO_EXT + _STREAM_EXT
 _HTML_EXT = ("html", "htm", "shtml", "xhtml")
 # 这些站点页面里通常没有直链, 需要 yt-dlp 解析
 _VIDEO_SITES = (

@@ -48,7 +48,7 @@ __all__ = [
 
 
 # ============================ 命令: images (图片批量下载) ============================
-_IMG_EXT = ("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg")
+_IMG_EXT = ("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "ico")
 _IMAGE_FORMATS = {"jpg": "jpg", "jpeg": "jpg", "png": "png", "webp": "webp", "bmp": "bmp"}
 _IMAGE_PIL_FORMAT = {"jpg": "JPEG", "png": "PNG", "webp": "WEBP", "bmp": "BMP"}
 MAX_IMAGE_WORKERS = 64

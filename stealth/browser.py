@@ -40,30 +40,10 @@ _DEBUG_HOST = "127.0.0.1"
 
 # 无头浏览器默认会发送 HeadlessChrome/... 或 HeadlessEdg/..., 很容易被识别;
 # 启动后统一覆盖成普通桌面 Chrome 的 UA 与 Client Hints。
-_DESKTOP_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-)
-_UA_METADATA = {
-    "brands": [
-        {"brand": "Chromium", "version": "140"},
-        {"brand": "Not=A?Brand", "version": "24"},
-        {"brand": "Google Chrome", "version": "140"},
-    ],
-    "fullVersionList": [
-        {"brand": "Chromium", "version": "140.0.0.0"},
-        {"brand": "Not=A?Brand", "version": "24.0.0.0"},
-        {"brand": "Google Chrome", "version": "140.0.0.0"},
-    ],
-    "fullVersion": "140.0.0.0",
-    "platform": "Windows",
-    "platformVersion": "15.0.0",
-    "architecture": "x86",
-    "model": "",
-    "mobile": False,
-    "bitness": "64",
-    "wow64": False,
-}
+# 身份来源统一由 fingerprint 模块派生, 避免多处硬编码版本号。
+_FPRINT = fingerprint_mod.Fingerprint()
+_DESKTOP_UA = _FPRINT.user_agent
+_UA_METADATA = _FPRINT.ua_metadata
 
 
 def _language_list(value: str) -> str:

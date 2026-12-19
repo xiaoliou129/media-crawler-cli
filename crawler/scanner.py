@@ -41,13 +41,10 @@ def log(msg: str) -> None:
     core.log(msg)
 
 
-VIDEO_EXTS = {
-    "mp4", "webm", "mkv", "flv", "mov", "avi", "m4v", "ts", "mpeg", "mpg",
-    "3gp", "wmv", "m2ts",
-}
-AUDIO_EXTS = {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "mka"}
-STREAM_EXTS = {"m3u8", "m3u", "mpd"}
-MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS | STREAM_EXTS
+VIDEO_EXTS = set(core._VIDEO_ONLY_EXT)
+AUDIO_EXTS = set(core._AUDIO_EXT)
+STREAM_EXTS = set(core._STREAM_EXT)
+MEDIA_EXTS = set(core._VIDEO_EXT)
 FILE_EXTS = {"zip", "rar", "7z", "pdf", "apk", "exe", "dmg", "iso", "tar", "gz"}
 STATIC_EXTS = {
     "js", "mjs", "css", "map", "png", "jpg", "jpeg", "gif", "webp", "bmp",
@@ -69,9 +66,12 @@ _MIME_PREFIXES = (
     "text/", "application/", "image/", "video/", "audio/", "font/",
     "multipart/", "message/",
 )
+_MEDIA_EXT_ALT = "|".join(
+    re.escape(ext) for ext in sorted(core._VIDEO_EXT, key=len, reverse=True)
+)
 _BARE_MEDIA_RE = re.compile(
-    r"""(?:https?:)?//[^\s"'<>\\]+?\.(?:m3u8|m3u|mpd|mp4|webm|mkv|flv|mov|avi|m4v|"""
-    r"""ts|mp3|m4a|aac|wav|flac|ogg|opus)(?:\?[^"'<>\s\\]*)?""",
+    r"""(?:https?:)?//[^\s"'<>\\]+?\.(?:%s)(?:\?[^"'<>\s\\]*)?"""
+    % _MEDIA_EXT_ALT,
     re.IGNORECASE,
 )
 _SCRIPT_SRC_RE = re.compile(

@@ -35,7 +35,12 @@ from typing import Any
 
 __all__ = ["Fingerprint", "generate", "host_os", "resolve"]
 
-CHROME_VERSION = "140.0.0.0"
+try:
+    from crawler.headers import CHROME_VERSION as _HEADERS_CHROME_VERSION
+except ImportError:  # 直接运行 stealth 目录下的脚本时无项目根路径
+    _HEADERS_CHROME_VERSION = None
+
+CHROME_VERSION = _HEADERS_CHROME_VERSION or "140.0.0.0"
 CHROME_MAJOR = CHROME_VERSION.split(".")[0]
 
 _UA_WINDOWS = (
