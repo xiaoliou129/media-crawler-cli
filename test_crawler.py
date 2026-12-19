@@ -1468,6 +1468,126 @@ class TestRecipesAndScanner(unittest.TestCase):
         )
         self.assertNotIn(("data", "title"), {tuple(i["path"]) for i in media})
 
+    def test_discover_limits_scheme_relative_and_json_dedup(self):
+        html_text = '<script src="/a.js"></script><script src="/b.js"></script>'
+        self.assertEqual(
+            scanner_mod.discover_script_urls(html_text, "https://example.com/", max_scripts=0),
+            [],
+        )
+        self.assertEqual(
+            scanner_mod.discover_script_urls(html_text, "https://example.com/", max_scripts=1),
+            ["https://example.com/a.js"],
+        )
+        text = 'const a = "//example.com/a.mp4"; const b = "//example.com/b.mp4";'
+        found = scanner_mod.discover_endpoints(text, "http://example.com/page")
+        self.assertIn("http://example.com/a.mp4", found)
+        self.assertFalse([url for url in found if url.startswith("https://example.com/")])
+        self.assertEqual(
+            scanner_mod.discover_endpoints(text, "http://example.com/page", max_candidates=0),
+            [],
+        )
+        media = scanner_mod.find_json_media(
+            {
+                "a": {"u": "/v.mp4"},
+                "b": {"u": "/v.mp4"},
+                "bad": "#EXTM3U\n",
+            },
+            "https://example.com/api",
+        )
+        self.assertEqual(len(media), 1)
+        self.assertEqual(media[0]["path"], ["a", "u"])
+        self.assertEqual(media[0]["value"], "https://example.com/v.mp4")
+
+    def test_dynamic_segment_heuristics_and_port_matching(self):
+        for static in (
+            "watch",
+            "how-to-install-windows",
+            "user_profile",
+            "html5",
+            "video1",
+            "deadbeef",
+            "index.html",
+        ):
+            self.assertFalse(recipes_mod._is_dynamic_segment(static), static)
+        for dynamic in (
+            "12345",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "a1b2c3d4",
+            "abc123",
+            "video_2024",
+        ):
+            self.assertTrue(recipes_mod._is_dynamic_segment(dynamic), dynamic)
+
+        explicit = "https://example.com:443/watch/123"
+        recipe = {
+            "host": "example.com",
+            "sample_url": explicit,
+            "url_pattern": recipes_mod.build_url_pattern(explicit),
+        }
+        self.assertIn(":443", recipe["url_pattern"])
+        self.assertTrue(recipes_mod.url_matches(recipe, "https://example.com:443/watch/456"))
+        self.assertFalse(recipes_mod.url_matches(recipe, "https://example.com/watch/456"))
+        self.assertFalse(recipes_mod.url_matches(recipe, "https://example.com:8443/watch/456"))
+
+        nonstd = "https://example.com:8443/w/1"
+        recipe2 = {
+            "host": "example.com",
+            "sample_url": nonstd,
+            "url_pattern": recipes_mod.build_url_pattern(nonstd),
+        }
+        self.assertTrue(recipes_mod.url_matches(recipe2, "https://example.com:8443/w/2"))
+        self.assertFalse(recipes_mod.url_matches(recipe2, "https://example.com/w/2"))
+
+    def test_make_endpoint_template_quotes_literal_parts(self):
+        page = "https://example.com/watch/a%20b?q=a%20b%26c&name=caf%C3%A9"
+        endpoint = (
+            "https://example.com/api/a%20b"
+            "?q=prefix%20a%20b%26c&name=prefix%20caf%C3%A9"
+        )
+        template = recipes_mod.make_endpoint_template(endpoint, [page])
+        self.assertEqual(
+            template,
+            "https://example.com/api/{seg:2}"
+            "?q=prefix%20{query:q}&name=prefix%20{query:name}",
+        )
+        rendered = recipes_mod.render_template(
+            template,
+            "https://example.com/watch/x%20y?q=1%262&name=%E4%B8%AD",
+        )
+        self.assertEqual(
+            rendered,
+            "https://example.com/api/x%20y"
+            "?q=prefix%201%262&name=prefix%20%E4%B8%AD",
+        )
+
+    def test_resolve_recipe_uses_core_make_session(self):
+        page_url = "https://example.com/watch/77"
+        api_url = "https://example.com/api?id=77"
+        recipe = {
+            "host": "example.com",
+            "source": "api",
+            "media_kind": "video",
+            "url_pattern": ".*",
+            "api_url_template": "https://example.com/api?id={seg:2}",
+            "extract": {"type": "json_url", "path": ["data", "url"]},
+        }
+        fake = _RouteSession(
+            {
+                api_url: _RouteResponse(
+                    headers={"Content-Type": "application/json"},
+                    url=api_url,
+                    text=json.dumps({"data": {"url": "/media/v.mp4"}}),
+                )
+            }
+        )
+        with mock.patch.object(
+            recipes_mod.core, "make_session", return_value=fake
+        ) as make_session:
+            resolved = recipes_mod.resolve_recipe(page_url, recipe=recipe)
+        make_session.assert_called_once()
+        self.assertEqual(resolved["media_url"], "https://example.com/media/v.mp4")
+        self.assertTrue(fake.closed)
+
     def test_scan_page_api_and_save_recipe_then_replay(self):
         page_url = "https://example.com/watch/12345"
         api_url = "https://example.com/api/play?id=12345"

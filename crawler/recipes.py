@@ -12,7 +12,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import parse_qsl, quote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
 
 import requests
 
@@ -34,6 +34,7 @@ __all__ = [
     "list_recipes",
     "make_endpoint_template",
     "render_template",
+    "find_json_title",
     "resolve_recipe",
 ]
 
@@ -104,13 +105,21 @@ def _is_dynamic_segment(segment: str) -> bool:
         return True
     if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{20,}", seg):
         return True
-    if re.fullmatch(r"[0-9a-fA-F]{8,}", seg):
+    if re.fullmatch(r"[0-9a-fA-F]{8,}", seg) and any(ch.isdigit() for ch in seg):
         return True
-    if re.fullmatch(r"[A-Za-z]+_[A-Za-z0-9._-]+", seg):
+    if (
+        re.fullmatch(r"[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9._-]+", seg)
+        and any(ch.isdigit() for ch in seg)
+    ):
         return True
-    if any(ch.isdigit() for ch in seg) and len(seg) >= 4:
-        return True
-    if len(seg) >= 16:
+    # 无分隔符的随机混合 ID (如 a1b2c3d4 / abc123): 至少含两个数字才视为动态,
+    # 避免把 html5 / mp4 / video1 这类静态段误判成变量。
+    if (
+        re.fullmatch(r"[A-Za-z0-9]+", seg)
+        and any(ch.isdigit() for ch in seg)
+        and any(ch.isalpha() for ch in seg)
+        and sum(ch.isdigit() for ch in seg) >= 2
+    ):
         return True
     return False
 
@@ -125,7 +134,8 @@ def build_url_pattern(url: str) -> str:
         port = parts.port
     except ValueError as exc:
         raise RecipeError(f"无效端口: {url!r}") from exc
-    netloc = host if port in (None, 80, 443) else f"{host}:{port}"
+    # 显式写出的端口即使 80/443 也必须保留在 pattern 中, 否则会跨端口误匹配
+    netloc = host if port is None else f"{host}:{port}"
     raw_segments = (parts.path or "/").split("/")
     regex_parts: list[str] = []
     for index, seg in enumerate(raw_segments):
@@ -149,6 +159,18 @@ def url_matches(recipe: Mapping[str, Any], url: str) -> bool:
     recipe_host = _normalize_host(str(recipe.get("host") or ""))
     if recipe_host and host != recipe_host:
         return False
+    # 旧配方可能把显式 80/443 端口从 pattern 中丢掉, 这里按 sample_url 再校验一次
+    sample_raw = recipe.get("sample_url") or recipe.get("sample_final_url")
+    if isinstance(sample_raw, str) and sample_raw:
+        sample = _url_parts(sample_raw)
+        if sample is not None and sample.hostname:
+            try:
+                expected_port = sample.port
+                actual_port = parts.port
+            except ValueError:
+                return False
+            if expected_port != actual_port:
+                return False
     pattern = str(recipe.get("url_pattern") or "")
     if not pattern:
         return False
@@ -225,6 +247,21 @@ def list_recipes(recipes_dir: str | Path | None = None) -> list[dict]:
     return result
 
 
+_TEMPLATE_RE = re.compile(r"\{(query|seg):([^}]+)\}")
+
+
+def _quote_with_placeholders(text: str) -> str:
+    """对模板中的字面量做 URL 编码, 但保留 ``{query:...}``/``{seg:...}`` 占位符。"""
+    parts: list[str] = []
+    pos = 0
+    for match in _TEMPLATE_RE.finditer(text):
+        parts.append(quote(text[pos:match.start()], safe=""))
+        parts.append(match.group(0))
+        pos = match.end()
+    parts.append(quote(text[pos:], safe=""))
+    return "".join(parts)
+
+
 def _collect_tokens(sample_urls: list[str]) -> tuple[list[tuple[str, str]], dict[str, str], list[str]]:
     """收集样例 URL 的查询参数与路径段, 生成模板占位符映射。"""
     tokens: list[tuple[str, str]] = []
@@ -238,7 +275,7 @@ def _collect_tokens(sample_urls: list[str]) -> tuple[list[tuple[str, str]], dict
             if key not in query_map and value:
                 query_map[key] = value
                 tokens.append((f"{{query:{key}}}", value))
-        segments = (parts.path or "/").split("/")
+        segments = [unquote(seg) for seg in (parts.path or "/").split("/")]
         for index, seg in enumerate(segments):
             if index > 0 and seg and index not in segment_map:
                 segment_map[index] = seg
@@ -263,7 +300,7 @@ def make_endpoint_template(endpoint_url: str, sample_urls: list[str] | str) -> s
     path = parts.path or "/"
     query = parts.query or ""
     # 路径: 整段精确匹配优先, 再做子串替换
-    segments = path.split("/")
+    segments = [unquote(seg) for seg in path.split("/")]
     query_values = {
         key: value
         for key, value in parse_qsl(query, keep_blank_values=True)
@@ -281,7 +318,7 @@ def make_endpoint_template(endpoint_url: str, sample_urls: list[str] | str) -> s
                 for placeholder, value in tokens:
                     if len(value) >= 2 and value in replaced_seg:
                         replaced_seg = replaced_seg.replace(value, placeholder)
-        new_segments.append(replaced_seg)
+        new_segments.append(_quote_with_placeholders(replaced_seg))
         if replaced_seg != seg:
             seen_path_placeholders[str(index)] = replaced_seg
     new_path = "/".join(new_segments)
@@ -301,12 +338,11 @@ def make_endpoint_template(endpoint_url: str, sample_urls: list[str] | str) -> s
                     for placeholder, token_value in tokens:
                         if len(token_value) >= 2 and token_value in new_value:
                             new_value = new_value.replace(token_value, placeholder)
-            encoded_parts.append(f"{quote(key, safe='')}={new_value}")
+            encoded_parts.append(
+                f"{quote(key, safe='')}={_quote_with_placeholders(new_value)}"
+            )
         new_query = "&".join(encoded_parts)
     return urlunsplit((parts.scheme, parts.netloc, new_path, new_query, parts.fragment))
-
-
-_TEMPLATE_RE = re.compile(r"\{(query|seg):([^}]+)\}")
 
 
 def render_template(template: str, page_url: str) -> str:
@@ -317,7 +353,7 @@ def render_template(template: str, page_url: str) -> str:
     query_map: dict[str, str] = {}
     for key, value in parse_qsl(parts.query, keep_blank_values=True):
         query_map.setdefault(key, value)
-    segments = (parts.path or "/").split("/")
+    segments = [unquote(seg) for seg in (parts.path or "/").split("/")]
 
     def replace(match: re.Match) -> str:
         kind, name = match.group(1), match.group(2)
@@ -363,7 +399,9 @@ def _json_path_get(data: Any, path: list) -> Any:
     return current
 
 
-def _find_title(data: Any, path: list | None = None, depth: int = 0) -> tuple[str, list] | None:
+def find_json_title(
+    data: Any, path: list | None = None, depth: int = 0
+) -> tuple[str, list] | None:
     path = list(path or [])
     if depth > 5:
         return None
@@ -373,12 +411,12 @@ def _find_title(data: Any, path: list | None = None, depth: int = 0) -> tuple[st
             if isinstance(value, str) and value.strip():
                 return value.strip()[:200], path + [key]
         for key, value in data.items():
-            found = _find_title(value, path + [key], depth + 1)
+            found = find_json_title(value, path + [key], depth + 1)
             if found:
                 return found
     elif isinstance(data, list):
         for index, value in enumerate(data):
-            found = _find_title(value, path + [index], depth + 1)
+            found = find_json_title(value, path + [index], depth + 1)
             if found:
                 return found
     return None
@@ -423,8 +461,7 @@ def resolve_recipe(
 
     own_session = session is None
     if session is None:
-        session = requests.Session()
-        session.headers.setdefault("User-Agent", user_agent or DEFAULT_UA)
+        session = core.make_session(ua=user_agent or DEFAULT_UA)
     request_headers = dict(headers or {})
     if user_agent and "User-Agent" not in {k.title() for k in request_headers}:
         request_headers.setdefault("User-Agent", user_agent)
@@ -469,7 +506,7 @@ def resolve_recipe(
             except RecipeError:
                 pass
         elif not title:
-            found = _find_title(data)
+            found = find_json_title(data)
             if found:
                 title = found[0]
         if extract_type == "json_m3u8":

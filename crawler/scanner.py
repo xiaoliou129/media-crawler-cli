@@ -89,6 +89,18 @@ def normalize_text(text: str | None) -> str:
     return value
 
 
+def _looks_like_m3u8(text: str) -> bool:
+    """校验内联 HLS 文本: 首行 #EXTM3U 且包含媒体/主播放列表标记或 URI 行。"""
+    value = str(text or "").lstrip("\ufeff \t\r\n")
+    if not value.startswith("#EXTM3U"):
+        return False
+    if re.search(r"^#EXT-X-STREAM-INF:", value, re.MULTILINE) or re.search(
+        r"^#EXTINF:", value, re.MULTILINE
+    ):
+        return True
+    return bool(re.search(r"^(?!#)\S+", value, re.MULTILINE))
+
+
 def _header(headers: Mapping[str, str] | None, name: str) -> str:
     target = name.lower()
     for key, value in (headers or {}).items():
@@ -178,7 +190,12 @@ def classify_media(
 def discover_script_urls(html_text: str, base_url: str, max_scripts: int = 6) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
+    limit = max(0, int(max_scripts))
+    if limit == 0:
+        return result
     for match in _SCRIPT_SRC_RE.finditer(str(html_text or "")):
+        if len(result) >= limit:
+            break
         raw = html_mod.unescape(match.group(1)).strip()
         if not raw or raw.startswith(("data:", "javascript:")):
             continue
@@ -196,8 +213,6 @@ def discover_script_urls(html_text: str, base_url: str, max_scripts: int = 6) ->
             continue
         seen.add(full)
         result.append(full)
-        if len(result) >= max(0, int(max_scripts)):
-            break
     return result
 
 
@@ -248,9 +263,8 @@ def discover_endpoints(
                 MEDIA_EXTS | FILE_EXTS | {"json", "php", "asp", "aspx", "jsp", "do", "cgi"}
             ):
                 return
-        if raw.startswith("//"):
-            raw = "https:" + raw
         try:
+            # 协议相对地址交给 urljoin 继承 base_url 的 scheme, 不能硬编码 https
             full = urljoin(base_url, raw)
             parts = urlsplit(full)
         except ValueError:
@@ -264,8 +278,6 @@ def discover_endpoints(
             return
         ext = _ext_of(full)
         if ext in STATIC_EXTS:
-            return
-        if ext in ("png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "css"):
             return
         if not same_site(base_url, full):
             return
@@ -281,7 +293,7 @@ def discover_endpoints(
         add(match.group(0))
     found.sort(key=_candidate_score)
     limit = max(0, int(max_candidates))
-    return found[:limit] if limit else found
+    return found[:limit]
 
 
 def find_json_media(
@@ -292,12 +304,12 @@ def find_json_media(
 ) -> list[dict]:
     """递归查找 JSON 中可能指向媒体/文件的 URL 或内联 m3u8。"""
     results: list[dict] = []
-    seen: set[tuple] = set()
+    seen: set[tuple[str, str]] = set()
 
     def add(entry_type: str, value: str, path: list) -> None:
         if len(results) >= max_results:
             return
-        key = (entry_type, value, tuple(path))
+        key = (entry_type, value)
         if key in seen:
             return
         seen.add(key)
@@ -318,7 +330,8 @@ def find_json_media(
                 return
             normalized = normalize_text(text)
             if normalized.lstrip().startswith("#EXTM3U"):
-                add("m3u8", normalized, path)
+                if _looks_like_m3u8(normalized):
+                    add("m3u8", normalized, path)
                 return
             if normalized.startswith(("http://", "https://", "//", "/")):
                 add("url", urljoin(base_url, normalized), path)
@@ -500,25 +513,7 @@ def _probe_endpoint(
             _close_resp(resp)
 
 
-def _find_title_in_json(data: Any, path: list | None = None, depth: int = 0) -> tuple[str, list] | None:
-    path = list(path or [])
-    if depth > 5:
-        return None
-    if isinstance(data, dict):
-        for key in ("title", "name", "vn", "caption", "subject", "videoName"):
-            value = data.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()[:200], path + [key]
-        for key, value in data.items():
-            found = _find_title_in_json(value, path + [key], depth + 1)
-            if found:
-                return found
-    elif isinstance(data, list):
-        for index, value in enumerate(data):
-            found = _find_title_in_json(value, path + [index], depth + 1)
-            if found:
-                return found
-    return None
+_find_title_in_json = recipes_mod.find_json_title
 
 
 _KIND_RANK = {"video": 0, "stream": 1, "audio": 2, "file": 3}
@@ -656,6 +651,7 @@ def scan_url(
 
     probe_hdrs = _probe_headers(page_final, headers)
     findings: list[dict] = []
+    candidate_limit = max(0, int(max_candidates))
 
     if initial_direct:
         report["endpoints"].append(
@@ -694,9 +690,13 @@ def scan_url(
             if input_json is not None:
                 title_info = _find_title_in_json(input_json)
                 api_template = recipes_mod.make_endpoint_template(url, [url])
-                for candidate in find_json_media(input_json, page_final):
+                for candidate in find_json_media(input_json, page_final)[:candidate_limit]:
                     if candidate["type"] == "m3u8":
-                        probe = {"kind": "stream", "extension": "m3u8", "content_type": ""}
+                        probe = (
+                            {"kind": "stream", "extension": "m3u8", "content_type": ""}
+                            if _looks_like_m3u8(candidate["value"])
+                            else None
+                        )
                     else:
                         probe = probe_media(
                             candidate["value"], session, timeout=timeout, headers=probe_hdrs
@@ -786,7 +786,7 @@ def scan_url(
                     if variant not in seen_candidates:
                         seen_candidates.add(variant)
                         expanded.append(variant)
-            candidates = expanded[: max(0, int(max_candidates)) * 2]
+            candidates = expanded[:candidate_limit * 2]
 
             for endpoint in candidates:
                 ext = _ext_of(endpoint)
@@ -896,13 +896,13 @@ def scan_url(
                     endpoint, [url, page_final]
                 )
                 best_for_api: dict | None = None
-                for candidate in find_json_media(data, probed.get("final_url") or endpoint):
+                for candidate in find_json_media(data, probed.get("final_url") or endpoint)[:candidate_limit]:
                     if candidate["type"] == "m3u8":
-                        probe = {
-                            "kind": "stream",
-                            "extension": "m3u8",
-                            "content_type": "",
-                        }
+                        probe = (
+                            {"kind": "stream", "extension": "m3u8", "content_type": ""}
+                            if _looks_like_m3u8(candidate["value"])
+                            else None
+                        )
                     else:
                         probe = probe_media(
                             candidate["value"], session, timeout=timeout, headers=probe_hdrs
@@ -934,7 +934,9 @@ def scan_url(
                     }
                     if best_for_api is None or _KIND_RANK.get(finding["kind"], 9) < _KIND_RANK.get(best_for_api["kind"], 9):
                         best_for_api = finding
-                    if len([r for r in report["found_results"] if r["source"] == "api"]) >= max_candidates:
+                    if candidate_limit and len(
+                        [r for r in report["found_results"] if r["source"] == "api"]
+                    ) >= candidate_limit:
                         break
                 if best_for_api:
                     report["found_results"].append(
