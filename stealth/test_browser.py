@@ -5,15 +5,20 @@ from __future__ import annotations
 import base64
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 try:
+    from stealth import browser as browser_mod
     from stealth import fingerprint as fingerprint_mod
     from stealth.browser import Browser
 except ImportError:  # 直接在 stealth/ 目录下运行
+    import browser as browser_mod  # type: ignore[no-redef]
     import fingerprint as fingerprint_mod  # type: ignore[no-redef]
     from browser import Browser  # type: ignore[no-redef]
 
@@ -98,6 +103,176 @@ class TestInteraction(unittest.TestCase):
         method, params = browser.cdp.calls[0]
         self.assertEqual(method, "Page.captureScreenshot")
         self.assertTrue(params["captureBeyondViewport"])
+
+    def test_wait_capture_defaults_json_only(self):
+        browser = make_browser()
+        with mock.patch.object(browser_mod.Browser, "capture", return_value=[{"json": 1}]) as cap:
+            result = browser.wait_capture("aweme/post", timeout=0.1)
+        self.assertEqual(result, [{"json": 1}])
+        self.assertIs(cap.call_args.kwargs["json_only"], True)
+
+
+class TestLifecycle(unittest.TestCase):
+    def test_websocket_wss_wraps_tls(self):
+        class Raw:
+            def __init__(self):
+                self.sent = b""
+                self.closed = False
+
+            def settimeout(self, value):
+                pass
+
+            def sendall(self, data):
+                self.sent += data
+
+            def recv(self, size):
+                data = b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+                return data[:size]
+
+            def close(self):
+                self.closed = True
+
+        class Tls:
+            def __init__(self, raw):
+                self.raw = raw
+                self.closed = False
+
+            def settimeout(self, value):
+                pass
+
+            def sendall(self, data):
+                self.raw.sendall(data)
+
+            def recv(self, size):
+                return self.raw.recv(size)
+
+            def close(self):
+                self.closed = True
+
+        raw = Raw()
+        wrapped = Tls(raw)
+        ctx = mock.Mock()
+        ctx.wrap_socket.return_value = wrapped
+        with mock.patch.object(browser_mod.socket, "create_connection", return_value=raw), \
+                mock.patch.object(browser_mod.ssl, "create_default_context", return_value=ctx):
+            ws = browser_mod._WebSocket("wss://example.com:443/devtools/page/1")
+        ctx.wrap_socket.assert_called_once_with(raw, server_hostname="example.com")
+        self.assertIs(ws.sock, wrapped)
+        self.assertIn(b"GET /devtools/page/1 HTTP/1.1", raw.sent)
+
+    def test_websocket_tls_failure_closes_raw_socket(self):
+        class Raw:
+            def __init__(self):
+                self.closed = False
+
+            def settimeout(self, value):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        raw = Raw()
+        ctx = mock.Mock()
+        ctx.wrap_socket.side_effect = OSError("handshake failed")
+        with mock.patch.object(browser_mod.socket, "create_connection", return_value=raw), \
+                mock.patch.object(browser_mod.ssl, "create_default_context", return_value=ctx):
+            with self.assertRaises(OSError):
+                browser_mod._WebSocket("wss://example.com/devtools")
+        self.assertTrue(raw.closed)
+
+    @staticmethod
+    def _bare_cdp():
+        cdp = object.__new__(browser_mod._Cdp)
+        cdp.ws = mock.Mock()
+        cdp._next_id = 0
+        cdp._lock = threading.Lock()
+        cdp._pending = {}
+        cdp._events = []
+        cdp._max_events = 100
+        cdp._event_cv = threading.Condition()
+        cdp._closed = False
+        return cdp
+
+    def test_cdp_mark_closed_wakes_pending_call(self):
+        cdp = self._bare_cdp()
+        errors = []
+
+        def caller():
+            try:
+                cdp.call("Runtime.evaluate", timeout=5)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        thread = threading.Thread(target=caller)
+        thread.start()
+        deadline = time.monotonic() + 1
+        while not cdp._pending and time.monotonic() < deadline:
+            time.sleep(0.01)
+        cdp._mark_closed()
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(errors[0], browser_mod.BrowserError)
+        self.assertIn("已关闭", str(errors[0]))
+
+    def test_cdp_mark_closed_wakes_wait_events(self):
+        cdp = self._bare_cdp()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(cdp.wait_events("X", timeout=5)))
+        thread.start()
+        time.sleep(0.05)
+        cdp._mark_closed()
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results, [[]])
+
+    def test_start_failure_cleans_process_cdp_and_profile(self):
+        class FakeProc:
+            def __init__(self):
+                self.terminated = False
+                self.waited = False
+                self.killed = False
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return 0
+
+            def kill(self):
+                self.killed = True
+
+        created = {}
+
+        class FailingCdp:
+            def __init__(self, *args, **kwargs):
+                self.closed = False
+                created["cdp"] = self
+
+            def call(self, method, **params):
+                raise browser_mod.BrowserError("enable failed")
+
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            proc = FakeProc()
+            browser = Browser(browser="fake-browser")
+            with mock.patch.object(browser_mod, "_free_port", return_value=12345), \
+                    mock.patch.object(browser_mod.subprocess, "Popen", return_value=proc), \
+                    mock.patch.object(browser_mod, "_debug_ws_url", return_value="ws://x"), \
+                    mock.patch.object(browser_mod, "_Cdp", FailingCdp), \
+                    mock.patch.object(browser_mod.tempfile, "mkdtemp", return_value=str(profile)):
+                with self.assertRaises(browser_mod.BrowserError):
+                    browser.start()
+            self.assertTrue(proc.terminated)
+            self.assertTrue(proc.waited)
+            self.assertTrue(created["cdp"].closed)
+            self.assertFalse(profile.exists())
+            self.assertIsNone(browser.proc)
+            self.assertIsNone(browser.cdp)
+            self.assertFalse(browser._started)
 
 
 class TestChallenge(unittest.TestCase):

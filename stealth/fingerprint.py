@@ -264,6 +264,7 @@ class Fingerprint:
             "brands": self.ua_brands,
             "fullVersionList": self.ua_full_version_list,
             "uaPlatform": self.ua_platform,
+            "uaPlatformVersion": self.ua_platform_version,
         }
         return data
 
@@ -329,7 +330,7 @@ _SCRIPT = r"""
         mobile: false,
         model: "",
         platform: FP.uaPlatform,
-        platformVersion: "15.0.0",
+        platformVersion: FP.uaPlatformVersion,
         uaFullVersion: (FP.fullVersionList[0] || {}).version || "",
         wow64: false,
       };
@@ -573,10 +574,13 @@ def generate(
 
     if os_name == "windows":
         ua, platform = _UA_WINDOWS, "Win32"
+        languages, timezone, locale = ["zh-CN", "zh", "en"], "Asia/Shanghai", "zh-CN"
     elif os_name == "macos":
         ua, platform = _UA_MACOS, "MacIntel"
+        languages, timezone, locale = ["en-US", "en"], "America/Los_Angeles", "en-US"
     else:
         ua, platform = _UA_LINUX, "Linux x86_64"
+        languages, timezone, locale = ["en-US", "en"], "America/New_York", "en-US"
 
     height = int(screen["height"])
     avail = height - (40 if os_name == "windows" else 37)
@@ -585,6 +589,9 @@ def generate(
         os_name=os_name,
         user_agent=ua,
         platform=platform,
+        languages=list(languages),
+        timezone=timezone,
+        locale=locale,
         screen_width=int(screen["width"]),
         screen_height=height,
         avail_width=int(screen["width"]),

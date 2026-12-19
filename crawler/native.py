@@ -42,7 +42,12 @@ _exe_cache: object = _MISSING
 
 
 def _candidates() -> list[Path]:
-    roots = (core.BUNDLE_DIR, core.APP_DIR, Path(__file__).resolve().parent)
+    roots = (
+        core.BUNDLE_DIR,
+        core.APP_DIR,
+        Path(__file__).resolve().parent.parent,
+        Path(__file__).resolve().parent,
+    )
     return [root / "native" / _EXE_NAME for root in roots]
 
 

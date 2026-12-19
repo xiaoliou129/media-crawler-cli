@@ -371,6 +371,44 @@ def _curl_cffi_kwargs(
     return kwargs
 
 
+def _curl_response_header_pairs(headers) -> list[tuple[str, str]]:
+    """提取 curl_cffi 响应头, 保留多条 Set-Cookie (兼容普通 dict 替身)。"""
+    if headers is None:
+        return []
+    pairs: list[tuple[str, str]] = []
+    multi_items = getattr(headers, "multi_items", None)
+    if callable(multi_items):
+        try:
+            items = list(multi_items())
+        except Exception:  # noqa: BLE001
+            items = []
+        if items:
+            for key, value in items:
+                pairs.append((str(key).lower(), str(value)))
+            return pairs
+    try:
+        items = list(headers.items())
+    except Exception:  # noqa: BLE001
+        return []
+    for key, value in items:
+        lower = str(key).lower()
+        values = list(value) if isinstance(value, (list, tuple)) else [value]
+        if lower == "set-cookie":
+            for method_name in ("get_list", "get_all"):
+                getter = getattr(headers, method_name, None)
+                if callable(getter):
+                    try:
+                        listed = getter(key) or getter("set-cookie")
+                    except Exception:  # noqa: BLE001
+                        listed = None
+                    if listed:
+                        values = list(listed)
+                        break
+        for item in values:
+            pairs.append((lower, str(item)))
+    return pairs
+
+
 def _run_curl_cffi(
     url: str,
     *,
@@ -416,11 +454,10 @@ def _run_curl_cffi(
     except Exception as exc:  # noqa: BLE001
         raise TlsClientError(f"curl_cffi 请求失败: {exc}") from exc
 
-    multi = _merge_header_pairs(
-        (str(key).lower(), str(value)) for key, value in dict(resp.headers or {}).items()
-    )
+    multi = _merge_header_pairs(_curl_response_header_pairs(resp.headers))
     http_version = getattr(resp, "http_version", None)
     version_name = _http_version_name(http_version)
+    content_type = (multi.get("content-type") or [""])[0]
 
     written = 0
     if out_path is None:
@@ -446,7 +483,7 @@ def _run_curl_cffi(
         meta={
             "status": str(getattr(resp, "status_code", 0) or 0),
             "url": str(getattr(resp, "url", "") or url),
-            "content_type": str(dict(resp.headers or {}).get("Content-Type", "")),
+            "content_type": content_type,
             "http_version": version_name,
             "tls": "curl_cffi",
             "cipher": "",
@@ -533,9 +570,18 @@ def _run_exe(
             raise TlsClientError(f"无法运行 tls_client.exe: {exc}") from exc
 
         stderr = proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
-        if proc.returncode == 2:
+        # returncode 1 是 exe 对 HTTP status >= 400 的正常返回, 响应头/状态仍完整;
+        # 其它非 0/1 才是崩溃, 不能当成 status=0 的成功响应。
+        if proc.returncode not in (0, 1):
+            detail = stderr.strip()
+            if proc.returncode == 2:
+                message = detail or "tls_client.exe 请求失败"
+            else:
+                message = f"tls_client.exe 异常退出 (code {proc.returncode})"
+                if detail:
+                    message += f": {detail}"
             raise TlsClientError(
-                stderr.strip() or "tls_client.exe 请求失败",
+                message,
                 returncode=proc.returncode,
                 stderr=stderr,
             )
@@ -617,6 +663,7 @@ def _run(
     client=None,
 ) -> Response:
     chosen = _pick_backend(backend)
+    requested = str(backend or "auto").strip().lower()
     statuses = DEFAULT_RETRY_STATUSES if retry_statuses is None else tuple(retry_statuses)
     attempts = max(0, int(retries))
     cookie_header = _cookie_header(cookie)
@@ -650,6 +697,7 @@ def _run(
                     client=client,
                 )
             else:
+                remaining_retries = max(0, attempts - attempt)
                 if out_path is None:
                     resp = _run_exe_capture(
                         url,
@@ -657,7 +705,7 @@ def _run(
                         data=data,
                         timeout=timeout,
                         connect_timeout=connect_timeout,
-                        retries=0,
+                        retries=remaining_retries,
                         profile=profile,
                         http1=http1,
                         proxy=proxy,
@@ -672,7 +720,7 @@ def _run(
                         data=data,
                         timeout=timeout,
                         connect_timeout=connect_timeout,
-                        retries=0,
+                        retries=remaining_retries,
                         profile=profile,
                         http1=http1,
                         proxy=proxy,
@@ -682,7 +730,7 @@ def _run(
         except TlsClientError as exc:
             last_error = exc
             # curl_cffi 失败时切到 exe 属于换后端, 不消耗重试次数
-            if chosen == "curl_cffi" and backend == "auto" and not switched and _exe_available():
+            if chosen == "curl_cffi" and requested == "auto" and not switched and _exe_available():
                 chosen = "exe"
                 switched = True
                 continue
@@ -841,12 +889,12 @@ class Session:
         kwargs.update(overrides)
         chosen = _pick_backend(kwargs["backend"])
         client = self._curl_client() if chosen == "curl_cffi" else None
-        if client is None and self.cookie and not overrides.get("cookie"):
-            # exe 后端没有连接池/Cookie 池, 显式带上已累积的 Cookie
+        if self.cookie and not overrides.get("cookie"):
+            # 显式带上已累积的 Cookie, curl/exe 后端行为一致
             kwargs["cookie"] = self.cookie
         resp = _run(url, out_path=out_path, client=client, **kwargs)
-        if client is None and resp.cookies:
-            # 手动吸收 Set-Cookie, 让后续请求能复用 (例如抖音的 ttwid)
+        if resp.cookies:
+            # 手动吸收 Set-Cookie, 让后续请求能复用 (例如抖音的 ttwid); exe 与 curl 后端一致
             self.cookie = _merge_set_cookie(self.cookie, resp.cookies)
         return resp
 

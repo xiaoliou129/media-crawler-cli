@@ -192,6 +192,11 @@ def download_image_list(
 
     used: set[str] = set()
     name_lock = threading.Lock()
+    batched_names = None
+    if names is not None:
+        from . import native as native_mod
+
+        batched_names = native_mod.safe_names(names, "")
 
     def reserve_name(base: str, idx: int) -> str:
         """在锁内完成判重 + 占用, 避免并发线程写同名文件。"""
@@ -218,7 +223,8 @@ def download_image_list(
         idx, url = item
         if names is not None and 0 < idx <= len(names):
             # 显式文件名同样要经过判重, 否则同名列表会并发写同一个文件
-            name = reserve_name(normalize_base(names[idx - 1], idx), idx)
+            raw = batched_names[idx - 1] if batched_names is not None and idx <= len(batched_names) else names[idx - 1]
+            name = reserve_name(normalize_base(raw, idx), idx)
         else:
             name = reserve_name(normalize_base(name_from_url(url, f"image_{idx}"), idx), idx)
         dest = out_dir / name

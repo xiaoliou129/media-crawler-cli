@@ -1067,7 +1067,8 @@ def main() -> None:
             input("\n按回车退出 ...")
         return
     args = parser.parse_args(argv)
-    DEBUG = getattr(args, "debug", False)
+    DEBUG = bool(getattr(args, "debug", False))
+    core.DEBUG = DEBUG
     func = getattr(args, "func", None)
     if func is None:
         parser.print_help()

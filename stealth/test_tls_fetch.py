@@ -161,7 +161,7 @@ class TestExeBackend(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _fake_run(self, recorder=None, rc=0, stderr=b"", body=b"hello"):
+    def _fake_run(self, recorder=None, rc=0, stderr=b"", body=b"hello", status=200):
         def run(cmd, capture_output, timeout, env):
             if recorder is not None:
                 recorder["cmd"] = list(cmd)
@@ -171,7 +171,7 @@ class TestExeBackend(unittest.TestCase):
             meta_file = Path(args[args.index("--meta") + 1])
             header_file.write_text(HEADER_BLOCK, encoding="utf-8")
             meta_file.write_text(
-                "status=200\nurl=https://example.com/final\ncontent_type=text/plain\n"
+                f"status={status}\nurl=https://example.com/final\ncontent_type=text/plain\n"
                 "http_version=3\nbytes=5\n",
                 encoding="utf-8",
             )
@@ -232,6 +232,21 @@ class TestExeBackend(unittest.TestCase):
                 tls_fetch.fetch("https://example.com/", backend="exe")
         self.assertEqual(ctx.exception.returncode, 2)
         self.assertIn("boom", str(ctx.exception))
+
+    def test_crash_returncode_raises(self):
+        with mock.patch.object(tls_fetch.subprocess, "run", self._fake_run(rc=3, stderr=b"crash")):
+            with self.assertRaises(tls_fetch.TlsClientError) as ctx:
+                tls_fetch.fetch("https://example.com/", backend="exe")
+        self.assertEqual(ctx.exception.returncode, 3)
+        self.assertIn("crash", str(ctx.exception))
+
+    def test_http_error_returncode_is_valid_response(self):
+        with mock.patch.object(
+            tls_fetch.subprocess, "run", self._fake_run(rc=1, status=503)
+        ):
+            resp = tls_fetch.fetch("https://example.com/", backend="exe")
+        self.assertEqual(resp.status, 503)
+        self.assertEqual(resp.body, b"hello")
 
     def test_missing_exe_raises(self):
         self.exe.unlink()
@@ -321,6 +336,26 @@ class TestRetryPolicy(unittest.TestCase):
             resp = tls_fetch.fetch("https://example.com/", backend="auto")
         self.assertEqual(resp.body, b"exe")
 
+    def test_auto_uppercase_falls_back_to_exe(self):
+        with mock.patch.object(tls_fetch, "_pick_backend", lambda backend: "curl_cffi"), \
+                mock.patch.object(tls_fetch, "_run_curl_cffi",
+                                  side_effect=tls_fetch.TlsClientError("ssl handshake failed")), \
+                mock.patch.object(tls_fetch, "_exe_available", lambda: True), \
+                mock.patch.object(tls_fetch, "_run_exe_capture",
+                                  lambda *a, **kw: tls_fetch.Response(status=200, body=b"exe")):
+            resp = tls_fetch.fetch("https://example.com/", backend="AUTO")
+        self.assertEqual(resp.body, b"exe")
+
+    def test_retry_budget_forwarded_to_exe(self):
+        with mock.patch.object(tls_fetch, "_pick_backend", lambda backend: "exe"), \
+                mock.patch.object(
+                    tls_fetch,
+                    "_run_exe_capture",
+                    return_value=tls_fetch.Response(status=200),
+                ) as capture:
+            tls_fetch.fetch("https://example.com/", backend="exe", retries=2)
+        self.assertEqual(capture.call_args.kwargs["retries"], 2)
+
 
 class TestCurlCffiBackend(unittest.TestCase):
     def _patch_module(self):
@@ -362,6 +397,22 @@ class TestCurlCffiBackend(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"ok")
         self.assertTrue(session.calls[0][1]["stream"])
         self.assertFalse(target.with_name(".f.bin.part").exists())
+
+    def test_curl_set_cookie_list_absorbed(self):
+        class Headers(dict):
+            def get_list(self, key):
+                if str(key).lower() == "set-cookie":
+                    return ["a=1", "b=2"]
+                return []
+
+        session = FakeCurlSession(
+            FakeCurlResponse(headers=Headers({"Content-Type": "text/html", "Set-Cookie": "a=1"}))
+        )
+        module = fake_curl_module(session)
+        with mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: module):
+            resp = tls_fetch.fetch("https://example.com/", backend="curl_cffi")
+        self.assertEqual(resp.cookies, ["a=1", "b=2"])
+        self.assertEqual(resp.content_type, "text/html")
 
     def test_curl_error_wrapped(self):
         session = self._patch_module()
@@ -428,6 +479,27 @@ class TestSession(unittest.TestCase):
         self.assertNotIn("Accept-Language", sent)
         # 未覆盖的后续请求保持 session 默认头
         self.assertEqual(calls[1]["headers"].get("User-Agent"), "BaseUA")
+
+    def test_curl_session_absorbs_cookies(self):
+        class Headers(dict):
+            def get_list(self, key):
+                if str(key).lower() == "set-cookie":
+                    return ["sid=1", "tt=2"]
+                return []
+
+        session = FakeCurlSession(
+            FakeCurlResponse(headers=Headers({"Content-Type": "text/plain", "Set-Cookie": "sid=1"}))
+        )
+        module = fake_curl_module(session)
+        with mock.patch.object(tls_fetch, "_curl_cffi_requests", lambda: module):
+            client = tls_fetch.Session(backend="curl_cffi", profile="chrome")
+            client.fetch("https://example.com/a")
+            client.fetch("https://example.com/b")
+            client.close()
+        sent = session.calls[1][1]["headers"]
+        cookie = next((v for k, v in sent.items() if k.lower() == "cookie"), "")
+        self.assertIn("sid=1", cookie)
+        self.assertIn("tt=2", cookie)
 
 
 class _WireHandler(BaseHTTPRequestHandler):

@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -140,23 +141,34 @@ class _WebSocket:
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.settimeout(timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        request = (
-            f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
-            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(request.encode("utf-8"))
-        response = b""
-        while b"\r\n\r\n" not in response:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise BrowserError("WebSocket 握手失败")
-            response += chunk
-        if b" 101 " not in response.split(b"\r\n", 1)[0]:
-            raise BrowserError("WebSocket 握手被拒绝")
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock = raw_sock
+        try:
+            if parsed.scheme == "wss":
+                context = ssl.create_default_context()
+                self.sock = context.wrap_socket(raw_sock, server_hostname=host)
+            self.sock.settimeout(timeout)
+            key = base64.b64encode(os.urandom(16)).decode()
+            request = (
+                f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self.sock.sendall(request.encode("utf-8"))
+            response = b""
+            while b"\r\n\r\n" not in response:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise BrowserError("WebSocket 握手失败")
+                response += chunk
+            if b" 101 " not in response.split(b"\r\n", 1)[0]:
+                raise BrowserError("WebSocket 握手被拒绝")
+        except BaseException:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            raise
         self._buffer = b""
         self._lock = threading.Lock()
 
@@ -233,6 +245,9 @@ class _WebSocket:
             pass
 
 
+_CDP_CLOSED = object()
+
+
 class _Cdp:
     """CDP 客户端: 后台线程读消息, 区分命令响应和事件。"""
 
@@ -249,30 +264,46 @@ class _Cdp:
         self._reader.start()
 
     def _read_loop(self) -> None:
-        while not self._closed:
+        try:
+            while not self._closed:
+                try:
+                    text = self.ws.recv(timeout=0.5)
+                except TimeoutError:
+                    continue
+                except Exception:  # noqa: BLE001 - 连接关闭
+                    break
+                if text is None:
+                    continue
+                try:
+                    message = json.loads(text)
+                except ValueError:
+                    continue
+                if "id" in message:
+                    with self._lock:
+                        queue = self._pending.pop(int(message["id"]), None)
+                    if queue is not None:
+                        queue.put(message)
+                else:
+                    with self._event_cv:
+                        self._events.append(message)
+                        if len(self._events) > self._max_events:
+                            del self._events[: len(self._events) - self._max_events]
+                        self._event_cv.notify_all()
+        finally:
+            self._mark_closed()
+
+    def _mark_closed(self) -> None:
+        with self._lock:
+            self._closed = True
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for slot in pending:
             try:
-                text = self.ws.recv(timeout=0.5)
-            except TimeoutError:
-                continue
-            except Exception:  # noqa: BLE001 - 连接关闭
-                break
-            if text is None:
-                continue
-            try:
-                message = json.loads(text)
-            except ValueError:
-                continue
-            if "id" in message:
-                with self._lock:
-                    queue = self._pending.pop(int(message["id"]), None)
-                if queue is not None:
-                    queue.put(message)
-            else:
-                with self._event_cv:
-                    self._events.append(message)
-                    if len(self._events) > self._max_events:
-                        del self._events[: len(self._events) - self._max_events]
-                    self._event_cv.notify_all()
+                slot.put_nowait(_CDP_CLOSED)
+            except Exception:  # noqa: BLE001
+                pass
+        with self._event_cv:
+            self._event_cv.notify_all()
 
     def call(self, method: str, timeout: float = 30.0, **params: Any) -> dict[str, Any]:
         if self._closed:
@@ -284,11 +315,17 @@ class _Cdp:
             call_id = self._next_id
             slot: "_queue.Queue[dict]" = _queue.Queue(maxsize=1)
             self._pending[call_id] = slot
-        self.ws.send(json.dumps({"id": call_id, "method": method, "params": params}))
         try:
+            self.ws.send(json.dumps({"id": call_id, "method": method, "params": params}))
             message = slot.get(timeout=timeout)
         except Exception:  # noqa: BLE001
+            with self._lock:
+                self._pending.pop(call_id, None)
+            if self._closed:
+                raise BrowserError("CDP 连接已关闭") from None
             raise BrowserError(f"CDP 调用超时: {method}") from None
+        if message is _CDP_CLOSED:
+            raise BrowserError("CDP 连接已关闭")
         if message.get("error"):
             raise BrowserError(f"{method} 失败: {message['error']}")
         return message.get("result") or {}
@@ -321,13 +358,15 @@ class _Cdp:
                 ]
                 if found:
                     return found
+                if self._closed:
+                    return []
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return []
                 self._event_cv.wait(min(remaining, 0.5))
 
     def close(self) -> None:
-        self._closed = True
+        self._mark_closed()
         self.ws.close()
 
 
@@ -442,70 +481,75 @@ class Browser:
             return self
         if not self.executable:
             raise BrowserError("未找到 Edge / Chrome, 请设置 CRAWLER_BROWSER 指向浏览器路径。")
-        self._profile_dir = self.profile_dir or Path(tempfile.mkdtemp(prefix="crawler_browser_"))
-        self._profile_dir.mkdir(parents=True, exist_ok=True)
-        port = _free_port()
-        cmd = [
-            self.executable,
-            "--headless=new",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-networking",
-            "--remote-allow-origins=*",
-            f"--window-size={self.width},{self.height}",
-            f"--user-data-dir={self._profile_dir}",
-            f"--remote-debugging-port={port}",
-        ]
-        if self.disable_gpu:
-            cmd.append("--disable-gpu")
-        cmd.extend(self.extra_args)
-        cmd.append("about:blank")
-        if not self.headless:
-            cmd.remove("--headless=new")
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        ws_url = _debug_ws_url(port, timeout=self.startup_timeout)
-        if not ws_url:
-            self.close()
-            raise BrowserError("无头浏览器调试端口未就绪。")
-        self.cdp = _Cdp(ws_url)
-        self.cdp.call("Page.enable")
-        self.cdp.call("Runtime.enable")
         try:
-            self.cdp.call("Network.enable")
-        except BrowserError:
-            pass
-
-        identity = None
-        try:
-            identity = fingerprint_mod.resolve(self.fingerprint, seed=self.fingerprint_seed)
-        except ValueError as exc:
-            self.log(f"[浏览器] 指纹配置无效, 改用默认 UA: {exc}")
-        self.identity = identity
-
-        if identity is None:
+            self._profile_dir = self.profile_dir or Path(tempfile.mkdtemp(prefix="crawler_browser_"))
+            self._profile_dir.mkdir(parents=True, exist_ok=True)
+            port = _free_port()
+            cmd = [
+                self.executable,
+                "--headless=new",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--remote-allow-origins=*",
+                f"--window-size={self.width},{self.height}",
+                f"--user-data-dir={self._profile_dir}",
+                f"--remote-debugging-port={port}",
+            ]
+            if self.disable_gpu:
+                cmd.append("--disable-gpu")
+            cmd.extend(self.extra_args)
+            cmd.append("about:blank")
+            if not self.headless:
+                cmd.remove("--headless=new")
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ws_url = _debug_ws_url(port, timeout=self.startup_timeout)
+            if not ws_url:
+                raise BrowserError("无头浏览器调试端口未就绪。")
+            self.cdp = _Cdp(ws_url)
+            self.cdp.call("Page.enable")
+            self.cdp.call("Runtime.enable")
             try:
-                self.cdp.call(
-                    "Emulation.setDeviceMetricsOverride",
-                    width=self.width,
-                    height=self.height,
-                    deviceScaleFactor=1,
-                    mobile=False,
-                )
+                self.cdp.call("Network.enable")
             except BrowserError:
                 pass
-            if self.user_agent:
-                self.set_user_agent(self.user_agent)
-            else:
-                # headless UA 自带 HeadlessChrome/HeadlessEdg 标记, 默认覆盖
-                self.set_user_agent(_DESKTOP_UA)
-        else:
-            self._apply_fingerprint(identity)
 
-        self._inject_stealth()
-        if identity is not None:
-            self._inject_fingerprint(identity)
-        self._started = True
-        return self
+            identity = None
+            try:
+                identity = fingerprint_mod.resolve(
+                    self.fingerprint, seed=self.fingerprint_seed
+                )
+            except ValueError as exc:
+                self.log(f"[浏览器] 指纹配置无效, 改用默认 UA: {exc}")
+            self.identity = identity
+
+            if identity is None:
+                try:
+                    self.cdp.call(
+                        "Emulation.setDeviceMetricsOverride",
+                        width=self.width,
+                        height=self.height,
+                        deviceScaleFactor=1,
+                        mobile=False,
+                    )
+                except BrowserError:
+                    pass
+                if self.user_agent:
+                    self.set_user_agent(self.user_agent)
+                else:
+                    # headless UA 自带 HeadlessChrome/HeadlessEdg 标记, 默认覆盖
+                    self.set_user_agent(_DESKTOP_UA)
+            else:
+                self._apply_fingerprint(identity)
+
+            self._inject_stealth()
+            if identity is not None:
+                self._inject_fingerprint(identity)
+            self._started = True
+            return self
+        except BaseException:
+            self.close()
+            raise
 
     # ------------------------------------------------------------------ 指纹
     def _apply_fingerprint(self, fp: fingerprint_mod.Fingerprint) -> None:
@@ -866,7 +910,7 @@ class Browser:
         self,
         pattern: str,
         *,
-        json_only: bool = False,
+        json_only: bool = True,
         min_count: int = 1,
         timeout: float = 30.0,
         poll: float = 0.4,

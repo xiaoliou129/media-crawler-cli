@@ -35,6 +35,9 @@ class TestConsistency(unittest.TestCase):
         self.assertEqual(fp.platform, "MacIntel")
         self.assertEqual(fp.ua_metadata["platform"], "macOS")
         self.assertEqual(fp.ua_metadata["architecture"], "arm")
+        self.assertEqual(fp.locale, "en-US")
+        self.assertEqual(fp.timezone, "America/Los_Angeles")
+        self.assertEqual(fp.languages, ["en-US", "en"])
 
     def test_linux_identity(self):
         fp = fp_mod.generate("linux", seed=3)
@@ -42,6 +45,9 @@ class TestConsistency(unittest.TestCase):
         self.assertIn("X11; Linux x86_64", fp.user_agent)
         self.assertEqual(fp.platform, "Linux x86_64")
         self.assertEqual(fp.ua_metadata["platform"], "Linux")
+        self.assertEqual(fp.locale, "en-US")
+        self.assertEqual(fp.timezone, "America/New_York")
+        self.assertEqual(fp.languages, ["en-US", "en"])
 
     def test_auto_follows_host(self):
         fp = fp_mod.resolve("auto")
@@ -63,6 +69,12 @@ class TestConsistency(unittest.TestCase):
     def test_accept_language(self):
         fp = fp_mod.generate("windows", seed=1)
         self.assertEqual(fp.accept_language, "zh-CN,zh;q=0.9,en;q=0.8")
+        self.assertEqual(
+            fp_mod.generate("macos", seed=1).accept_language, "en-US,en;q=0.9"
+        )
+        self.assertEqual(
+            fp_mod.generate("linux", seed=1).accept_language, "en-US,en;q=0.9"
+        )
 
     def test_client_hints_versions(self):
         fp = fp_mod.generate("windows", seed=1)
@@ -93,6 +105,19 @@ class TestScript(unittest.TestCase):
         self.assertIn(fp.webgl_renderer, js)
         self.assertIn(fp.user_agent, js)
         self.assertIn("Asia/Shanghai", js)
+
+    def test_platform_version_matches_os(self):
+        for os_name, version in (
+            ("windows", "15.0.0"),
+            ("macos", "14.5.0"),
+            ("linux", "6.5.0"),
+        ):
+            fp = fp_mod.generate(os_name, seed=4)
+            self.assertEqual(fp.ua_platform_version, version)
+            js = fp.to_js().replace('\\"', '"')
+            self.assertIn(f'"uaPlatformVersion": "{version}"', js)
+            self.assertIn("platformVersion: FP.uaPlatformVersion", js)
+            self.assertNotIn('platformVersion: "15.0.0"', js)
 
     def test_covers_key_surfaces(self):
         js = fp_mod.generate("windows", seed=1).to_js()

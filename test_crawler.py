@@ -359,6 +359,21 @@ class TestDownloadImageList(unittest.TestCase):
         with self.assertRaises(ValueError):
             ct.download_image_list([], opts, convert_format="tiff")
 
+    def test_explicit_names_use_native_safe_names_batch(self):
+        import crawler.native as native_mod
+
+        urls = [(self.src / "a.jpg").as_uri(), (self.src / "b.png").as_uri()]
+        opts = ct.DownloadOptions(out_dir=self.root / "native_names")
+        with mock.patch.object(native_mod, "safe_names", return_value=["x:/a.jpg", "y*.png"]) as safe, \
+                mock.patch.object(img_mod, "tqdm", DummyBar), \
+                mock.patch.object(img_mod, "log"):
+            res = ct.download_image_list(urls, opts, names=["a.jpg", "b.png"])
+        self.assertEqual((res.succeeded, res.failed), (2, 0))
+        safe.assert_called_once_with(["a.jpg", "b.png"], "")
+        names = sorted(p.name for p in (self.root / "native_names").iterdir())
+        self.assertIn("x_a.jpg", names)
+        self.assertIn("y_.png", names)
+
     def test_stealth_non_image_content_type_rejected_even_with_jpg_url(self):
         url = "https://example.com/page.jpg"
         out = self.root / "ctype_stealth"
@@ -2591,6 +2606,26 @@ class TestParser(unittest.TestCase):
     def test_common_speed_limit(self):
         args = self.parser.parse_args(["music", "https://x/a", "--speed-limit", "2M"])
         self.assertEqual(args.speed_limit, 2 * 1024 ** 2)
+
+    def test_debug_flag_propagates_to_core(self):
+        class FakeParser:
+            def parse_args(self, argv):
+                return argparse.Namespace(debug=True, func=lambda a: None)
+
+            def print_help(self):
+                pass
+
+        old_core = getattr(core_mod, "DEBUG", False)
+        old_cli = getattr(cli_mod, "DEBUG", False)
+        try:
+            with mock.patch.object(cli_mod, "build_parser", lambda: FakeParser()), \
+                    mock.patch.object(sys, "argv", ["CrawlerTool.py", "--debug", "config"]):
+                cli_mod.main()
+            self.assertTrue(core_mod.DEBUG)
+            self.assertTrue(cli_mod.DEBUG)
+        finally:
+            core_mod.DEBUG = old_core
+            cli_mod.DEBUG = old_cli
 
 
 # ============================ 统一下载接口 ============================
@@ -5130,6 +5165,25 @@ class TestNative(unittest.TestCase):
         "http://example.com/a/b/c?q=1#frag",
         "file:///C:/tmp/dir/page.html",
     )
+
+    def test_candidates_include_project_root_native(self):
+        root = Path(__file__).resolve().parent
+        self.assertIn(root / "native" / "fastmedia.exe", list(native_mod._candidates()))
+
+    def test_exe_path_finds_fake_exe(self):
+        tmp = Path(tempfile.mkdtemp())
+        fake = tmp / "fastmedia.exe"
+        fake.write_bytes(b"stub")
+        old_cache = native_mod._exe_cache
+        try:
+            native_mod._exe_cache = native_mod._MISSING
+            with mock.patch.object(native_mod, "_candidates", lambda: [fake]):
+                self.assertEqual(native_mod.exe_path(), fake)
+            native_mod._exe_cache = native_mod._MISSING
+            with mock.patch.object(native_mod, "_candidates", lambda: [tmp / "missing.exe"]):
+                self.assertIsNone(native_mod.exe_path())
+        finally:
+            native_mod._exe_cache = old_cache
 
     def test_missing_exe_falls_back(self):
         big = self.HTML + " " * native_mod.MIN_HTML_CHARS
