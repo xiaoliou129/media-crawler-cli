@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
     QParallelAnimationGroup,
     QPropertyAnimation,
     QThread,
@@ -335,6 +336,10 @@ QListWidget#nav::item:hover { background: @@navHover@@; }
 QScrollArea { background: transparent; border: none; }
 QWidget#scrollContent { background: transparent; }
 QFrame#card { background: @@card@@; border: 1px solid @@border@@; border-radius: 14px; }
+QFrame#titleBar { background: transparent; border: none; }
+QPushButton#titleBtn, QPushButton#closeBtn { background: transparent; color: @@muted@@; border: none; border-radius: 6px; padding: 2px 8px; font-weight: 600; font-size: 14px; }
+QPushButton#titleBtn:hover { background: @@buttonHover@@; color: @@text@@; }
+QPushButton#closeBtn:hover { background: @@danger@@; color: #ffffff; }
 QLabel#pageTitle { color: @@title@@; font-size: 24px; font-weight: 700; }
 QLabel#sectionTitle { color: @@title@@; font-size: 15px; font-weight: 700; }
 QLabel#hint, QLabel#statusLabel, QLabel#settingsStatus { color: @@muted@@; font-size: 12px; }
@@ -498,10 +503,30 @@ class UrlInput(QPlainTextEdit):
         super().keyPressEvent(event)
 
 
+class TitleBar(QFrame):
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            handle = self.window().windowHandle()
+            if handle is not None and handle.startSystemMove():
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            toggle = getattr(self.window(), "_toggle_maximize", None)
+            if toggle is not None:
+                toggle()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class CrawlerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.resize(1180, 800)
         self.setMinimumSize(940, 620)
         self.settings = dict(DEFAULT_SETTINGS)
@@ -512,6 +537,9 @@ class CrawlerWindow(QMainWindow):
         self._load_state()
         self.apply_theme(self.settings.get("theme", "blue"))
         self._switch_page(0, animate=False)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
     def _build_ui(self):
         central = QWidget()
@@ -542,8 +570,33 @@ class CrawlerWindow(QMainWindow):
         content = QWidget()
         content.setObjectName("content")
         right = QVBoxLayout(content)
-        right.setContentsMargins(26, 22, 26, 22)
+        right.setContentsMargins(26, 0, 26, 22)
         right.setSpacing(14)
+        self.title_bar = TitleBar()
+        self.title_bar.setObjectName("titleBar")
+        self.title_bar.setFixedHeight(40)
+        title_layout = QHBoxLayout(self.title_bar)
+        title_layout.setContentsMargins(0, 6, 0, 0)
+        title_layout.setSpacing(4)
+        title_layout.addStretch()
+        self.min_btn = QPushButton("−")
+        self.min_btn.setObjectName("titleBtn")
+        self.min_btn.setToolTip("最小化")
+        self.min_btn.clicked.connect(self.showMinimized)
+        self.max_btn = QPushButton("□")
+        self.max_btn.setObjectName("titleBtn")
+        self.max_btn.setToolTip("最大化 / 还原")
+        self.max_btn.clicked.connect(self._toggle_maximize)
+        self.close_btn = QPushButton("×")
+        self.close_btn.setObjectName("closeBtn")
+        self.close_btn.setToolTip("关闭")
+        self.close_btn.clicked.connect(self.close)
+        for button in (self.min_btn, self.max_btn, self.close_btn):
+            button.setFixedSize(38, 28)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            title_layout.addWidget(button)
+        right.addWidget(self.title_bar)
         self.detail_stack = QStackedWidget()
         self.detail_stack.addWidget(self._build_crawl_page())
         self.detail_stack.addWidget(self._build_settings_page())
@@ -1237,6 +1290,37 @@ class CrawlerWindow(QMainWindow):
         except Exception as exc:
             self.status_label.setText(f"无法打开输出目录: {exc}")
 
+    def _toggle_maximize(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.MouseButtonPress and isinstance(watched, QWidget):
+            if watched is self or self.isAncestorOf(watched):
+                if event.button() == Qt.MouseButton.LeftButton and not (
+                    self.isMaximized() or self.isFullScreen()
+                ):
+                    pos = self.mapFromGlobal(event.globalPosition().toPoint())
+                    rect = self.rect()
+                    margin = 6
+                    edges = Qt.Edge(0)
+                    if pos.x() <= margin:
+                        edges |= Qt.Edge.LeftEdge
+                    elif pos.x() >= rect.width() - margin:
+                        edges |= Qt.Edge.RightEdge
+                    if pos.y() <= margin:
+                        edges |= Qt.Edge.TopEdge
+                    elif pos.y() >= rect.height() - margin:
+                        edges |= Qt.Edge.BottomEdge
+                    if edges.value:
+                        handle = self.windowHandle()
+                        if handle is not None and handle.startSystemResize(edges):
+                            event.accept()
+                            return True
+        return super().eventFilter(watched, event)
+
     def closeEvent(self, event):
         worker = self.worker
         if worker is not None and worker.isRunning():
@@ -1252,6 +1336,9 @@ class CrawlerWindow(QMainWindow):
             worker.wait(2500)
         self.settings = self.collect_settings()
         self._persist_state()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         event.accept()
 
 

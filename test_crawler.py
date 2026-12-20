@@ -5935,6 +5935,13 @@ class TestGuiMetadata(unittest.TestCase):
                 try:
                     win.show()
                     app.processEvents()
+                    self.assertTrue(
+                        bool(win.windowFlags() & gui.Qt.WindowType.FramelessWindowHint)
+                    )
+                    self.assertTrue(win.title_bar.isVisible())
+                    self.assertTrue(win.min_btn.isVisible())
+                    self.assertTrue(win.max_btn.isVisible())
+                    self.assertTrue(win.close_btn.isVisible())
                     self.assertEqual(win.nav.count(), 2)
                     self.assertEqual(win.detail_stack.count(), 2)
                     self.assertIn("爬取", win.nav.item(0).text())
