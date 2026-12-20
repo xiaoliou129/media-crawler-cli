@@ -2,6 +2,17 @@
 
 ## 2026-12-20
 
+### 修复
+- 打包版无参数启动图形界面时由 PyInstaller `hide_console='hide-early'` 自动隐藏控制台窗口；从已有命令行窗口带参数调用时仍保留该窗口并正常输出 CLI 内容。
+- 修复打包版设置目录：冻结环境下 `crawler/gui.py` 将程序目录、任务入口与设置文件统一定位到 exe 同目录，设置保存为同目录 `.crawler_gui_state_v2.json` 并可被下次启动正常读取；后台任务直接调用当前 exe。
+- 补充冻结环境路径、子进程命令与打包隐藏控制台配置回归用例。
+
+### 发布
+- 发布 v1.8.1 Windows 双版本：`CrawlerTool-1.8.1-basic.exe`（63,909,365 字节，61.0 MB，SHA256 `D0CAEE9B006AE5B62EA5E2C4384CF8970C5203FD3348F0DC827693E9CFF8DA7E`；内置 Python 运行时、requests / Pillow / PyQt6 等基础依赖、stealth 组件与原生加速模块，需自行提供 ffmpeg / ffprobe / yt-dlp）与 `CrawlerTool-1.8.1-full.exe`（222,187,035 字节，211.9 MB，SHA256 `A7921ECA1EA8C33FD0AE5615AAE25381E5227950BEB4093F1C0B8A9E398BD9EF`；额外内置静态 ffmpeg / ffprobe、yt-dlp，开箱即用）。
+- 回归结果：`test_crawler.py` 259 例通过，stealth 82 例通过；两版 exe 均验证 `--version` 输出 1.8.1，且无参数启动后在 offscreen 下保持运行；基础版 CLI 在 exe 同目录生成并读取 `crawler_tool_config.json`。
+
+## 2026-12-20
+
 ### 新增
 - 新增 PyQt6 桌面图形界面（`crawler/gui.py`）：无参数启动 `CrawlerTool.py` 自动打开窗口，传入任意 CLI 参数仍按原命令行方式运行；左侧导航含「爬取 / 设置」分类，右侧详情区切换时带自上而下展开与淡入动画。
 - 爬取页支持粘贴网址或整段分享口令（自动提取 URL），回车或点击「确定」提交，`Shift+Enter` 换行；下方实时显示进度条与日志，下载/分析在独立 `QThread` 中通过子进程执行并可随时停止（终止进程树），支持清空日志与打开输出目录。

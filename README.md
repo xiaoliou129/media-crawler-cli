@@ -7,8 +7,8 @@
 
 到 [Releases](https://github.com/xiaoliou129/media-crawler-cli/releases) 下载对应版本即可直接运行，无需安装 Python：
 
-- **全依赖版**（`CrawlerTool-1.8.0-full.exe`，推荐）：内置 Python 运行时、requests / Pillow / PyQt6 等依赖、静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书，下载后可直接使用全部功能。
-- **基础版**（`CrawlerTool-1.8.0-basic.exe`）：只内置 Python 运行时与 requests / Pillow / PyQt6 等基础依赖，体积更小；需要视频/音乐下载时自行把 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 放到 exe 同目录或 PATH 中。
+- **全依赖版**（`CrawlerTool-1.8.1-full.exe`，推荐）：内置 Python 运行时、requests / Pillow / PyQt6 等依赖、静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书，下载后可直接使用全部功能。
+- **基础版**（`CrawlerTool-1.8.1-basic.exe`）：只内置 Python 运行时与 requests / Pillow / PyQt6 等基础依赖，体积更小；需要视频/音乐下载时自行把 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 放到 exe 同目录或 PATH 中。
 
 单文件首次启动时会解压到临时目录，体积较大、启动稍慢属于正常现象。
 

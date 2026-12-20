@@ -5191,6 +5191,7 @@ class TestBundleSpec(unittest.TestCase):
             return object()
 
         def dummy_exe(*args, **kwargs):
+            captured["exe"] = dict(kwargs)
             return object()
 
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -5262,6 +5263,7 @@ class TestBundleSpec(unittest.TestCase):
         _, captured = self._run_spec(root, None)
         self.assertIn("crawler.gui", captured["hiddenimports"])
         self.assertNotIn("PyQt6", captured["excludes"])
+        self.assertEqual(captured["exe"].get("hide_console"), "hide-early")
 
 
 # ============================ 原生加速模块 ============================
@@ -5905,6 +5907,34 @@ class TestGuiMetadata(unittest.TestCase):
         fake.main = lambda: 7
         with mock.patch.dict(sys.modules, {"crawler.gui": fake}):
             self.assertEqual(cli_mod._launch_gui(), 7)
+
+    def test_frozen_paths_use_exe_directory_and_exe_command(self):
+        gui = self.gui
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "CrawlerTool.exe"
+            with mock.patch.object(gui.sys, "frozen", True, create=True), \
+                    mock.patch.object(gui.sys, "executable", str(exe)):
+                self.assertEqual(gui._app_dir(), tmp)
+                self.assertEqual(
+                    gui.worker_command("ignored", ["auto", "https://a.com/x"]),
+                    [str(exe), "auto", "https://a.com/x"],
+                )
+                path = Path(__file__).with_name("crawler") / "gui.py"
+                spec = importlib.util.spec_from_file_location(
+                    "crawler_gui_frozen_probe", path
+                )
+                module = importlib.util.module_from_spec(spec)
+                sys.modules["crawler_gui_frozen_probe"] = module
+                try:
+                    spec.loader.exec_module(module)
+                finally:
+                    sys.modules.pop("crawler_gui_frozen_probe", None)
+                self.assertEqual(module.HERE, tmp)
+                self.assertEqual(module.DEFAULT_TOOL, str(exe))
+                self.assertEqual(
+                    module.STATE_FILE, str(Path(tmp) / ".crawler_gui_state_v2.json")
+                )
+                self.assertEqual(module.CrawlWorker.__module__, "crawler_gui_frozen_probe")
 
     def test_url_input_enter_submits_and_shift_enter_keeps_newline(self):
         from PyQt6.QtCore import Qt

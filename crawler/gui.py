@@ -45,8 +45,16 @@ from PyQt6.QtWidgets import (
 )
 
 APP_TITLE = "CrawlerTool"
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_TOOL = os.path.join(HERE, "CrawlerTool.py")
+
+
+def _app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+HERE = _app_dir()
+DEFAULT_TOOL = sys.executable if getattr(sys, "frozen", False) else os.path.join(HERE, "CrawlerTool.py")
 STATE_FILE = os.path.join(HERE, ".crawler_gui_state_v2.json")
 URL_RE = re.compile(
     r'https?://[^\s<>"\'`()\[\]{}（）【】「」『』《》，。；;、]+',
@@ -201,7 +209,7 @@ def format_cmd_for_log(args) -> str:
 
 def worker_command(token: str, cli_args):
     if getattr(sys, "frozen", False):
-        return [token, *cli_args]
+        return [sys.executable or token, *cli_args]
     return [python_exe(), "-u", token, *cli_args]
 
 
@@ -1276,7 +1284,7 @@ class CrawlerWindow(QMainWindow):
         self.log_view.clear()
 
     def open_output_dir(self):
-        target = self.output_edit.text().strip() or os.getcwd()
+        target = self.output_edit.text().strip() or HERE
         if os.path.isfile(target):
             target = os.path.dirname(os.path.abspath(target))
         try:
