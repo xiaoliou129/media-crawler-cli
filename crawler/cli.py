@@ -1088,8 +1088,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _launch_gui() -> int:
+    try:
+        from 启动 import main as gui_main
+    except Exception as exc:
+        log(f"[错误] 无法启动图形界面: {exc}")
+        return 1
+    return int(gui_main() or 0)
+
+
 def main() -> None:
     global DEBUG
+    if not sys.argv[1:]:
+        _launch_gui()
+        return
     argv = sys.argv[1:]
     wait = "--wait" in argv
     argv = [a for a in argv if a != "--wait"]

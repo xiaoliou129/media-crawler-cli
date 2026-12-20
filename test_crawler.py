@@ -5180,6 +5180,8 @@ class TestBundleSpec(unittest.TestCase):
             def __init__(self, *args, **kwargs):
                 captured["binaries"] = list(kwargs.get("binaries") or [])
                 captured["datas"] = list(kwargs.get("datas") or [])
+                captured["hiddenimports"] = list(kwargs.get("hiddenimports") or [])
+                captured["excludes"] = list(kwargs.get("excludes") or [])
                 self.pure = []
                 self.scripts = []
                 self.binaries = []
@@ -5252,8 +5254,14 @@ class TestBundleSpec(unittest.TestCase):
 
     def test_build_bat_checks_required_and_optional_deps(self):
         bat = (Path(__file__).resolve().parent / "打包.bat").read_text(encoding="utf-8")
-        for token in ("PIL", "yt_dlp", "curl_cffi"):
+        for token in ("PIL", "yt_dlp", "PyQt6", "curl_cffi"):
             self.assertIn(token, bat)
+
+    def test_spec_includes_gui_and_pyqt6(self):
+        root = self._make_root()
+        _, captured = self._run_spec(root, None)
+        self.assertIn("启动", captured["hiddenimports"])
+        self.assertNotIn("PyQt6", captured["excludes"])
 
 
 # ============================ 原生加速模块 ============================
@@ -5868,8 +5876,6 @@ class TestWasm(unittest.TestCase):
 
 
 class TestGuiMetadata(unittest.TestCase):
-    """启动.py(GUI) 与 CLI 参数同源、状态恢复与参数过滤的回归。"""
-
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -5878,85 +5884,201 @@ class TestGuiMetadata(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         cls.gui = module
-
-    def _fields(self, sub, action=""):
-        info = self.gui.COMMANDS[sub]
-        if info.get("actions"):
-            return {f.key: f for f in info["fields_by_action"][action]}
-        return {f.key: f for f in info["fields"]}
-
-    def test_commands_include_scan_and_cli_derived_formats(self):
-        commands = self.gui.COMMANDS
-        self.assertIn("scan", commands)
-        auto = self._fields("auto")
-        self.assertIn("image_format", auto)
-        self.assertIn("video_format", auto)
-        audio = self._fields("video", "audio")
-        self.assertEqual(audio["format"].hint, "mp3/m4a/wav/flac")
-        self.assertEqual(audio["format"].label, "音频格式")
-        download = self._fields("video", "download")
-        self.assertEqual(download["audio_format"].hint, "mp3/m4a/wav/flac")
-        music = self._fields("music")
-        self.assertEqual(music["audio_format"].hint, "mp3/m4a/flac/wav/opus")
-        scan = self._fields("scan")
-        self.assertIn("url", scan)
-        self.assertIn("recipe_dir", scan)
-        # 网络公共参数只附加给支持的子命令/动作
-        self.assertTrue(commands["video"]["net_by_action"]["download"])
-        for act in ("merge", "convert", "audio", "info"):
-            self.assertFalse(commands["video"]["net_by_action"][act], act)
-        self.assertFalse(commands["config"]["net"])
-        self.assertFalse(commands["deps"]["net"])
-        self.assertTrue(commands["images"]["net"])
-
-    def test_window_restores_saved_action_and_builds_filtered_command(self):
         from PyQt6.QtWidgets import QApplication
 
-        app = QApplication.instance() or QApplication([])
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_cli_no_args_routes_to_gui_and_args_keep_cli(self):
+        with mock.patch.object(cli_mod, "_launch_gui", return_value=0) as launch, \
+                mock.patch.object(sys, "argv", ["CrawlerTool.py"]):
+            cli_mod.main()
+        launch.assert_called_once_with()
+        with mock.patch.object(cli_mod, "_launch_gui") as launch, \
+                mock.patch.object(sys, "argv", ["CrawlerTool.py", "--version"]):
+            with self.assertRaises(SystemExit) as caught:
+                cli_mod.main()
+        self.assertEqual(caught.exception.code, 0)
+        launch.assert_not_called()
+        from types import ModuleType
+
+        fake = ModuleType("启动")
+        fake.main = lambda: 7
+        with mock.patch.dict(sys.modules, {"启动": fake}):
+            self.assertEqual(cli_mod._launch_gui(), 7)
+
+    def test_url_input_enter_submits_and_shift_enter_keeps_newline(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+
+        edit = self.gui.UrlInput()
+        emitted = []
+        edit.submitRequested.connect(lambda: emitted.append(True))
+        edit.show()
+        self.app.processEvents()
+        try:
+            QTest.keyClick(edit, Qt.Key.Key_Return)
+            self.assertEqual(len(emitted), 1)
+            QTest.keyClick(edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+            self.assertEqual(len(emitted), 1)
+        finally:
+            edit.close()
+            self.app.processEvents()
+
+    def test_window_settings_theme_animation_state_and_command(self):
         gui = self.gui
+        app = self.app
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state.json"
-            state.write_text(
-                json.dumps({
-                    "tool": str(Path(__file__).with_name("CrawlerTool.py")),
-                    "cmd": "video",
-                    "action": "merge",
-                    "extra": "",
-                    "fields": {
-                        "video:merge": {"url": "a.mp4\nb.mp4", "output": str(Path(tmp) / "merged.mp4")},
-                        "video:audio": {"url": "v.mp4", "output": str(Path(tmp) / "a.mp3")},
-                    },
-                    "net": {"proxy": "http://127.0.0.1:7890"},
-                }),
-                encoding="utf-8",
-            )
             with mock.patch.object(gui, "STATE_FILE", str(state)), \
                     mock.patch.object(gui, "HERE", tmp):
                 win = gui.CrawlerWindow()
                 try:
-                    self.assertEqual(win.current_sub, "video")
-                    self.assertEqual(win.current_action, "merge")
-                    self.assertIn("url", win.field_widgets)
-                    self.assertNotIn("format", win.field_widgets)
-                    self.assertTrue(win.net_group.isHidden())
-                    tasks = win._build_task_list()
-                    self.assertEqual(len(tasks), 1)
-                    cmd = tasks[0]
-                    self.assertIn("merge", cmd)
-                    self.assertNotIn("--proxy", cmd)
-                    self.assertIn("a.mp4", cmd)
-                    self.assertIn("b.mp4", cmd)
-                    self.assertIn("--output", cmd)
-                    self.assertIn(str(Path(tmp) / "merged.mp4"), cmd)
-                    # 切换 action 再切回时各自缓存不串，且 action 列表来自 CLI
-                    win.action_combo.setCurrentText("download")
-                    self.assertEqual(win.current_action, "download")
-                    self.assertFalse(win.net_group.isHidden())
-                    win.cmd_combo.setCurrentText("music")
-                    self.assertIn("audio_format", win.field_widgets)
+                    win.show()
+                    app.processEvents()
+                    self.assertEqual(win.nav.count(), 2)
+                    self.assertEqual(win.detail_stack.count(), 2)
+                    self.assertIn("爬取", win.nav.item(0).text())
+                    self.assertIn("设置", win.nav.item(1).text())
+                    win.url_input.setPlainText(
+                        "https://example.com/a\nhttps://example.com/b"
+                    )
+                    win.output_edit.setText(str(Path(tmp) / "out"))
+                    win.workers_spin.setValue(16)
+                    win.parts_spin.setValue(6)
+                    win.proxy_edit.setText("http://127.0.0.1:7890")
+                    win.cookie_edit.setPlainText("a=1; b=2")
+                    win.image_format_combo.setCurrentIndex(
+                        win.image_format_combo.findData("png")
+                    )
+                    win.video_format_combo.setCurrentIndex(
+                        win.video_format_combo.findData("mkv")
+                    )
+                    win.theme_combo.setCurrentIndex(
+                        win.theme_combo.findData("white")
+                    )
+                    app.processEvents()
+                    self.assertEqual(win._current_theme, "white")
+                    self.assertIn("#f8fafc", app.styleSheet())
+                    settings = win.collect_settings()
+                    self.assertEqual(settings["workers"], 16)
+                    self.assertEqual(settings["theme"], "white")
+                    cli_args = win.build_cli_args(["https://example.com/a"])
+                    self.assertEqual(cli_args[0], "auto")
+                    for token in (
+                        "https://example.com/a",
+                        "-n",
+                        "16",
+                        "--parts",
+                        "6",
+                        "--proxy",
+                        "http://127.0.0.1:7890",
+                        "--cookie",
+                        "a=1; b=2",
+                        "-o",
+                        str(Path(tmp) / "out"),
+                        "--image-format",
+                        "png",
+                        "--video-format",
+                        "mkv",
+                    ):
+                        self.assertIn(token, cli_args)
+                    command = win.build_command(["https://example.com/a"])
+                    self.assertIn("auto", command)
+                    self.assertIn("https://example.com/a", command)
+                    win._validate_cookie()
+                    self.assertIn("2", win.cookie_status_label.text())
+                    win._on_worker_output(
+                        "10% start\n45% downloading\r100% done\n"
+                    )
+                    self.assertEqual(win.progress_bar.value(), 100)
+                    self.assertIn("done", win.log_view.toPlainText())
+                    win.nav.setCurrentRow(1)
+                    app.processEvents()
+                    self.assertEqual(win.detail_stack.currentIndex(), 1)
+                    self.assertIsNotNone(win._page_animation)
+                    win._save_settings()
+                    self.assertTrue(state.is_file())
+                    saved = json.loads(state.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["settings"]["workers"], 16)
+                    self.assertEqual(saved["settings"]["theme"], "white")
+                    win.nav.setCurrentRow(0)
+                    app.processEvents()
                 finally:
                     win.close()
                     app.processEvents()
+                win2 = gui.CrawlerWindow()
+                try:
+                    self.assertEqual(win2.workers_spin.value(), 16)
+                    self.assertEqual(win2.theme_combo.currentData(), "white")
+                    self.assertEqual(win2.cookie_edit.toPlainText(), "a=1; b=2")
+                    self.assertEqual(
+                        win2.output_edit.text(), str(Path(tmp) / "out")
+                    )
+                finally:
+                    win2.close()
+                    app.processEvents()
+
+    def test_crawl_worker_runs_in_thread_and_stops(self):
+        gui = self.gui
+        app = self.app
+        code = (
+            "import time; print('12% start', flush=True); "
+            "time.sleep(0.05); print('100% done', flush=True)"
+        )
+        worker = gui.CrawlWorker(
+            [sys.executable, "-c", code],
+            cwd=str(Path(__file__).resolve().parent),
+        )
+        outputs = []
+        finished = []
+        worker.outputText.connect(outputs.append)
+        worker.taskFinished.connect(
+            lambda exit_code, stopped: finished.append((exit_code, stopped))
+        )
+        worker.start()
+        deadline = time.time() + 5
+        while time.time() < deadline and not finished:
+            app.processEvents()
+            time.sleep(0.02)
+        worker.wait(1000)
+        app.processEvents()
+        text = "".join(outputs)
+        self.assertEqual(finished, [(0, False)])
+        self.assertIn("12% start", text)
+        self.assertIn("100% done", text)
+        self.assertEqual(gui.extract_progress(text), 100)
+        self.assertEqual(
+            gui.parse_entries("https://a.com/x 文本\nhttps://b.com/y"),
+            ["https://a.com/x", "https://b.com/y"],
+        )
+
+        sleeper = gui.CrawlWorker(
+            [
+                sys.executable,
+                "-c",
+                "import time; print('ready', flush=True); time.sleep(30)",
+            ],
+            cwd=str(Path(__file__).resolve().parent),
+        )
+        sleep_output = []
+        sleep_finished = []
+        sleeper.outputText.connect(sleep_output.append)
+        sleeper.taskFinished.connect(
+            lambda exit_code, stopped: sleep_finished.append((exit_code, stopped))
+        )
+        sleeper.start()
+        deadline = time.time() + 5
+        while time.time() < deadline and "ready" not in "".join(sleep_output):
+            app.processEvents()
+            time.sleep(0.02)
+        sleeper.stop()
+        deadline = time.time() + 5
+        while time.time() < deadline and not sleep_finished:
+            app.processEvents()
+            time.sleep(0.02)
+        sleeper.wait(1000)
+        self.assertTrue(sleep_finished)
+        self.assertTrue(sleep_finished[0][1] or sleep_finished[0][0] != 0)
 
 
 if __name__ == "__main__":

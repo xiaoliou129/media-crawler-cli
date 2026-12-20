@@ -4,3 +4,4 @@ tqdm
 urllib3
 pillow
 yt-dlp
+PyQt6

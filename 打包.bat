@@ -32,7 +32,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python -c "import requests, bs4, tqdm, urllib3, PIL, yt_dlp" >nul 2>nul
+python -c "import requests, bs4, tqdm, urllib3, PIL, yt_dlp, PyQt6" >nul 2>nul
 if errorlevel 1 (
     echo [INFO] Installing requirements.txt ...
     python -m pip install -r requirements.txt
@@ -41,7 +41,7 @@ if errorlevel 1 (
         pause
         exit /b 1
     )
-    python -c "import requests, bs4, tqdm, urllib3, PIL, yt_dlp" >nul 2>nul
+    python -c "import requests, bs4, tqdm, urllib3, PIL, yt_dlp, PyQt6" >nul 2>nul
     if errorlevel 1 (
         echo [ERROR] Required dependencies still missing after install; check requirements.txt.
         pause
