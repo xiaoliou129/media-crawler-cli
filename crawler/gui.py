@@ -45,7 +45,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_TITLE = "CrawlerTool"
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_TOOL = os.path.join(HERE, "CrawlerTool.py")
 STATE_FILE = os.path.join(HERE, ".crawler_gui_state_v2.json")
 URL_RE = re.compile(

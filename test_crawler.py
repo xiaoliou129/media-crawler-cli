@@ -5260,7 +5260,7 @@ class TestBundleSpec(unittest.TestCase):
     def test_spec_includes_gui_and_pyqt6(self):
         root = self._make_root()
         _, captured = self._run_spec(root, None)
-        self.assertIn("启动", captured["hiddenimports"])
+        self.assertIn("crawler.gui", captured["hiddenimports"])
         self.assertNotIn("PyQt6", captured["excludes"])
 
 
@@ -5879,7 +5879,7 @@ class TestGuiMetadata(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        path = Path(__file__).with_name("启动.py")
+        path = Path(__file__).with_name("crawler") / "gui.py"
         spec = importlib.util.spec_from_file_location("crawler_gui_test_module", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -5901,9 +5901,9 @@ class TestGuiMetadata(unittest.TestCase):
         launch.assert_not_called()
         from types import ModuleType
 
-        fake = ModuleType("启动")
+        fake = ModuleType("crawler.gui")
         fake.main = lambda: 7
-        with mock.patch.dict(sys.modules, {"启动": fake}):
+        with mock.patch.dict(sys.modules, {"crawler.gui": fake}):
             self.assertEqual(cli_mod._launch_gui(), 7)
 
     def test_url_input_enter_submits_and_shift_enter_keeps_newline(self):

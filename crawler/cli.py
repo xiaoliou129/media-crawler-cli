@@ -1090,7 +1090,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _launch_gui() -> int:
     try:
-        from 启动 import main as gui_main
+        from .gui import main as gui_main
     except Exception as exc:
         log(f"[错误] 无法启动图形界面: {exc}")
         return 1

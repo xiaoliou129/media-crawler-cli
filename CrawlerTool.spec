@@ -99,7 +99,7 @@ for _path in _bundle_asset_paths:
 
 _exe_name = os.environ.get("CRAWLERTOOL_EXE_NAME", "CrawlerTool").strip() or "CrawlerTool"
 
-hiddenimports = ["启动"]
+hiddenimports = ["crawler.gui"]
 try:  # requests 的可选加速模块, 有就带上
     import charset_normalizer.md__mypyc  # noqa: F401
 
