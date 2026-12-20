@@ -8,7 +8,7 @@ import sys
 import threading
 from codecs import getincrementaldecoder
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -150,6 +150,54 @@ def parse_douyin_list_output(text: str):
             continue
         seen.add(aweme_id)
         videos.append({"aweme_id": aweme_id, "title": title or aweme_id})
+    return videos
+
+
+def bilibili_picker_url(url: str):
+    try:
+        parsed = urlparse((url or "").strip())
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if host in ("b23.tv", "bili2233.cn"):
+        return url
+    if host == "space.bilibili.com" or host.endswith(".space.bilibili.com"):
+        if "collectiondetail" in path and parse_qs(parsed.query).get("sid"):
+            return url
+        return None
+    if host == "bilibili.com" or host.endswith(".bilibili.com"):
+        if "/list/" in path or "collectiondetail" in path or "medialist" in path:
+            return url
+        if re.search(r"/video/BV[0-9A-Za-z]{10}", path):
+            return url
+    return None
+
+
+def parse_bilibili_list_output(text: str):
+    videos, seen = [], set()
+    for raw in (text or "").splitlines():
+        line = raw.replace("\r", "").strip()
+        match = re.match(r"^(\d+)\.\s+(.+?)\s+(https?://\S+)$", line)
+        if not match:
+            continue
+        index = int(match.group(1))
+        title = match.group(2).strip()
+        url = match.group(3).strip()
+        bvid_match = re.search(r"/video/(BV[0-9A-Za-z]{10})", url)
+        if not bvid_match or url in seen:
+            continue
+        seen.add(url)
+        page_match = re.search(r"[?&]p=(\d+)", url)
+        videos.append(
+            {
+                "index": index,
+                "bvid": bvid_match.group(1),
+                "page": int(page_match.group(1)) if page_match else 1,
+                "title": title or bvid_match.group(1),
+                "url": url,
+            }
+        )
     return videos
 
 
@@ -581,6 +629,8 @@ class CrawlerWindow(QMainWindow):
         self._active_mode = None
         self._worker_output_chunks = []
         self._picker_homepage = ""
+        self._picker_kind = ""
+        self._list_kind = "douyin"
         self._page_animation = None
         self._current_theme = "blue"
         self._build_ui()
@@ -663,7 +713,7 @@ class CrawlerWindow(QMainWindow):
         layout.addWidget(_make_label("爬取", "pageTitle"))
         layout.addWidget(
             _make_label(
-                "粘贴网址或分享口令，按回车或点击确定开始分析并下载；输入抖音主页链接可先选择要下载的作品。",
+                "粘贴网址或分享口令，按回车或点击确定开始分析并下载；输入抖音主页或 B 站合集链接可先选择要下载的视频。",
                 "hint",
             )
         )
@@ -1226,7 +1276,14 @@ class CrawlerWindow(QMainWindow):
         self._update_cookie_status()
         self.settings_status_label.setText("Cookie 已清除")
 
-    def build_cli_args(self, entries=None, douyin_ids=None, force_dry_run=False):
+    def build_cli_args(
+        self,
+        entries=None,
+        douyin_ids=None,
+        bilibili_picks=None,
+        collection=False,
+        force_dry_run=False,
+    ):
         settings = self.collect_settings()
         entries = list(entries if entries is not None else parse_entries(self.url_input.toPlainText()))
         args = []
@@ -1242,6 +1299,16 @@ class CrawlerWindow(QMainWindow):
                 ids.append(token)
         if ids:
             args.extend(["--douyin-ids", ",".join(ids)])
+        if collection:
+            args.append("--collection")
+        picks, seen_picks = [], set()
+        for raw in bilibili_picks or []:
+            token = str(raw).strip()
+            if token and token not in seen_picks:
+                seen_picks.add(token)
+                picks.append(token)
+        if picks:
+            args.extend(["--bilibili-picks", ",".join(picks)])
         if settings["output"]:
             args.extend(["-o", settings["output"]])
         args.extend(["-n", str(settings["workers"]), "--parts", str(settings["parts"])])
@@ -1285,10 +1352,23 @@ class CrawlerWindow(QMainWindow):
                 args.extend(["-H", header])
         return args
 
-    def build_command(self, entries=None, douyin_ids=None, force_dry_run=False):
+    def build_command(
+        self,
+        entries=None,
+        douyin_ids=None,
+        bilibili_picks=None,
+        collection=False,
+        force_dry_run=False,
+    ):
         return worker_command(
             DEFAULT_TOOL,
-            self.build_cli_args(entries, douyin_ids=douyin_ids, force_dry_run=force_dry_run),
+            self.build_cli_args(
+                entries,
+                douyin_ids=douyin_ids,
+                bilibili_picks=bilibili_picks,
+                collection=collection,
+                force_dry_run=force_dry_run,
+            ),
         )
 
     def _worker_running(self):
@@ -1296,6 +1376,7 @@ class CrawlerWindow(QMainWindow):
 
     def _clear_picker(self):
         self._picker_homepage = ""
+        self._picker_kind = ""
         self.video_list.blockSignals(True)
         self.video_list.clear()
         self.video_list.blockSignals(False)
@@ -1306,36 +1387,45 @@ class CrawlerWindow(QMainWindow):
         if self.picker_card.isVisible() or self.video_list.count():
             self._clear_picker()
 
-    def _populate_picker(self, homepage, videos):
+    def _populate_picker(self, homepage, videos, kind="douyin"):
         self._picker_homepage = homepage
+        self._picker_kind = kind
         self.video_list.blockSignals(True)
         self.video_list.clear()
-        for index, video in enumerate(videos, 1):
-            title = str(video.get("title") or video["aweme_id"])
+        for position, video in enumerate(videos, 1):
+            title = str(video.get("title") or video.get("aweme_id") or video.get("bvid") or "")
+            index = int(video.get("index") or position)
             item = QListWidgetItem(f"{index:03d}. {title}")
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked)
             item.setData(Qt.ItemDataRole.UserRole, dict(video))
-            item.setToolTip(str(video["aweme_id"]))
+            item.setToolTip(str(video.get("aweme_id") or video.get("url") or video.get("bvid") or ""))
             self.video_list.addItem(item)
         self.video_list.blockSignals(False)
         self.picker_card.setVisible(True)
         self._update_picker_count()
 
-    def _selected_douyin_videos(self):
+    def _selected_picker_videos(self):
         selected = []
         for index in range(self.video_list.count()):
             item = self.video_list.item(index)
             if item.checkState() != Qt.CheckState.Checked:
                 continue
             data = item.data(Qt.ItemDataRole.UserRole)
-            if isinstance(data, dict) and data.get("aweme_id"):
+            if isinstance(data, dict):
                 selected.append(data)
         return selected
 
+    def _selected_douyin_videos(self):
+        return [
+            video
+            for video in self._selected_picker_videos()
+            if video.get("aweme_id")
+        ]
+
     def _update_picker_count(self, *_args):
         total = self.video_list.count()
-        selected = len(self._selected_douyin_videos())
+        selected = len(self._selected_picker_videos())
         if total:
             self.picker_count_label.setText(f"已选 {selected} / {total}")
         else:
@@ -1390,13 +1480,30 @@ class CrawlerWindow(QMainWindow):
             self.status_label.setText("请输入网址或分享口令")
             return
         self.settings = self.collect_settings()
+        entry = entries[0] if len(entries) == 1 else ""
+        bilibili_home = bilibili_picker_url(entry) if entry else None
+        if bilibili_home:
+            self._clear_picker()
+            self._list_kind = "bilibili"
+            cli_args = self.build_cli_args(
+                entries,
+                collection=True,
+                force_dry_run=True,
+            )
+            self._launch_worker(
+                cli_args,
+                mode="list",
+                status="正在获取 B 站合集视频列表…",
+            )
+            return
         homepage = (
-            entries[0]
-            if len(entries) == 1 and douyin_homepage_sec_uid(entries[0])
+            entry
+            if entry and douyin_homepage_sec_uid(entry)
             else ""
         )
         if homepage:
             self._clear_picker()
+            self._list_kind = "douyin"
             cli_args = self.build_cli_args(entries, force_dry_run=True)
             self._launch_worker(
                 cli_args,
@@ -1410,7 +1517,7 @@ class CrawlerWindow(QMainWindow):
     def _start_selected_download(self):
         if self._worker_running():
             return
-        selected = self._selected_douyin_videos()
+        selected = self._selected_picker_videos()
         if not selected:
             self.status_label.setText("请先选择要下载的视频")
             return
@@ -1419,15 +1526,24 @@ class CrawlerWindow(QMainWindow):
         if homepage and homepage not in entries:
             entries = [homepage]
         if not entries:
-            self.status_label.setText("请输入抖音主页链接")
+            self.status_label.setText("请先输入合集或主页链接")
             return
         entries = [entries[0]]
         self.settings = self.collect_settings()
-        cli_args = self.build_cli_args(
-            entries,
-            douyin_ids=[video["aweme_id"] for video in selected],
-            force_dry_run=False,
-        )
+        if self._picker_kind == "bilibili":
+            picks = [video.get("url") or video.get("bvid") for video in selected]
+            cli_args = self.build_cli_args(
+                entries,
+                bilibili_picks=[pick for pick in picks if pick],
+                collection=True,
+                force_dry_run=False,
+            )
+        else:
+            cli_args = self.build_cli_args(
+                entries,
+                douyin_ids=[video["aweme_id"] for video in selected],
+                force_dry_run=False,
+            )
         self._launch_worker(
             cli_args,
             mode="download",
@@ -1464,11 +1580,14 @@ class CrawlerWindow(QMainWindow):
                 self.status_label.setText("已停止")
                 self.append_log("\n[任务结束] 已停止")
             elif code == 0:
-                videos = parse_douyin_list_output(chunks)
+                if self._list_kind == "bilibili":
+                    videos = parse_bilibili_list_output(chunks)
+                else:
+                    videos = parse_douyin_list_output(chunks)
                 entries = parse_entries(self.url_input.toPlainText())
                 homepage = self._picker_homepage or (entries[0] if entries else "")
                 if videos:
-                    self._populate_picker(homepage, videos)
+                    self._populate_picker(homepage, videos, kind=self._list_kind)
                     self.status_label.setText(
                         f"找到 {len(videos)} 个可下载视频，请勾选后下载"
                     )

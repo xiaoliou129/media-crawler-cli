@@ -34,7 +34,7 @@ CrawlerTool-full.exe scan "https://example.com/watch/12345"
 - **music** 通过 yt-dlp 下载音乐，自动提取音频并写入标签和封面
 - **config** 查看 / 设置 ffmpeg、ffprobe、ffplay 路径
 - **deps** 检查第三方依赖是否齐全（只检查，不自动安装）
-- **图形界面** 不传参数运行时自动启动 PyQt6 桌面界面：左侧导航切换「爬取 / 设置」，右侧详情区带自上而下切换动画；爬取页支持粘贴网址或分享口令、回车或点击确定开始，实时显示下载进度与日志，下载/分析在独立线程运行并可随时停止；设置页可管理 Cookie、下载线程数、分块连接数、输出目录、限速、超时、重试、视频/图片/音频格式、代理、UA、TLS 与设备指纹、自定义请求头及调试开关，配置自动保存；支持蓝白 / 纯白 / 深色主题即时切换与自定义无边框标题栏
+- **图形界面** 不传参数运行时自动启动 PyQt6 桌面界面：左侧导航切换「爬取 / 设置」，右侧详情区带自上而下切换动画；爬取页支持粘贴网址或分享口令、回车或点击确定开始，实时显示下载进度与日志，下载/分析在独立线程运行并可随时停止；输入抖音主页或 B 站合集 / 多 P 链接时先展示可下载作品列表，可全选、取消全选或自由勾选后仅下载所选视频；设置页可管理 Cookie、下载线程数、分块连接数、输出目录、限速、超时、重试、视频/图片/音频格式、代理、UA、TLS 与设备指纹、自定义请求头及调试开关，配置自动保存；支持蓝白 / 纯白 / 深色主题即时切换与自定义无边框标题栏
 
 ## 环境要求
 
@@ -219,6 +219,9 @@ python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-fil
 
 # 只列出主页作品，不下载
 python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-file douyin.json --dry-run
+
+# 只下载指定作品（逗号分隔的作品 ID；图形界面勾选后也使用此参数）
+python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --douyin-ids 7704881215769155441,7704881215769155442
 ```
 
 说明：
@@ -227,6 +230,7 @@ python CrawlerTool.py auto "https://www.douyin.com/user/<sec_uid>" --cookies-fil
 - 作品被风控或需要更高权限时，仍建议提供 Cookie（`--cookies-file` 或 `--cookie`）。
 - 图文作品会按标题建目录，图片按 `001.jpg`、`002.jpg` 顺序命名并默认统一转为 JPG（用 Pillow 转换，透明区域补白底）；视频默认输出 MP4，必要时自动转码/重封装。可用 `--image-format jpg|png|webp|bmp`、`--video-format mp4|mkv|mov|webm|avi|flv|ts` 指定输出格式，例如 `--image-format png --video-format webm`；`images` 子命令也支持 `--image-format`，`video download` 支持 `--video-format`（`--container` 别名）。
 - 主页批量不强制 Cookie：有 Cookie 先走接口；没有或接口失败时，用无头 Edge 渲染主页并滚动加载，不弹窗、不占用鼠标。被安全验证拦截时加 `--browser-visible` 手动过一次（结果保存在 `--browser-profile`）。`--douyin-limit` 控制数量，`--videos-only` / `--audio-only` 可跳过图文作品。
+- 图形界面输入抖音主页后先获取作品列表并展示标题，默认全部勾选，可全选、取消全选或自由选择后点击「下载所选」；后台仅下载勾选的作品。
 - 主页作品超过 8 个时自动开启多线程并行下载（默认 4 个，`--douyin-workers N` 可调，`0` 为串行）。
 - 单个作品失败不会中断整批，最后会汇总成功数量。
 - 视频下载时若系统 DNS 解析不了 CDN，会自动走 DoH + HTTP 回退（见「下载失败自动回退」）。
@@ -254,6 +258,9 @@ python CrawlerTool.py auto "https://www.bilibili.com/video/BV1xxxxxxxxx" --dry-r
 
 # 并发下载 3 个分集
 python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiondetail?sid=<sid>" -n 3
+
+# 只下载合集里指定的几集（逗号分隔的网址、BV 号或序号）
+python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiondetail?sid=<sid>" --collection --bilibili-picks 1,3
 ```
 
 说明：
@@ -265,6 +272,7 @@ python CrawlerTool.py auto "https://space.bilibili.com/<mid>/channel/collectiond
 - 单个视频（非合集、非多 P）保持原有行为，直接交给 yt-dlp。
 - CDN 节点不可用（例如 PCDN 节点拒绝连接）导致 yt-dlp 失败时，会自动改用 `playurl` 接口返回的备用 CDN 地址下载并合并，不会因为某个节点失效就整体失败。
 - `--limit N` 可只取前 N 个分集（未加 `--collection` 时生效），`--dry-run` 只打印列表。
+- `--bilibili-picks` 可按网址、BV 号或序号仅下载选中的分集（需配合 `--collection`）；图形界面输入合集 / 多 P 链接后会先展示列表，默认全部勾选，可全选、取消全选或自由选择后点击「下载所选」。
 
 ## 爱奇艺 / qy.net 分享页
 

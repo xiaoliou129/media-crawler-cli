@@ -228,6 +228,35 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 log(f"[bilibili] 合集解析失败: {exc}")
             if collection and collection["kind"] in ("collection", "multi"):
                 videos = collection["videos"]
+                picks = [
+                    token.strip()
+                    for token in re.split(r"[,，\s]+", str(getattr(args, "bilibili_picks", "") or ""))
+                    if token.strip()
+                ]
+                if picks:
+                    chosen = []
+                    seen_chosen = set()
+                    pick_set = set(picks)
+                    for video in videos:
+                        keys = {
+                            str(video.get("url") or ""),
+                            str(video.get("bvid") or ""),
+                            str(video.get("index") or ""),
+                        }
+                        if not (keys & pick_set):
+                            continue
+                        marker = str(video.get("url") or video.get("bvid") or video.get("index"))
+                        if marker in seen_chosen:
+                            continue
+                        seen_chosen.add(marker)
+                        chosen.append(video)
+                    if not chosen:
+                        log("[bilibili] 未匹配到所选视频")
+                        continue
+                    videos = chosen
+                    collection = dict(collection)
+                    collection["videos"] = videos
+                    log(f"[bilibili] 仅下载所选视频 (数量: {len(videos)})")
                 log(
                     f"       [bilibili] {'合集' if collection['kind'] == 'collection' else '多 P'}"
                     f"「{collection['title']}」共 {len(videos)} 个视频"
@@ -923,6 +952,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="B 站: 加此参数才按合集/多 P 下载, N 为数量 (0 或省略 N = 全部; 默认只下当前视频)",
+    )
+    p_auto.add_argument(
+        "--bilibili-picks", default="",
+        help="B 站合集/多 P 仅下载所选视频 (逗号分隔的网址、BV 号或序号; 跳过未选中的视频)",
     )
     p_auto.add_argument(
         "--douyin-limit", type=int, default=0,

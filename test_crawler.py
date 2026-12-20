@@ -3841,6 +3841,68 @@ class TestBilibili(unittest.TestCase):
         self.assertIsNone(parser.parse_args(base).collection)
         self.assertEqual(parser.parse_args(base + ["--collection"]).collection, 0)
         self.assertEqual(parser.parse_args(base + ["--collection", "5"]).collection, 5)
+        self.assertEqual(
+            parser.parse_args(base + ["--bilibili-picks", "1,2"]).bilibili_picks,
+            "1,2",
+        )
+
+    def test_auto_bilibili_picks_downloads_selected_only(self):
+        url = "https://www.bilibili.com/video/BV1EVC7zzEFw"
+        args = ct.build_parser().parse_args(
+            ["auto", url, "--collection", "--bilibili-picks", "BV1YBwpzkERw,BV1nrCizAE1Z"]
+        )
+        info = {
+            "kind": "video",
+            "final_url": url,
+            "size": 0,
+            "content_type": "text/html",
+            "filename": "video.html",
+        }
+        collection = {
+            "kind": "collection",
+            "title": "搞笑合集",
+            "videos": [
+                {
+                    "index": 1,
+                    "bvid": "BV1YBwpzkERw",
+                    "title": "第一集",
+                    "url": "https://www.bilibili.com/video/BV1YBwpzkERw",
+                },
+                {
+                    "index": 2,
+                    "bvid": "BV1nrCizAE1Z",
+                    "title": "第二集",
+                    "url": "https://www.bilibili.com/video/BV1nrCizAE1Z",
+                },
+                {
+                    "index": 3,
+                    "bvid": "BV1EVC7zzEFw",
+                    "title": "第三集",
+                    "url": "https://www.bilibili.com/video/BV1EVC7zzEFw",
+                },
+            ],
+        }
+        captured = {}
+        logs = []
+
+        def fake_download(info, opts, **kwargs):
+            captured["videos"] = list(info["videos"])
+            return bili_mod.DownloadResult(ok=True, succeeded=2, failed=0)
+
+        with mock.patch.object(cli_mod, "analyze_url", return_value=info), \
+                mock.patch.object(bili_mod, "expand", return_value=collection), \
+                mock.patch.object(cli_mod, "ensure_ytdlp"), \
+                mock.patch.object(
+                    bili_mod, "download_collection", side_effect=fake_download
+                ), \
+                mock.patch.object(core_mod, "log", lambda msg: logs.append(msg)):
+            cli_mod.cmd_auto(args)
+        self.assertEqual(
+            [item["bvid"] for item in captured["videos"]],
+            ["BV1YBwpzkERw", "BV1nrCizAE1Z"],
+        )
+        self.assertTrue(any("仅下载所选视频" in line for line in logs))
+        self.assertTrue(any("成功 2, 失败 0" in line for line in logs))
 
     def test_view_collection(self):
         payload = {
@@ -6194,6 +6256,128 @@ class TestGuiMetadata(unittest.TestCase):
                         win._start_crawl()
                     self.assertEqual(normal["mode"], "download")
                     self.assertNotIn("--dry-run", normal["args"])
+                finally:
+                    win.close()
+                    app.processEvents()
+
+    def test_bilibili_collection_picker_selects_and_downloads_checked_videos(self):
+        from PyQt6.QtCore import Qt
+
+        gui = self.gui
+        app = self.app
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    homepage = (
+                        "https://space.bilibili.com/123/channel/collectiondetail?sid=456"
+                    )
+                    self.assertEqual(
+                        gui.bilibili_picker_url(homepage), homepage
+                    )
+                    self.assertEqual(
+                        gui.bilibili_picker_url(
+                            "https://www.bilibili.com/video/BV1EVC7zzEFw"
+                        ),
+                        "https://www.bilibili.com/video/BV1EVC7zzEFw",
+                    )
+                    self.assertIsNone(
+                        gui.bilibili_picker_url("https://example.com/video/BV1EVC7zzEFw")
+                    )
+                    listing = (
+                        "       [bilibili] 合集「合集名」共 3 个视频\n"
+                        "         01. 第一集  https://www.bilibili.com/video/BV1YBwpzkERw\n"
+                        "         02. 第二集  https://www.bilibili.com/video/BV1nrCizAE1Z\n"
+                        "         03. 第三集  https://www.bilibili.com/video/BV1EVC7zzEFw\n"
+                        "       [dry-run] 仅分析, 不下载。\n"
+                    )
+                    self.assertEqual(
+                        gui.parse_bilibili_list_output(listing),
+                        [
+                            {
+                                "index": 1,
+                                "bvid": "BV1YBwpzkERw",
+                                "page": 1,
+                                "title": "第一集",
+                                "url": "https://www.bilibili.com/video/BV1YBwpzkERw",
+                            },
+                            {
+                                "index": 2,
+                                "bvid": "BV1nrCizAE1Z",
+                                "page": 1,
+                                "title": "第二集",
+                                "url": "https://www.bilibili.com/video/BV1nrCizAE1Z",
+                            },
+                            {
+                                "index": 3,
+                                "bvid": "BV1EVC7zzEFw",
+                                "page": 1,
+                                "title": "第三集",
+                                "url": "https://www.bilibili.com/video/BV1EVC7zzEFw",
+                            },
+                        ],
+                    )
+                    win.url_input.setPlainText(homepage)
+                    listed = {}
+
+                    def fake_list_launch(cli_args, mode, status):
+                        listed["args"] = list(cli_args)
+                        listed["mode"] = mode
+                        win._active_mode = "list"
+                        win._worker_output_chunks = []
+                        win._on_worker_output(listing)
+                        win._on_worker_finished(0, False)
+
+                    with mock.patch.object(
+                        win, "_launch_worker", side_effect=fake_list_launch
+                    ) as launch:
+                        win._start_crawl()
+                    launch.assert_called_once()
+                    self.assertEqual(listed["mode"], "list")
+                    self.assertIn(homepage, listed["args"])
+                    self.assertIn("--collection", listed["args"])
+                    self.assertIn("--dry-run", listed["args"])
+                    self.assertNotIn("--bilibili-picks", listed["args"])
+                    self.assertFalse(win.picker_card.isHidden())
+                    self.assertEqual(win.video_list.count(), 3)
+                    self.assertEqual(win.picker_count_label.text(), "已选 3 / 3")
+                    self.assertTrue(win.download_selected_btn.isEnabled())
+                    win.select_no_videos()
+                    self.assertEqual(win.picker_count_label.text(), "已选 0 / 3")
+                    self.assertFalse(win.download_selected_btn.isEnabled())
+                    win.video_list.item(0).setCheckState(Qt.CheckState.Checked)
+                    win.video_list.item(2).setCheckState(Qt.CheckState.Checked)
+                    self.assertEqual(win.picker_count_label.text(), "已选 2 / 3")
+                    selected = {}
+                    with mock.patch.object(
+                        win,
+                        "_launch_worker",
+                        side_effect=lambda cli_args, mode, status: selected.update(
+                            args=list(cli_args), mode=mode, status=status
+                        ),
+                    ) as download_launch:
+                        win._start_selected_download()
+                    download_launch.assert_called_once()
+                    self.assertEqual(selected["mode"], "download")
+                    self.assertIn(homepage, selected["args"])
+                    self.assertIn("--collection", selected["args"])
+                    index = selected["args"].index("--bilibili-picks")
+                    self.assertEqual(
+                        selected["args"][index + 1],
+                        "https://www.bilibili.com/video/BV1YBwpzkERw,"
+                        "https://www.bilibili.com/video/BV1EVC7zzEFw",
+                    )
+                    self.assertNotIn("--dry-run", selected["args"])
+                    win.select_all_videos()
+                    self.assertEqual(win.picker_count_label.text(), "已选 3 / 3")
+                    win.url_input.setPlainText(homepage + "\n")
+                    app.processEvents()
+                    self.assertTrue(win.picker_card.isHidden())
+                    self.assertEqual(win.video_list.count(), 0)
                 finally:
                     win.close()
                     app.processEvents()
