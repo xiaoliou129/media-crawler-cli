@@ -1,5 +1,22 @@
 # 更新日志
 
+## 2026-12-20
+
+### 新增
+- 新增 PyQt6 桌面图形界面（`crawler/gui.py`）：无参数启动 `CrawlerTool.py` 自动打开窗口，传入任意 CLI 参数仍按原命令行方式运行；左侧导航含「爬取 / 设置」分类，右侧详情区切换时带自上而下展开与淡入动画。
+- 爬取页支持粘贴网址或整段分享口令（自动提取 URL），回车或点击「确定」提交，`Shift+Enter` 换行；下方实时显示进度条与日志，下载/分析在独立 `QThread` 中通过子进程执行并可随时停止（终止进程树），支持清空日志与打开输出目录。
+- 设置页支持 Cookie 字符串 / 文件 / 浏览器来源管理与校验、下载线程数、分块连接数、输出目录、限速、超时、重试、视频/图片/音频格式、仅下载音频、只分析不下载、代理、UA、TLS 与设备指纹、反检测 JS、自定义请求头、调试开关及设置持久化保存。
+- 支持蓝白 / 纯白 / 深色主题即时切换；隐藏 Windows 原生白色标题栏，提供可拖动、双击最大化、边缘缩放及最小化 / 最大化 / 关闭按钮的自定义标题栏。
+- `test_crawler.py` 图形界面用例覆盖无参数路由到界面、`UrlInput` 回车提交 / `Shift+Enter` 换行、窗口设置与主题动画及状态保存恢复、独立线程执行与停止、无边框标题栏以及打包配置包含 `crawler.gui` 与 PyQt6。
+
+### 变更
+- 图形界面模块由根目录 `启动.py` 迁入 `crawler/gui.py`，`crawler/cli.py` 无参数时延迟导入启动；`requirements.txt`、`CrawlerTool.spec` 与 `打包.bat` 同步加入 PyQt6 依赖与检查。
+- README 同步更新图形界面说明、依赖清单、项目结构与下载版本。
+
+### 发布
+- 发布 v1.8.0 Windows 双版本：`CrawlerTool-1.8.0-basic.exe`（63,907,339 字节，60.9 MB，SHA256 `C8088CD84C28655281B3CBA225E005111E4AB05F8041638ED25623770709C5FB`；内置 Python 运行时、requests / Pillow / PyQt6 等基础依赖、stealth 组件与原生加速模块，需自行提供 ffmpeg / ffprobe / yt-dlp）与 `CrawlerTool-1.8.0-full.exe`（222,186,358 字节，211.9 MB，SHA256 `09AED6C80F503643BA58EA6FDACAF37F698CC886E121F973B8D2F3C5D736543E`；额外内置静态 ffmpeg / ffprobe、yt-dlp，开箱即用）。
+- 回归结果：`test_crawler.py` 258 例通过，stealth 82 例通过；两版 exe 均验证 `--version` 输出 1.8.0，且无参数启动后在 offscreen 下保持运行（图形界面正常启动）。
+
 ## 2026-12-18
 
 ### 新增

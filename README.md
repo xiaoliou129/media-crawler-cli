@@ -2,14 +2,13 @@
 
 一个 Windows 下使用的 Python 命令行下载 / 爬虫工具，支持文件、图片、视频/音频和音乐的批量下载，内置多线程断点续传与 ffmpeg 处理。
 
-> **免责声明**：本项目仅供个人学习网络协议、研究 HTTP 与媒体处理技术使用。请勿用于商业用途、批量抓取或侵犯他人版权。使用本工具产生的任何后果由使用者自行承担，作者不对任何滥用行为负责。
 
 ## 下载即用版
 
 到 [Releases](https://github.com/xiaoliou129/media-crawler-cli/releases) 下载对应版本即可直接运行，无需安装 Python：
 
-- **全依赖版**（`CrawlerTool-1.7.0-full.exe`，推荐）：内置 Python 运行时、requests / Pillow 等依赖、静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书，下载后可直接使用全部功能。
-- **基础版**（`CrawlerTool-1.7.0-basic.exe`）：只内置 Python 运行时与 requests / Pillow 等基础依赖，体积更小；需要视频/音乐下载时自行把 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 放到 exe 同目录或 PATH 中。
+- **全依赖版**（`CrawlerTool-1.8.0-full.exe`，推荐）：内置 Python 运行时、requests / Pillow / PyQt6 等依赖、静态 ffmpeg/ffprobe、yt-dlp、stealth TLS 客户端及其 DLL 和 CA 证书，下载后可直接使用全部功能。
+- **基础版**（`CrawlerTool-1.8.0-basic.exe`）：只内置 Python 运行时与 requests / Pillow / PyQt6 等基础依赖，体积更小；需要视频/音乐下载时自行把 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 放到 exe 同目录或 PATH 中。
 
 单文件首次启动时会解压到临时目录，体积较大、启动稍慢属于正常现象。
 
@@ -35,6 +34,7 @@ CrawlerTool-full.exe scan "https://example.com/watch/12345"
 - **music** 通过 yt-dlp 下载音乐，自动提取音频并写入标签和封面
 - **config** 查看 / 设置 ffmpeg、ffprobe、ffplay 路径
 - **deps** 检查第三方依赖是否齐全（只检查，不自动安装）
+- **图形界面** 不传参数运行时自动启动 PyQt6 桌面界面：左侧导航切换「爬取 / 设置」，右侧详情区带自上而下切换动画；爬取页支持粘贴网址或分享口令、回车或点击确定开始，实时显示下载进度与日志，下载/分析在独立线程运行并可随时停止；设置页可管理 Cookie、下载线程数、分块连接数、输出目录、限速、超时、重试、视频/图片/音频格式、代理、UA、TLS 与设备指纹、自定义请求头及调试开关，配置自动保存；支持蓝白 / 纯白 / 深色主题即时切换与自定义无边框标题栏
 
 ## 环境要求
 
@@ -51,7 +51,7 @@ cd media-crawler-cli
 python -m pip install -r requirements.txt
 ```
 
-也可以直接双击 `启动.py` 使用 PyQt6 图形界面（需要先安装 PyQt6）。
+也可以不传任何参数直接运行 `CrawlerTool.py` 打开 PyQt6 图形界面（依赖已包含在 `requirements.txt` 中）；传入命令行参数（如 `--help`、`--version` 或网址）时继续使用 CLI。
 
 依赖清单（`requirements.txt`）：
 
@@ -60,7 +60,9 @@ requests
 beautifulsoup4
 tqdm
 urllib3
+pillow
 yt-dlp
+PyQt6
 ```
 
 ## 项目结构
@@ -82,6 +84,7 @@ crawler/
 ├── web.py         网页类型探测与页面媒体提取
 ├── native.py      可选原生加速 (native/fastmedia.exe) 的调用与回退
 ├── wasm.py        通用 WASM 执行引擎 (发现/缓存/解析/调用 native/wasmrun.exe)
+├── gui.py         PyQt6 图形界面（导航、爬取页、设置与 Cookie 管理、主题与独立工作线程）
 └── cli.py         config / deps / auto / scan 子命令、参数解析与 main()
 ```
 
@@ -121,7 +124,7 @@ python -m PyInstaller --noconfirm --clean --distpath dist --workpath build\full 
 
 打包版说明：
 
-- 两版都不需要安装 Python，`requests` / `beautifulsoup4` / `tqdm` / `urllib3`、stealth 组件与 CA 证书、原生加速模块均已内置；
+- 两版都不需要安装 Python，`requests` / `beautifulsoup4` / `tqdm` / `urllib3` / Pillow / PyQt6、stealth 组件与 CA 证书、原生加速模块均已内置；
 - **基础版**不内置 `yt-dlp`、`ffmpeg`：需要时把 `yt-dlp.exe`、`ffmpeg.exe`（及 `ffprobe.exe`）放到 exe 同目录，或放在 PATH；
 - **全依赖版**会把 `build_assets\` 下的 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 一起打进 exe，下载后可直接使用；
 - `native/fastmedia.exe` 若已编译会一起打包（提速 HTML 解析）；没有也不影响使用；
@@ -432,8 +435,7 @@ CrawlerTool.py wasm run app.wasm --export sign --data "hello" --ret cstr
 CrawlerTool.py wasm run app.wasm --export hash --data-hex 00ff --ret i32
 ```
 
-图形界面 `启动.py` 的子命令里选 `wasm`，动作可选 `inspect` / `run` / `discover`，
-其余参数（导出名、输入、参数/返回模式、指针、初始化函数）在下方字段中填写。
+WASM 相关功能通过命令行 `wasm` 子命令使用（`inspect` / `run` / `discover`）。
 
 模块的调用约定因站而异，`run()` 只负责执行、不猜参数语义；站点适配通过
 `export` / `args` / `ret` / `malloc_export` / `input_ptr` / `init` 描述，不需要改 C++。
@@ -454,6 +456,8 @@ CrawlerTool.py wasm run app.wasm --export hash --data-hex 00ff --ret i32
 - 本工具不处理 DRM 内容（如 Spotify、Apple Music、Tidal）。
 - 平台接口和页面结构可能变化，相关功能可能随时失效，属于正常现象。
 - 请遵守目标网站的服务条款和当地法律法规，仅下载你有权访问和保存的内容。
+
+> **免责声明**：本项目仅供个人学习网络协议、研究 HTTP 与媒体处理技术使用。请勿用于商业用途、批量抓取或侵犯他人版权。使用本工具产生的任何后果由使用者自行承担，作者不对任何滥用行为负责。
 
 ## License
 
