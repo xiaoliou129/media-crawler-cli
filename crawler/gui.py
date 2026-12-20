@@ -8,6 +8,7 @@ import sys
 import threading
 from codecs import getincrementaldecoder
 from pathlib import Path
+from urllib.parse import urlparse
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -32,6 +33,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -116,6 +118,39 @@ def parse_entries(text: str):
             seen.add(line)
             out.append(line)
     return out
+
+
+def douyin_homepage_sec_uid(url: str):
+    try:
+        parsed = urlparse((url or "").strip())
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not (
+        host == "douyin.com"
+        or host.endswith(".douyin.com")
+        or host == "iesdouyin.com"
+        or host.endswith(".iesdouyin.com")
+    ):
+        return None
+    match = re.search(r"^/user/([A-Za-z0-9_\-]+)", parsed.path or "")
+    return match.group(1) if match else None
+
+
+def parse_douyin_list_output(text: str):
+    videos, seen = [], set()
+    for raw in (text or "").splitlines():
+        line = raw.replace("\r", "").strip()
+        match = re.match(r"^\d+\.\s+(.+?)\s+\(([^()\s]+)\)$", line)
+        if not match:
+            continue
+        title = match.group(1).strip()
+        aweme_id = match.group(2).strip()
+        if not aweme_id or aweme_id in seen:
+            continue
+        seen.add(aweme_id)
+        videos.append({"aweme_id": aweme_id, "title": title or aweme_id})
+    return videos
 
 
 def extract_progress(text: str):
@@ -367,6 +402,10 @@ QPushButton#dangerBtn:disabled { background: @@buttonDisabled@@; border-color: @
 QProgressBar { background: @@progressBg@@; border: none; border-radius: 7px; min-height: 14px; max-height: 14px; text-align: center; color: @@text@@; font-size: 11px; }
 QProgressBar::chunk { background: @@accent@@; border-radius: 7px; }
 QPlainTextEdit#logView { background: @@logBg@@; color: @@logText@@; border: 1px solid @@border@@; font-family: Consolas, 'Courier New', monospace; font-size: 12px; }
+QListWidget#videoList { background: @@inputBg@@; color: @@inputText@@; border: 1px solid @@inputBorder@@; border-radius: 8px; padding: 6px; outline: 0; }
+QListWidget#videoList::item { padding: 6px 4px; border-radius: 4px; }
+QListWidget#videoList::item:hover { background: @@buttonHover@@; }
+QListWidget#videoList::item:selected { background: @@progressBg@@; color: @@inputText@@; }
 QCheckBox { color: @@text@@; spacing: 8px; }
 QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }
 QScrollBar::handle:vertical { background: @@scrollbar@@; border-radius: 4px; min-height: 30px; }
@@ -539,6 +578,9 @@ class CrawlerWindow(QMainWindow):
         self.setMinimumSize(940, 620)
         self.settings = dict(DEFAULT_SETTINGS)
         self.worker = None
+        self._active_mode = None
+        self._worker_output_chunks = []
+        self._picker_homepage = ""
         self._page_animation = None
         self._current_theme = "blue"
         self._build_ui()
@@ -621,7 +663,7 @@ class CrawlerWindow(QMainWindow):
         layout.addWidget(_make_label("爬取", "pageTitle"))
         layout.addWidget(
             _make_label(
-                "粘贴网址或分享口令，按回车或点击确定开始分析并下载，日志与进度实时显示。",
+                "粘贴网址或分享口令，按回车或点击确定开始分析并下载；输入抖音主页链接可先选择要下载的作品。",
                 "hint",
             )
         )
@@ -633,6 +675,7 @@ class CrawlerWindow(QMainWindow):
         card_layout.setSpacing(12)
         self.url_input = UrlInput()
         self.url_input.submitRequested.connect(self._start_crawl)
+        self.url_input.textChanged.connect(self._on_url_text_changed)
         card_layout.addWidget(self.url_input)
 
         buttons = QHBoxLayout()
@@ -656,6 +699,37 @@ class CrawlerWindow(QMainWindow):
         buttons.addStretch()
         card_layout.addLayout(buttons)
         layout.addWidget(card)
+
+        self.picker_card = QFrame()
+        self.picker_card.setObjectName("card")
+        picker_layout = QVBoxLayout(self.picker_card)
+        picker_layout.setContentsMargins(18, 14, 18, 16)
+        picker_layout.setSpacing(10)
+        picker_header = QHBoxLayout()
+        picker_header.addWidget(_make_label("可下载的视频", "sectionTitle"))
+        self.picker_count_label = _make_label("", "statusLabel")
+        picker_header.addSpacing(10)
+        picker_header.addWidget(self.picker_count_label)
+        picker_header.addStretch()
+        self.select_all_btn = QPushButton("全选")
+        self.select_all_btn.clicked.connect(self.select_all_videos)
+        self.select_none_btn = QPushButton("取消全选")
+        self.select_none_btn.clicked.connect(self.select_no_videos)
+        self.download_selected_btn = QPushButton("下载所选")
+        self.download_selected_btn.setObjectName("primaryBtn")
+        self.download_selected_btn.clicked.connect(self._start_selected_download)
+        picker_header.addWidget(self.select_all_btn)
+        picker_header.addWidget(self.select_none_btn)
+        picker_header.addWidget(self.download_selected_btn)
+        picker_layout.addLayout(picker_header)
+        self.video_list = QListWidget()
+        self.video_list.setObjectName("videoList")
+        self.video_list.setMinimumHeight(140)
+        self.video_list.setMaximumHeight(240)
+        self.video_list.itemChanged.connect(self._update_picker_count)
+        picker_layout.addWidget(self.video_list)
+        self.picker_card.setVisible(False)
+        layout.addWidget(self.picker_card)
 
         progress_card = QFrame()
         progress_card.setObjectName("card")
@@ -1152,7 +1226,7 @@ class CrawlerWindow(QMainWindow):
         self._update_cookie_status()
         self.settings_status_label.setText("Cookie 已清除")
 
-    def build_cli_args(self, entries=None):
+    def build_cli_args(self, entries=None, douyin_ids=None, force_dry_run=False):
         settings = self.collect_settings()
         entries = list(entries if entries is not None else parse_entries(self.url_input.toPlainText()))
         args = []
@@ -1160,6 +1234,14 @@ class CrawlerWindow(QMainWindow):
             args.append("--debug")
         args.append("auto")
         args.extend(entries)
+        ids, seen_ids = [], set()
+        for raw in douyin_ids or []:
+            token = str(raw).strip()
+            if token and token not in seen_ids:
+                seen_ids.add(token)
+                ids.append(token)
+        if ids:
+            args.extend(["--douyin-ids", ",".join(ids)])
         if settings["output"]:
             args.extend(["-o", settings["output"]])
         args.extend(["-n", str(settings["workers"]), "--parts", str(settings["parts"])])
@@ -1187,7 +1269,7 @@ class CrawlerWindow(QMainWindow):
             args.append("--stealth-js")
         if settings["browser_visible"]:
             args.append("--browser-visible")
-        if settings["dry_run"]:
+        if settings["dry_run"] or force_dry_run:
             args.append("--dry-run")
         if settings["audio_only"]:
             args.extend(
@@ -1203,23 +1285,95 @@ class CrawlerWindow(QMainWindow):
                 args.extend(["-H", header])
         return args
 
-    def build_command(self, entries=None):
-        return worker_command(DEFAULT_TOOL, self.build_cli_args(entries))
+    def build_command(self, entries=None, douyin_ids=None, force_dry_run=False):
+        return worker_command(
+            DEFAULT_TOOL,
+            self.build_cli_args(entries, douyin_ids=douyin_ids, force_dry_run=force_dry_run),
+        )
 
-    def _start_crawl(self):
-        if self.worker is not None and self.worker.isRunning():
+    def _worker_running(self):
+        return self.worker is not None and self.worker.isRunning()
+
+    def _clear_picker(self):
+        self._picker_homepage = ""
+        self.video_list.blockSignals(True)
+        self.video_list.clear()
+        self.video_list.blockSignals(False)
+        self.picker_count_label.setText("")
+        self.picker_card.setVisible(False)
+
+    def _on_url_text_changed(self):
+        if self.picker_card.isVisible() or self.video_list.count():
+            self._clear_picker()
+
+    def _populate_picker(self, homepage, videos):
+        self._picker_homepage = homepage
+        self.video_list.blockSignals(True)
+        self.video_list.clear()
+        for index, video in enumerate(videos, 1):
+            title = str(video.get("title") or video["aweme_id"])
+            item = QListWidgetItem(f"{index:03d}. {title}")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            item.setData(Qt.ItemDataRole.UserRole, dict(video))
+            item.setToolTip(str(video["aweme_id"]))
+            self.video_list.addItem(item)
+        self.video_list.blockSignals(False)
+        self.picker_card.setVisible(True)
+        self._update_picker_count()
+
+    def _selected_douyin_videos(self):
+        selected = []
+        for index in range(self.video_list.count()):
+            item = self.video_list.item(index)
+            if item.checkState() != Qt.CheckState.Checked:
+                continue
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, dict) and data.get("aweme_id"):
+                selected.append(data)
+        return selected
+
+    def _update_picker_count(self, *_args):
+        total = self.video_list.count()
+        selected = len(self._selected_douyin_videos())
+        if total:
+            self.picker_count_label.setText(f"已选 {selected} / {total}")
+        else:
+            self.picker_count_label.setText("")
+        busy = self._worker_running()
+        self.select_all_btn.setEnabled(total > 0 and not busy)
+        self.select_none_btn.setEnabled(total > 0 and not busy)
+        self.download_selected_btn.setEnabled(total > 0 and selected > 0 and not busy)
+
+    def select_all_videos(self):
+        if self._worker_running():
             return
-        entries = parse_entries(self.url_input.toPlainText())
-        if not entries:
-            self.status_label.setText("请输入网址或分享口令")
+        self.video_list.blockSignals(True)
+        for index in range(self.video_list.count()):
+            self.video_list.item(index).setCheckState(Qt.CheckState.Checked)
+        self.video_list.blockSignals(False)
+        self._update_picker_count()
+
+    def select_no_videos(self):
+        if self._worker_running():
             return
-        self.settings = self.collect_settings()
-        cli_args = self.build_cli_args(entries)
+        self.video_list.blockSignals(True)
+        for index in range(self.video_list.count()):
+            self.video_list.item(index).setCheckState(Qt.CheckState.Unchecked)
+        self.video_list.blockSignals(False)
+        self._update_picker_count()
+
+    def _launch_worker(self, cli_args, mode, status):
         argv = worker_command(DEFAULT_TOOL, cli_args)
+        self._active_mode = mode
+        self._worker_output_chunks = []
         self.progress_bar.setValue(0)
         self.submit_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
-        self.status_label.setText("正在分析与下载…")
+        self.select_all_btn.setEnabled(False)
+        self.select_none_btn.setEnabled(False)
+        self.download_selected_btn.setEnabled(False)
+        self.status_label.setText(status)
         self.append_log("\n" + "=" * 60)
         self.append_log("$ " + format_cmd_for_log(cli_args))
         worker = CrawlWorker(argv, cwd=HERE)
@@ -1228,8 +1382,60 @@ class CrawlerWindow(QMainWindow):
         self.worker = worker
         worker.start()
 
+    def _start_crawl(self):
+        if self._worker_running():
+            return
+        entries = parse_entries(self.url_input.toPlainText())
+        if not entries:
+            self.status_label.setText("请输入网址或分享口令")
+            return
+        self.settings = self.collect_settings()
+        homepage = (
+            entries[0]
+            if len(entries) == 1 and douyin_homepage_sec_uid(entries[0])
+            else ""
+        )
+        if homepage:
+            self._clear_picker()
+            cli_args = self.build_cli_args(entries, force_dry_run=True)
+            self._launch_worker(
+                cli_args,
+                mode="list",
+                status="正在获取抖音主页视频列表…",
+            )
+            return
+        cli_args = self.build_cli_args(entries)
+        self._launch_worker(cli_args, mode="download", status="正在分析与下载…")
+
+    def _start_selected_download(self):
+        if self._worker_running():
+            return
+        selected = self._selected_douyin_videos()
+        if not selected:
+            self.status_label.setText("请先选择要下载的视频")
+            return
+        entries = parse_entries(self.url_input.toPlainText())
+        homepage = self._picker_homepage
+        if homepage and homepage not in entries:
+            entries = [homepage]
+        if not entries:
+            self.status_label.setText("请输入抖音主页链接")
+            return
+        entries = [entries[0]]
+        self.settings = self.collect_settings()
+        cli_args = self.build_cli_args(
+            entries,
+            douyin_ids=[video["aweme_id"] for video in selected],
+            force_dry_run=False,
+        )
+        self._launch_worker(
+            cli_args,
+            mode="download",
+            status=f"正在下载所选视频（{len(selected)} 个）…",
+        )
+
     def _stop_crawl(self):
-        if self.worker is None or not self.worker.isRunning():
+        if not self._worker_running():
             return
         self.stop_btn.setEnabled(False)
         self.status_label.setText("正在停止…")
@@ -1239,13 +1445,42 @@ class CrawlerWindow(QMainWindow):
     def _on_worker_output(self, text: str):
         if not text:
             return
+        if self._active_mode == "list":
+            self._worker_output_chunks.append(text)
         value = extract_progress(text)
         if value is not None:
             self.progress_bar.setValue(value)
         self.append_log(text, newline=False)
 
     def _on_worker_finished(self, code: int, stopped: bool):
-        if stopped:
+        mode = self._active_mode
+        chunks = "".join(self._worker_output_chunks)
+        self._active_mode = None
+        self._worker_output_chunks = []
+        worker = self.worker
+        self.worker = None
+        if mode == "list":
+            if stopped:
+                self.status_label.setText("已停止")
+                self.append_log("\n[任务结束] 已停止")
+            elif code == 0:
+                videos = parse_douyin_list_output(chunks)
+                entries = parse_entries(self.url_input.toPlainText())
+                homepage = self._picker_homepage or (entries[0] if entries else "")
+                if videos:
+                    self._populate_picker(homepage, videos)
+                    self.status_label.setText(
+                        f"找到 {len(videos)} 个可下载视频，请勾选后下载"
+                    )
+                    self.append_log(f"\n[任务结束] 共找到 {len(videos)} 个可下载视频")
+                else:
+                    self._clear_picker()
+                    self.status_label.setText("未获取到可下载的视频")
+                    self.append_log("\n[任务结束] 未解析到可下载的视频")
+            else:
+                self.status_label.setText(f"获取列表失败（退出码 {code}）")
+                self.append_log(f"\n[任务结束] 退出码 {code}")
+        elif stopped:
             self.status_label.setText("已停止")
             self.append_log("\n[任务结束] 已停止")
         elif code == 0:
@@ -1257,10 +1492,9 @@ class CrawlerWindow(QMainWindow):
             self.append_log(f"\n[任务结束] 退出码 {code}")
         self.submit_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        worker = self.worker
-        self.worker = None
         if worker is not None:
             worker.deleteLater()
+        self._update_picker_count()
 
     def append_log(self, text: str, newline: bool = True):
         text = str(text).replace("\r\n", "\n").replace("\r", "\n")

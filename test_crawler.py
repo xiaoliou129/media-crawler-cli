@@ -3703,6 +3703,45 @@ class TestHeadlessCapture(unittest.TestCase):
         self.assertTrue(captured.get("headless_called"))
         self.assertTrue(any("共 2 个作品" in line for line in logs))
 
+    def test_auto_douyin_ids_skips_listing_and_downloads_selected(self):
+        url = "https://www.douyin.com/user/SEC123"
+        args = cli_mod.build_parser().parse_args(
+            ["auto", url, "--douyin-ids", "111,222,111"]
+        )
+        info = {
+            "kind": "page",
+            "final_url": url,
+            "size": 0,
+            "content_type": "text/html",
+            "filename": "user.html",
+        }
+        captured = {}
+
+        def fake_batch(videos, session, opts, **kwargs):
+            captured["videos"] = list(videos)
+            return len(videos), 0
+
+        logs = []
+        with mock.patch.object(cli_mod, "analyze_url", return_value=info), \
+                mock.patch.object(
+                    cli_mod,
+                    "douyin_user_videos",
+                    side_effect=AssertionError("should skip listing"),
+                ), \
+                mock.patch.object(
+                    cli_mod,
+                    "douyin_user_videos_headless",
+                    side_effect=AssertionError("should skip listing"),
+                ), \
+                mock.patch.object(cli_mod, "douyin_download_batch", side_effect=fake_batch), \
+                mock.patch.object(core_mod, "log", lambda msg: logs.append(msg)):
+            cli_mod.cmd_auto(args)
+        self.assertEqual(
+            [item["aweme_id"] for item in captured["videos"]], ["111", "222"]
+        )
+        self.assertTrue(any("仅下载指定作品" in line for line in logs))
+        self.assertTrue(any("成功 2/2" in line for line in logs))
+
 
 class TestStealthBridge(unittest.TestCase):
     def test_normalize_mode_env_off(self):
@@ -6053,6 +6092,110 @@ class TestGuiMetadata(unittest.TestCase):
                     )
                 finally:
                     win2.close()
+                    app.processEvents()
+
+    def test_douyin_homepage_picker_selects_and_downloads_checked_videos(self):
+        from PyQt6.QtCore import Qt
+
+        gui = self.gui
+        app = self.app
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    homepage = "https://www.douyin.com/user/MS4wLjABAAAA_test"
+                    self.assertEqual(
+                        gui.douyin_homepage_sec_uid(homepage),
+                        "MS4wLjABAAAA_test",
+                    )
+                    self.assertIsNone(
+                        gui.douyin_homepage_sec_uid("https://example.com/user/x")
+                    )
+                    listing = (
+                        "       [分析] https://www.douyin.com/user/MS4wLjABAAAA_test\n"
+                        "       [抖音] 共 3 个作品\n"
+                        "       001. 作品一  (111)\n"
+                        "       002. 作品二  (222)\n"
+                        "       003. 作品三  (333)\n"
+                        "       [dry-run] 仅分析, 不下载。\n"
+                    )
+                    self.assertEqual(
+                        gui.parse_douyin_list_output(listing),
+                        [
+                            {"aweme_id": "111", "title": "作品一"},
+                            {"aweme_id": "222", "title": "作品二"},
+                            {"aweme_id": "333", "title": "作品三"},
+                        ],
+                    )
+                    win.url_input.setPlainText(homepage)
+                    listed = {}
+
+                    def fake_list_launch(cli_args, mode, status):
+                        listed["args"] = list(cli_args)
+                        listed["mode"] = mode
+                        win._active_mode = "list"
+                        win._worker_output_chunks = []
+                        win._on_worker_output(listing)
+                        win._on_worker_finished(0, False)
+
+                    with mock.patch.object(
+                        win, "_launch_worker", side_effect=fake_list_launch
+                    ) as launch:
+                        win._start_crawl()
+                    launch.assert_called_once()
+                    self.assertEqual(listed["mode"], "list")
+                    self.assertIn(homepage, listed["args"])
+                    self.assertIn("--dry-run", listed["args"])
+                    self.assertNotIn("--douyin-ids", listed["args"])
+                    self.assertFalse(win.picker_card.isHidden())
+                    self.assertEqual(win.video_list.count(), 3)
+                    self.assertEqual(win.picker_count_label.text(), "已选 3 / 3")
+                    self.assertTrue(win.download_selected_btn.isEnabled())
+                    win.select_no_videos()
+                    self.assertEqual(win.picker_count_label.text(), "已选 0 / 3")
+                    self.assertFalse(win.download_selected_btn.isEnabled())
+                    win.video_list.item(0).setCheckState(Qt.CheckState.Checked)
+                    win.video_list.item(2).setCheckState(Qt.CheckState.Checked)
+                    self.assertEqual(win.picker_count_label.text(), "已选 2 / 3")
+                    selected = {}
+                    with mock.patch.object(
+                        win,
+                        "_launch_worker",
+                        side_effect=lambda cli_args, mode, status: selected.update(
+                            args=list(cli_args), mode=mode, status=status
+                        ),
+                    ) as download_launch:
+                        win._start_selected_download()
+                    download_launch.assert_called_once()
+                    self.assertEqual(selected["mode"], "download")
+                    self.assertIn(homepage, selected["args"])
+                    index = selected["args"].index("--douyin-ids")
+                    self.assertEqual(selected["args"][index + 1], "111,333")
+                    self.assertNotIn("--dry-run", selected["args"])
+                    win.select_all_videos()
+                    self.assertEqual(win.picker_count_label.text(), "已选 3 / 3")
+                    win.url_input.setPlainText(homepage + "\n")
+                    app.processEvents()
+                    self.assertTrue(win.picker_card.isHidden())
+                    self.assertEqual(win.video_list.count(), 0)
+                    normal = {}
+                    win.url_input.setPlainText("https://example.com/video")
+                    with mock.patch.object(
+                        win,
+                        "_launch_worker",
+                        side_effect=lambda cli_args, mode, status: normal.update(
+                            args=list(cli_args), mode=mode
+                        ),
+                    ):
+                        win._start_crawl()
+                    self.assertEqual(normal["mode"], "download")
+                    self.assertNotIn("--dry-run", normal["args"])
+                finally:
+                    win.close()
                     app.processEvents()
 
     def test_crawl_worker_runs_in_thread_and_stops(self):

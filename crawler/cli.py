@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -270,7 +271,20 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 log(f"       [抖音] 主页批量下载 (数量: {'全部' if not limit else limit})")
                 videos = []
                 api_meta: dict = {}
-                if has_cookie:
+                only_ids = []
+                seen_only = set()
+                for token in re.split(r"[,，\s]+", str(getattr(args, "douyin_ids", "") or "")):
+                    token = token.strip()
+                    if token and token not in seen_only:
+                        seen_only.add(token)
+                        only_ids.append(token)
+                if only_ids:
+                    log(f"[抖音] 仅下载指定作品 (数量: {len(only_ids)})")
+                    videos = [
+                        {"aweme_id": aweme_id, "title": f"douyin_{aweme_id}"}
+                        for aweme_id in only_ids
+                    ]
+                elif has_cookie:
                     videos = douyin_user_videos(
                         sec_uid,
                         session,
@@ -281,7 +295,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         _meta=api_meta,
                     )
                 partial = bool(
-                    has_cookie
+                    not only_ids
+                    and has_cookie
                     and videos
                     and api_meta.get("complete") is False
                     and (not limit or len(videos) < limit)
@@ -306,7 +321,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         videos.append(item)
                         if limit and len(videos) >= limit:
                             break
-                elif not videos:
+                elif not videos and not only_ids:
                     if has_cookie:
                         log("[抖音] 接口被限制, 改用无头 Edge 渲染主页 ...")
                     else:
@@ -329,7 +344,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 log(f"[抖音] 共 {len(videos)} 个作品")
                 if args.dry_run:
                     for idx, item in enumerate(videos, 1):
-                        log(f"       {idx:03d}. {item['title']}  ({item['aweme_id']})")
+                        title = " ".join(str(item["title"]).split())
+                        log(f"       {idx:03d}. {title}  ({item['aweme_id']})")
                     log("       [dry-run] 仅分析, 不下载。")
                     continue
                 done, skipped = douyin_download_batch(
@@ -915,6 +931,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument(
         "--douyin-workers", type=int, default=4,
         help="抖音主页并行下载线程数 (作品数超过 8 时生效, 默认 4; 0 = 串行)",
+    )
+    p_auto.add_argument(
+        "--douyin-ids", default="",
+        help="抖音主页仅下载指定作品 ID (逗号分隔; 跳过主页作品枚举)",
     )
     p_auto.add_argument("--images-only", action="store_true", help="网页中只处理图片")
     p_auto.add_argument("--videos-only", action="store_true", help="网页中只处理视频/音频")
