@@ -9,6 +9,8 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -261,6 +263,28 @@ def run_command(cmd: list[str], capture: bool = False) -> subprocess.CompletedPr
     return subprocess.run(cmd)
 
 
+def _progress_logger(prefix: str = "[进度]") -> Callable[[float], None]:
+    state = {"last": -1, "time": 0.0}
+
+    def report(percent: float) -> None:
+        try:
+            value = max(0.0, min(100.0, float(percent)))
+        except (TypeError, ValueError):
+            return
+        rounded = int(round(value))
+        now = time.monotonic()
+        if rounded <= state["last"]:
+            return
+        if rounded < 100 and state["last"] >= 0:
+            if rounded - state["last"] < 5 and now - state["time"] < 0.4:
+                return
+        state["last"] = rounded
+        state["time"] = now
+        log(f"{prefix} {rounded}%")
+
+    return report
+
+
 # ============================ 统一下载接口 ============================
 @dataclass
 class DownloadOptions:
@@ -289,6 +313,7 @@ class DownloadOptions:
     ffmpeg_quiet: bool = False
     # stealth 后端: auto / curl_cffi / exe / off
     stealth: str = "auto"
+    progress: Callable[[float], None] | None = field(default=None, compare=False, repr=False)
 
     @classmethod
     def from_args(
@@ -314,6 +339,7 @@ class DownloadOptions:
             cookies_from_browser=getattr(args, "cookies_from_browser", None),
             cookie_file=getattr(args, "cookie_file", None),
             stealth=getattr(args, "stealth", "auto") or "auto",
+            progress=_progress_logger() if getattr(args, "progress", False) else None,
         )
 
     def session(self, *, browser_headers: bool = True) -> requests.Session:

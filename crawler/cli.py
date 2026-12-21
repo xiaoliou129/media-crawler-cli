@@ -969,6 +969,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--douyin-ids", default="",
         help="抖音主页仅下载指定作品 ID (逗号分隔; 跳过主页作品枚举)",
     )
+    p_auto.add_argument(
+        "--progress", action="store_true",
+        help="输出可解析的下载进度日志 (供图形界面实时显示进度)",
+    )
     p_auto.add_argument("--images-only", action="store_true", help="网页中只处理图片")
     p_auto.add_argument("--videos-only", action="store_true", help="网页中只处理视频/音频")
     p_auto.add_argument("--dry-run", action="store_true", help="只分析类型, 不下载")

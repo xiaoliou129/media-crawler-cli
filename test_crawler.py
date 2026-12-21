@@ -828,6 +828,83 @@ class TestVideoDownloadUrls(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("https://www.iqiyi.com/playShare.html?tvid=789", seen[0])
 
+    def test_ffmpeg_progress_runner_parses_timestamps_and_skips_noise(self):
+        class FakeStderr:
+            def __init__(self, lines):
+                self.lines = iter(lines)
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self.lines)
+
+            def close(self):
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self, lines):
+                self.stderr = FakeStderr(lines)
+                self.waited = False
+
+            def wait(self):
+                self.waited = True
+                return 0
+
+        lines = [
+            "ffmpeg version 9.0\n",
+            "  Duration: 00:00:10.00, start: 0.000000, bitrate: 100 kb/s\n",
+            "frame= 10 fps=0.0 q=0.0\n",
+            "out_time=00:00:05.000000\n",
+            "out_time_us=5000000\n",
+            "progress=continue\n",
+            "out_time=00:00:09.000000\n",
+            "progress=end\n",
+        ]
+        proc = FakeProc(lines)
+        values = []
+        logs = []
+        with mock.patch.object(media_mod.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(core_mod, "log", logs.append):
+            result = media_mod._run_ffmpeg_with_progress(
+                ["ffmpeg", "-i", "in.mp4", "out.mp4"], values.append
+            )
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(proc.waited)
+        self.assertTrue(proc.stderr.closed)
+        self.assertIn(50, values)
+        self.assertIn(99, values)
+        self.assertEqual(values[-1], 100)
+        self.assertTrue(all(b >= a for a, b in zip(values, values[1:])))
+        joined = "\n".join(logs)
+        self.assertIn("ffmpeg version 9.0", joined)
+        self.assertIn("Duration:", joined)
+        self.assertNotIn("progress=", joined)
+        self.assertNotIn("out_time", joined)
+        self.assertNotIn("frame=", joined)
+
+    def test_ffmpeg_command_includes_progress_pipe_only_with_callback(self):
+        captured = []
+
+        def fake_progress_run(cmd, callback):
+            captured.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(
+            media_mod, "_run_ffmpeg_with_progress", fake_progress_run
+        ), mock.patch.object(media_mod, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            ok = ct.video_download_urls(
+                ["https://x/a.mp4"],
+                ct.DownloadOptions(out_dir=self.out, progress=lambda p: None),
+                method="ffmpeg",
+            )
+        self.assertTrue(ok)
+        cmd = captured[0]
+        self.assertIn("-progress", cmd)
+        self.assertEqual(cmd[cmd.index("-progress") + 1], "pipe:2")
+
     def test_video_audio_unknown_format_does_not_raise(self):
         messages: list[str] = []
         args = argparse.Namespace(
@@ -2963,6 +3040,30 @@ class TestDouyinProfile(unittest.TestCase):
                 videos, mock.Mock(), ct.DownloadOptions(), workers=2
             )
         self.assertEqual(done, 8)
+
+    def test_batch_reports_aggregate_progress_monotonically(self):
+        videos = [
+            {"aweme_id": str(400000 + i), "title": f"v{i}"} for i in range(9)
+        ]
+        progress = []
+
+        def fake_item(index, total, item, session, opts, **kwargs):
+            opts.progress(40.0)
+            opts.progress(80.0)
+            return ("ok", "")
+
+        with mock.patch.object(dy_mod, "douyin_download_item", fake_item), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            done, skipped = ct.douyin_download_batch(
+                videos,
+                mock.Mock(),
+                ct.DownloadOptions(progress=progress.append),
+                workers=3,
+            )
+        self.assertEqual((done, skipped), (9, 0))
+        self.assertTrue(progress)
+        self.assertEqual(progress[-1], 100.0)
+        self.assertTrue(all(b >= a for a, b in zip(progress, progress[1:])))
 
     def test_download_item_images_and_skip(self):
         detail = {"title": "图文", "images": ["https://p/1.jpg"], "video_id": "v"}
@@ -6381,6 +6482,77 @@ class TestGuiMetadata(unittest.TestCase):
                 finally:
                     win.close()
                     app.processEvents()
+
+    def test_log_toggle_hides_and_filters_progress_noise(self):
+        gui = self.gui
+        app = self.app
+        noise = (
+            "[进度] 45%\n[下载 003/010] 测试视频\r"
+            "25%|##        | 2/4 [00:01<00:02, 1.5it/s]\n"
+            "[download]  12.3% of 10.00MiB at 1.00MiB/s\n正常日志\n"
+        )
+        cleaned = gui.filter_worker_log(noise)
+        self.assertIn("正常日志", cleaned)
+        self.assertIn("测试视频", cleaned)
+        self.assertNotIn("[进度]", cleaned)
+        self.assertNotIn("it/s", cleaned)
+        self.assertNotIn("[download]", cleaned)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    self.assertEqual(win.toggle_log_btn.text(), "隐藏日志")
+                    win.toggle_log_btn.click()
+                    app.processEvents()
+                    self.assertFalse(win._log_visible)
+                    self.assertTrue(win.log_view.isHidden())
+                    self.assertEqual(win.toggle_log_btn.text(), "显示日志")
+                    win._on_worker_output(noise)
+                    self.assertEqual(win.progress_bar.value(), 45)
+                    self.assertIn("测试视频", win.status_label.text())
+                    self.assertEqual(win.log_view.toPlainText(), "")
+                    win._on_worker_output("100% done\n")
+                    self.assertEqual(win.progress_bar.value(), 100)
+                    self.assertEqual(win.log_view.toPlainText(), "")
+                    win.toggle_log_btn.click()
+                    app.processEvents()
+                    self.assertTrue(win._log_visible)
+                    self.assertFalse(win.log_view.isHidden())
+                    self.assertEqual(win.toggle_log_btn.text(), "隐藏日志")
+                    text = win.log_view.toPlainText()
+                    self.assertIn("正常日志", text)
+                    self.assertIn("测试视频", text)
+                    self.assertNotIn("[进度]", text)
+                    self.assertNotIn("it/s", text)
+                    win.toggle_log_btn.click()
+                    win.append_log("隐藏日志内容")
+                    win.clear_log()
+                    win.toggle_log_btn.click()
+                    app.processEvents()
+                    self.assertNotIn("隐藏日志内容", win.log_view.toPlainText())
+                finally:
+                    win.close()
+                    app.processEvents()
+
+    def test_progress_flag_builds_callback_and_throttled_log(self):
+        args = cli_mod.build_parser().parse_args(
+            ["auto", "https://example.com/a", "--progress"]
+        )
+        self.assertTrue(args.progress)
+        opts = core_mod.DownloadOptions.from_args(args)
+        self.assertTrue(callable(opts.progress))
+        logs = []
+        with mock.patch.object(core_mod, "log", logs.append):
+            opts.progress(10.0)
+            opts.progress(12.0)
+            opts.progress(40.0)
+        self.assertTrue(logs)
+        self.assertTrue(all(line.startswith("[进度] ") for line in logs), logs)
+        self.assertTrue(any("40%" in line for line in logs), logs)
 
     def test_crawl_worker_runs_in_thread_and_stops(self):
         gui = self.gui

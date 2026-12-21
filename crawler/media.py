@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -99,6 +101,8 @@ def _ffmpeg_media_command(
 ) -> list[str]:
     """拼出 ffmpeg 下载/转码命令; input_arg 可以是 URL 或本地临时文件。"""
     cmd = [ffmpeg, "-y"]
+    if getattr(opts, "progress", None) is not None:
+        cmd += ["-progress", "pipe:2"]
     if opts.ffmpeg_quiet:
         cmd += ["-nostats", "-hide_banner"]
     if with_headers and hdr_str:
@@ -254,6 +258,79 @@ def video_download(args: argparse.Namespace) -> None:
         height=args.height,
         aac_adtstoasc=args.aac_adtstoasc,
     )
+
+
+def _run_ffmpeg_with_progress(
+    cmd: list[str], callback
+) -> subprocess.CompletedProcess:
+    kwargs = dict(
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(cmd, **kwargs)
+    duration = 0.0
+    skipped = re.compile(
+        r"^(?:frame|fps|stream_\d+_\d+_q|bitrate|total_size|out_time_us|"
+        r"out_time_ms|out_time|dup_frames|drop_frames|speed|progress)="
+    )
+
+    def report(percent: float) -> None:
+        try:
+            callback(percent)
+        except Exception:
+            pass
+
+    try:
+        for raw in proc.stderr:
+            line = raw.rstrip("\r\n")
+            text = line.strip()
+            if not text:
+                continue
+            match = re.search(
+                r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text
+            )
+            if match:
+                duration = (
+                    int(match.group(1)) * 3600
+                    + int(match.group(2)) * 60
+                    + float(match.group(3))
+                )
+                log(line)
+                continue
+            match = re.match(r"out_time=(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+            if match:
+                if duration > 0:
+                    seconds = (
+                        int(match.group(1)) * 3600
+                        + int(match.group(2)) * 60
+                        + float(match.group(3))
+                    )
+                    percent = max(0.0, min(99.0, seconds / duration * 100.0))
+                    report(percent)
+                continue
+            if text.startswith("progress="):
+                if text == "progress=end":
+                    report(99.0)
+                continue
+            if skipped.match(text):
+                continue
+            log(line)
+    finally:
+        try:
+            proc.stderr.close()
+        except Exception:
+            pass
+    code = proc.wait()
+    if code == 0:
+        report(100.0)
+    return subprocess.CompletedProcess(cmd, code)
 
 
 def video_download_urls(
@@ -473,7 +550,14 @@ def video_download_urls(
 
                 cmd = build(effective_url)
             log(f"\n[下载视频] {url}")
-            result = run_command(cmd)
+
+            def run_ffmpeg(command: list[str]) -> subprocess.CompletedProcess:
+                progress = getattr(opts, "progress", None)
+                if progress is not None:
+                    return _run_ffmpeg_with_progress(command, progress)
+                return run_command(command)
+
+            result = run_ffmpeg(cmd)
 
             # ffmpeg 用自己的 DNS 解析, 无法使用 Python 的 DoH 补丁。
             # 直连失败时改用 requests 下载到临时文件, 再让 ffmpeg 处理本地文件。
@@ -482,7 +566,7 @@ def video_download_urls(
                 temp_file = _fetch_media_to_temp(effective_url, out_dir, opts)
                 if temp_file is not None:
                     try:
-                        result = run_command(build(str(temp_file), with_headers=False))
+                        result = run_ffmpeg(build(str(temp_file), with_headers=False))
                     finally:
                         temp_file.unlink(missing_ok=True)
 

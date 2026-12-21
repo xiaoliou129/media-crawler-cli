@@ -211,6 +211,25 @@ def extract_progress(text: str):
     return max(0, min(100, max(values)))
 
 
+def filter_worker_log(text: str) -> str:
+    parts = re.split(r"(\r\n|\r|\n)", text or "")
+    kept = []
+    for part in parts:
+        if part in ("\r\n", "\r", "\n"):
+            kept.append("\n")
+            continue
+        if re.fullmatch(r"\s*\[进度\]\s*\d{1,3}\s*%\s*", part):
+            continue
+        if re.search(r"\d{1,3}%\|", part):
+            continue
+        if re.match(r"\s*\[download\]\s+\d+(?:\.\d+)?%", part):
+            continue
+        kept.append(part)
+    cleaned = "".join(kept)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
 def _version_key(name: str):
     nums = re.findall(r"\d+", name)
     return tuple(int(n) for n in nums) if nums else (0,)
@@ -633,6 +652,9 @@ class CrawlerWindow(QMainWindow):
         self._list_kind = "douyin"
         self._page_animation = None
         self._current_theme = "blue"
+        self._log_visible = True
+        self._hidden_log_chunks = []
+        self._hidden_log_size = 0
         self._build_ui()
         self._load_state()
         self.apply_theme(self.settings.get("theme", "blue"))
@@ -738,12 +760,15 @@ class CrawlerWindow(QMainWindow):
         self.stop_btn.setObjectName("dangerBtn")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop_crawl)
+        self.toggle_log_btn = QPushButton("隐藏日志")
+        self.toggle_log_btn.clicked.connect(self.toggle_log)
         self.clear_log_btn = QPushButton("清空日志")
         self.clear_log_btn.clicked.connect(self.clear_log)
         self.open_out_btn = QPushButton("打开输出目录")
         self.open_out_btn.clicked.connect(self.open_output_dir)
         buttons.addWidget(self.submit_btn)
         buttons.addWidget(self.stop_btn)
+        buttons.addWidget(self.toggle_log_btn)
         buttons.addWidget(self.clear_log_btn)
         buttons.addWidget(self.open_out_btn)
         buttons.addStretch()
@@ -1291,6 +1316,8 @@ class CrawlerWindow(QMainWindow):
             args.append("--debug")
         args.append("auto")
         args.extend(entries)
+        if not force_dry_run:
+            args.append("--progress")
         ids, seen_ids = [], set()
         for raw in douyin_ids or []:
             token = str(raw).strip()
@@ -1561,12 +1588,37 @@ class CrawlerWindow(QMainWindow):
     def _on_worker_output(self, text: str):
         if not text:
             return
+        display = filter_worker_log(text)
         if self._active_mode == "list":
             self._worker_output_chunks.append(text)
-        value = extract_progress(text)
-        if value is not None:
-            self.progress_bar.setValue(value)
-        self.append_log(text, newline=False)
+            if display:
+                self.append_log(display, newline=False)
+            return
+        values = []
+        fallback = extract_progress(text)
+        if fallback is not None:
+            values.append(fallback)
+        for match in re.finditer(r"\[进度\]\s*(\d{1,3})\s*%", text):
+            values.append(int(match.group(1)))
+        if values:
+            value = max(0, min(100, max(values)))
+            if value > self.progress_bar.value():
+                self.progress_bar.setValue(value)
+        for match in re.finditer(r"\[下载\s+(\d{3})/(\d{3})\]\s*(.+)", text):
+            total = int(match.group(2))
+            index = int(match.group(1))
+            title = match.group(3).strip()
+            if title:
+                self.status_label.setText(
+                    f"正在下载 {index}/{total}：{title}"
+                )
+        count_match = re.search(r"\[抖音\]\s*共\s*(\d+)\s*个作品", text)
+        if count_match:
+            self.status_label.setText(
+                f"共 {count_match.group(1)} 个作品，正在下载…"
+            )
+        if display:
+            self.append_log(display, newline=False)
 
     def _on_worker_finished(self, code: int, stopped: bool):
         mode = self._active_mode
@@ -1615,8 +1667,18 @@ class CrawlerWindow(QMainWindow):
             worker.deleteLater()
         self._update_picker_count()
 
-    def append_log(self, text: str, newline: bool = True):
+    def _buffer_hidden_log(self, text: str):
+        self._hidden_log_chunks.append(text)
+        self._hidden_log_size += len(text)
+        if self._hidden_log_size > 160000:
+            merged = "".join(self._hidden_log_chunks)[-100000:]
+            self._hidden_log_chunks = [merged]
+            self._hidden_log_size = len(merged)
+
+    def _append_log_text(self, text: str, newline: bool = True):
         text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+        if not text and not newline:
+            return
         cursor = self.log_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         suffix = "\n" if newline and not text.endswith("\n") else ""
@@ -1624,16 +1686,40 @@ class CrawlerWindow(QMainWindow):
         self.log_view.setTextCursor(cursor)
         self.log_view.ensureCursorVisible()
         document = self.log_view.document()
-        if document.blockCount() > 22000:
+        if document.blockCount() > 6000:
             cursor.setPosition(0)
             cursor.movePosition(
                 QTextCursor.MoveOperation.Down,
                 QTextCursor.MoveMode.KeepAnchor,
-                2500,
+                1500,
             )
             cursor.removeSelectedText()
 
+    def append_log(self, text: str, newline: bool = True):
+        text = str(text)
+        if not self._log_visible:
+            if newline and text and not text.endswith("\n"):
+                text += "\n"
+            if text:
+                self._buffer_hidden_log(text)
+            return
+        self._append_log_text(text, newline)
+
+    def toggle_log(self):
+        self._log_visible = not self._log_visible
+        self.log_view.setVisible(self._log_visible)
+        self.toggle_log_btn.setText("隐藏日志" if self._log_visible else "显示日志")
+        if not self._log_visible:
+            return
+        buffered = "".join(self._hidden_log_chunks)
+        self._hidden_log_chunks = []
+        self._hidden_log_size = 0
+        if buffered:
+            self._append_log_text(buffered, newline=False)
+
     def clear_log(self):
+        self._hidden_log_chunks = []
+        self._hidden_log_size = 0
         self.log_view.clear()
 
     def open_output_dir(self):

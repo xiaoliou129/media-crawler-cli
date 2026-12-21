@@ -599,6 +599,12 @@ def douyin_download_item(
     if not detail:
         return "fail", f"[跳过] {label} 解析失败: {item['title']}"
 
+    progress = getattr(opts, "progress", None)
+    if progress is not None:
+        try:
+            progress(3.0)
+        except Exception:
+            pass
     log(f"[下载 {label}] {detail['title']}")
     referer_opts = replace(
         opts, headers={**opts.headers, "Referer": "https://www.douyin.com/"}
@@ -613,6 +619,11 @@ def douyin_download_item(
             images, post_dir, referer_opts, image_format=image_format
         )
         if saved:
+            if progress is not None:
+                try:
+                    progress(100.0)
+                except Exception:
+                    pass
             return "ok", f"[抖音] {index:03d} 图文: {saved}/{len(images)} 张 -> {post_dir}"
         return "fail", f"[失败] {index:03d} 图文图片全部下载失败: {detail['title']}"
     if images:
@@ -655,8 +666,63 @@ def douyin_download_batch(
     """
     total = len(videos)
     done = skipped = 0
+    outer_progress = getattr(opts, "progress", None)
+    progress_lock = threading.Lock()
+    processed = 0
+    active: dict[int, float] = {}
+    last_percent = -1.0
+
+    def report_item(index: int, percent: float) -> None:
+        nonlocal last_percent
+        if outer_progress is None:
+            return
+        try:
+            value = max(0.0, min(100.0, float(percent))) / 100.0
+        except (TypeError, ValueError):
+            return
+        with progress_lock:
+            previous = active.get(index, 0.0)
+            fraction = max(previous, min(value, 0.999))
+            active[index] = fraction
+            if not total:
+                progress = 100.0
+            else:
+                progress = (processed + sum(active.values())) / total * 100.0
+            progress = max(0.0, min(100.0, progress))
+            if progress <= last_percent:
+                return
+            last_percent = progress
+        try:
+            outer_progress(progress)
+        except Exception:
+            pass
+
+    def finish_item(index: int) -> None:
+        nonlocal processed, last_percent
+        with progress_lock:
+            active.pop(index, None)
+            processed += 1
+            if outer_progress is None:
+                return
+            if not total or processed >= total:
+                progress = 100.0
+            else:
+                progress = (processed + sum(active.values())) / total * 100.0
+            progress = max(0.0, min(100.0, progress))
+            if progress <= last_percent:
+                return
+            last_percent = progress
+        try:
+            outer_progress(progress)
+        except Exception:
+            pass
 
     def run(index: int, item: dict[str, str], item_opts: DownloadOptions) -> tuple[str, str]:
+        if outer_progress is not None:
+            item_opts = replace(
+                item_opts,
+                progress=lambda percent: report_item(index, percent),
+            )
         return douyin_download_item(
             index, total, item, session, item_opts, **item_kwargs
         )
@@ -678,19 +744,22 @@ def douyin_download_batch(
                 for index, item in enumerate(videos, 1)
             }
             for future in as_completed(futures):
+                index = futures[future]
                 try:
                     status, message = future.result()
                 except Exception as exc:  # noqa: BLE001
-                    status, message = "fail", f"[失败] {futures[future]:03d} 下载异常: {exc}"
+                    status, message = "fail", f"[失败] {index:03d} 下载异常: {exc}"
                 if message:
                     log(message)
                 account(status)
+                finish_item(index)
     else:
         for index, item in enumerate(videos, 1):
             status, message = run(index, item, opts)
             if message:
                 log(message)
             account(status)
+            finish_item(index)
     return done, skipped
 
 
