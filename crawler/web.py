@@ -19,6 +19,7 @@ from . import stealth as stealth_bridge
 from .headers import navigation_headers
 from .core import (
     DownloadOptions,
+    DownloadResult,
     _HTML_EXT,
     _KIND_LABELS,
     _MUSIC_SITES,
@@ -214,7 +215,7 @@ def scrape_page_media(
     session: requests.Session,
     opts: DownloadOptions,
     args: argparse.Namespace,
-) -> None:
+) -> DownloadResult:
     """抓取网页, 下载其中的图片和视频/音频。"""
     log("[解析] 正在抓取网页内容 ...")
     nav_headers = navigation_headers(url=url, extra=opts.headers)
@@ -243,22 +244,33 @@ def scrape_page_media(
         videos = videos[: args.limit]
 
     log(f"       发现 {len(images)} 张图片, {len(videos)} 个视频/音频链接")
+    results = []
     if images:
-        download(
-            "images",
-            images,
-            replace(opts, out_dir=opts.out_dir / "images"),
+        results.append(
+            download(
+                "images",
+                images,
+                replace(opts, out_dir=opts.out_dir / "images"),
+            )
         )
     if videos:
-        download(
-            "media",
-            videos,
-            replace(opts, out_dir=opts.out_dir / "videos"),
-            method=args.method,
-            audio_only=args.audio_only,
-            audio_format=args.audio_format,
-            aac_adtstoasc=any(u.lower().split("?")[0].endswith((".m3u8", ".mpd")) for u in videos),
+        results.append(
+            download(
+                "media",
+                videos,
+                replace(opts, out_dir=opts.out_dir / "videos"),
+                method=args.method,
+                audio_only=args.audio_only,
+                audio_format=args.audio_format,
+                aac_adtstoasc=any(u.lower().split("?")[0].endswith((".m3u8", ".mpd")) for u in videos),
+            )
         )
+    if not results:
+        return DownloadResult(False, 0, 0)
+    succeeded = sum(getattr(result, "succeeded", 0) or 0 for result in results)
+    failed = sum(getattr(result, "failed", 0) or 0 for result in results)
+    ok = any(bool(result) for result in results) and failed == 0
+    return DownloadResult(ok, succeeded, failed)
     if not images and not videos:
         log("[提示] 页面中没有找到可下载的图片或视频。")
         prog = Path(sys.executable).name if getattr(sys, "frozen", False) else "python CrawlerTool.py"

@@ -62,6 +62,19 @@ def log(msg: str) -> None:
     """转发到 core.log, 便于统一打补丁。"""
     core.log(msg)
 
+
+def _result_failed(result) -> bool:
+    if result is None:
+        return False
+    if isinstance(result, bool):
+        return not result
+    if getattr(result, "ok", None) is False:
+        return True
+    failed = getattr(result, "failed", 0)
+    if isinstance(failed, int) and failed > 0:
+        return True
+    return False
+
 __all__ = [
     "cmd_config",
     "cmd_deps",
@@ -172,13 +185,14 @@ def cmd_scan(args: argparse.Namespace) -> None:
             log("       可加 --cookie / -H 传递登录态, 或增大 --max-scripts/--max-candidates 重试。")
 
 
-def cmd_auto(args: argparse.Namespace) -> None:
+def cmd_auto(args: argparse.Namespace) -> int:
     opts = DownloadOptions.from_args(args)
     session = opts.session()
     out_dir = opts.out_dir
     image_format = getattr(args, "image_format", None)
     video_format = (getattr(args, "video_format", "mp4") or "mp4").strip().lower().lstrip(".")
     douyin_image_format = image_format or "jpg"
+    failed = False
 
     for raw in args.urls:
         # 支持直接粘贴抖音分享口令: 自动取出其中的短链
@@ -188,6 +202,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
             info = analyze_url(url, session, args.timeout)
         except Exception as exc:  # noqa: BLE001
             log(f"[错误] 无法访问网址: {exc}")
+            failed = True
             continue
 
         url_opts = opts
@@ -202,6 +217,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
         if _is_drm_music_site(info["final_url"]):
             log("[提示] 该音乐站点有 DRM 保护, yt-dlp 无法直接下载。")
             log("       请改用 YouTube Music / SoundCloud / Bandcamp / Mixcloud 等来源。")
+            failed = True
             continue
 
         music_site = _is_music_site(info["final_url"]) and args.method != "ffmpeg"
@@ -252,6 +268,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         chosen.append(video)
                     if not chosen:
                         log("[bilibili] 未匹配到所选视频")
+                        failed = True
                         continue
                     videos = chosen
                     collection = dict(collection)
@@ -275,6 +292,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     fmt=getattr(args, "fmt", None),
                 )
                 log(f"[bilibili] 合集下载完成: 成功 {result.succeeded}, 失败 {result.failed}")
+                if _result_failed(result):
+                    failed = True
                 continue
             if collection and collection["kind"] == "single":
                 log(f"       [bilibili] 单个视频: {collection['title']}")
@@ -289,6 +308,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         fmt=getattr(args, "fmt", None),
                     )
                     log(f"[bilibili] 下载完成: 成功 {single.succeeded}, 失败 {single.failed}")
+                    if _result_failed(single):
+                        failed = True
                     continue
 
         # 抖音主页: 批量下载该用户的作品
@@ -369,6 +390,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     log("[提示] 未取到主页作品列表: 接口需要签名, 无头浏览器也未拿到。")
                     log("       被安全验证拦截时加 --browser-visible 手动完成一次验证后重试。")
                     log("       也可把主页里要下载的视频链接一起粘贴给 auto (支持一次多个网址)。")
+                    failed = True
                     continue
                 log(f"[抖音] 共 {len(videos)} 个作品")
                 if args.dry_run:
@@ -393,6 +415,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 )
                 log(f"[抖音] 主页下载完成: 成功 {done}/{len(videos)}"
                     + (f", 跳过 {skipped} 个图文" if skipped else ""))
+                if len(videos) - done - skipped > 0:
+                    failed = True
                 continue
 
         # 抖音网页接口需要 a_bogus / x-secsdk 签名, 优先用移动端分享页解析
@@ -422,6 +446,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 else:
                     log("[提示] 匿名解析失败 (作品可能被风控, 或该作品需要 Cookie)。")
                     log("       稍后重试, 或加 --cookies-file <JSON 或 cookies.txt> / --cookie '...'。")
+                failed = True
                 continue
             else:
                 log("[提示] 抖音分享页解析失败, 尝试 yt-dlp ...")
@@ -481,7 +506,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
             continue
 
         if music_site and kind in ("video", "stream", "page"):
-            download(
+            result = download(
                 "music",
                 [info["final_url"]],
                 url_opts,
@@ -490,6 +515,8 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 playlist=args.playlist,
                 name=args.name,
             )
+            if _result_failed(result):
+                failed = True
             continue
 
         if douyin_info:
@@ -506,9 +533,12 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     images, post_dir, image_opts, image_format=douyin_image_format
                 )
                 log(f"[抖音] 图文下载完成: {saved}/{len(images)} -> {post_dir}")
+                if saved < len(images):
+                    failed = True
                 continue
             log("       策略: 抖音分享页解析 (play 接口)")
             name = safe_name(args.name or douyin_info["title"], f"douyin_{douyin_info['aweme_id']}")
+            video_ok = False
             for play_url in (
                 douyin_info["play_url"],
                 douyin_info["play_720_url"],
@@ -516,7 +546,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
             ):
                 if not play_url:
                     continue
-                if video_download_urls(
+                result = video_download_urls(
                     [play_url],
                     replace(url_opts, headers={**url_opts.headers, "Referer": "https://www.douyin.com/"}),
                     method="ffmpeg",
@@ -524,9 +554,13 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     audio_only=args.audio_only,
                     audio_format=args.audio_format,
                     container=video_format,
-                ):
+                )
+                if result and not _result_failed(result):
+                    video_ok = True
                     break
                 log("[提示] 该播放地址失败, 尝试备用地址 ...")
+            if not video_ok:
+                failed = True
             continue
 
         try:
@@ -534,12 +568,14 @@ def cmd_auto(args: argparse.Namespace) -> None:
                 if args.videos_only:
                     log("[跳过] 指定了 --videos-only, 不下载图片。")
                     continue
-                download(
+                result = download(
                     "images",
                     [info["final_url"]],
                     replace(url_opts, workers=1),
                     convert_format=image_format,
                 )
+                if _result_failed(result):
+                    failed = True
             elif kind in ("video", "stream"):
                 if args.images_only:
                     log("[跳过] 指定了 --images-only, 不下载视频。")
@@ -548,7 +584,7 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     log("[提示] yt-dlp 不可用, 改用 ffmpeg 直链下载。")
                     method = "ffmpeg"
                 is_stream = kind == "stream" or info["filename"].lower().endswith((".m3u8", ".mpd"))
-                video_download_urls(
+                result = video_download_urls(
                     [recipe_url or info["final_url"]],
                     url_opts,
                     method=method,
@@ -558,9 +594,11 @@ def cmd_auto(args: argparse.Namespace) -> None:
                     aac_adtstoasc=is_stream,
                     container=video_format,
                 )
+                if _result_failed(result):
+                    failed = True
             elif kind == "page":
                 if iqiyi_site:
-                    video_download_urls(
+                    result = video_download_urls(
                         [info["final_url"]],
                         url_opts,
                         method="ffmpeg",
@@ -569,8 +607,10 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         audio_format=args.audio_format,
                         container=video_format,
                     )
+                    if _result_failed(result):
+                        failed = True
                 elif recipe_site:
-                    video_download_urls(
+                    result = video_download_urls(
                         [recipe_url or info["final_url"]],
                         url_opts,
                         method="ffmpeg",
@@ -579,8 +619,10 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         audio_format=args.audio_format,
                         container=video_format,
                     )
+                    if _result_failed(result):
+                        failed = True
                 elif method == "yt-dlp" and not args.images_only and ensure_ytdlp():
-                    video_download_urls(
+                    result = video_download_urls(
                         [info["final_url"]],
                         url_opts,
                         method="yt-dlp",
@@ -589,17 +631,25 @@ def cmd_auto(args: argparse.Namespace) -> None:
                         audio_format=args.audio_format,
                         container=video_format,
                     )
+                    if _result_failed(result):
+                        failed = True
                 else:
-                    scrape_page_media(info["final_url"], session, url_opts, args)
+                    result = scrape_page_media(info["final_url"], session, url_opts, args)
+                    if _result_failed(result):
+                        failed = True
             else:
-                download(
+                result = download(
                     "file",
                     [info["final_url"]],
                     url_opts,
                     target=out_dir / info["filename"],
                 )
+                if _result_failed(result):
+                    failed = True
         except Exception as exc:  # noqa: BLE001
             log(f"[错误] 处理失败: {exc}")
+            failed = True
+    return 1 if failed else 0
 
 
 # ============================ 命令: wasm ============================
@@ -1181,20 +1231,30 @@ def main() -> None:
     DEBUG = bool(getattr(args, "debug", False))
     core.DEBUG = DEBUG
     func = getattr(args, "func", None)
+    result = 0
     if func is None:
         parser.print_help()
     else:
         try:
-            func(args)
+            result = func(args)
         except Exception as exc:  # noqa: BLE001
             log(f"[错误] {exc}")
             if DEBUG:
                 import traceback
 
                 traceback.print_exc()
+            result = 1
     if wait:
         input("\n按回车退出 ...")
+    if result is None:
+        return 0
+    if isinstance(result, bool):
+        return 0 if result else 1
+    try:
+        return int(result)
+    except (TypeError, ValueError):
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -2818,6 +2818,37 @@ class TestUnifiedDownload(unittest.TestCase):
             self.assertNotIn("\r", hdr)
             self.assertNotIn("\n", hdr)
 
+    def test_cmd_auto_exit_code_reflects_download_failure(self):
+        info = {
+            "kind": "video",
+            "final_url": "https://example.com/v.mp4",
+            "size": 10,
+            "content_type": "video/mp4",
+            "filename": "v.mp4",
+        }
+        logs = []
+        args = cli_mod.build_parser().parse_args(
+            ["auto", "https://example.com/v.mp4"]
+        )
+        with mock.patch.object(cli_mod, "analyze_url", side_effect=OSError("boom")), \
+                mock.patch.object(core_mod, "log", lambda msg: logs.append(msg)):
+            self.assertEqual(cli_mod.cmd_auto(args), 1)
+        with mock.patch.object(cli_mod, "analyze_url", return_value=info), \
+                mock.patch.object(
+                    cli_mod,
+                    "video_download_urls",
+                    return_value=core_mod.DownloadResult(False, 0, 1),
+                ), \
+                mock.patch.object(core_mod, "log", lambda msg: logs.append(msg)):
+            self.assertEqual(cli_mod.cmd_auto(args), 1)
+        with mock.patch.object(cli_mod, "analyze_url", return_value=info), \
+                mock.patch.object(
+                    cli_mod,
+                    "video_download_urls",
+                    return_value=core_mod.DownloadResult(True, 1, 0),
+                ), \
+                mock.patch.object(core_mod, "log", lambda msg: logs.append(msg)):
+            self.assertEqual(cli_mod.cmd_auto(args), 0)
 
 
 class _JsonResp:
@@ -6553,6 +6584,143 @@ class TestGuiMetadata(unittest.TestCase):
         self.assertTrue(logs)
         self.assertTrue(all(line.startswith("[进度] ") for line in logs), logs)
         self.assertTrue(any("40%" in line for line in logs), logs)
+
+    def test_worker_log_removes_blank_lines_and_reports_failure(self):
+        gui = self.gui
+        app = self.app
+        cleaned = gui.filter_worker_log(
+            "\n[进度] 10%\n\n[下载 001/002] 标题\r\n\r\n"
+            "50%|#####     | 1/2\r\n[download]  30.0% of 1MiB\n\n正常日志\n\n"
+        )
+        self.assertIn("正常日志", cleaned)
+        self.assertIn("标题", cleaned)
+        self.assertNotIn("\n\n", cleaned)
+        self.assertFalse(cleaned.startswith("\n"))
+        self.assertTrue(cleaned.endswith("\n"))
+        self.assertTrue(gui.output_indicates_failure("[错误] 处理失败: x"))
+        self.assertTrue(
+            gui.output_indicates_failure("[bilibili] 合集下载完成: 成功 1, 失败 1")
+        )
+        self.assertTrue(
+            gui.output_indicates_failure("[抖音] 主页下载完成: 成功 1/2")
+        )
+        self.assertFalse(
+            gui.output_indicates_failure("[bilibili] 收藏夹下载完成: 成功 2, 失败 0")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    win._on_worker_output("\n\n[错误] 处理失败: boom\n\n")
+                    win._on_worker_finished(0, False)
+                    app.processEvents()
+                    self.assertIn("失败", win.status_label.text())
+                    self.assertNotIn("完成", win.status_label.text())
+                    log_text = win.log_view.toPlainText()
+                    self.assertIn("处理失败", log_text)
+                    self.assertNotIn("\n\n", log_text)
+                    self.assertFalse(log_text.startswith("\n"))
+                    win._on_worker_output("步骤一\n\n\n步骤二\n")
+                    self.assertNotIn("\n\n", win.log_view.toPlainText())
+                finally:
+                    win.close()
+                    app.processEvents()
+
+    def test_overlapping_download_tasks_run_and_finish_independently(self):
+        gui = self.gui
+        app = self.app
+        from PyQt6.QtCore import QObject, pyqtSignal
+
+        class FakeWorker(QObject):
+            outputText = pyqtSignal(str)
+            taskFinished = pyqtSignal(int, bool)
+            instances = []
+
+            def __init__(self, argv, cwd=None):
+                super().__init__()
+                self.argv = list(argv)
+                self.cwd = cwd
+                self._running = False
+                self.stopped = False
+                self.deleted = False
+                FakeWorker.instances.append(self)
+
+            def start(self):
+                self._running = True
+
+            def isRunning(self):
+                return self._running
+
+            def stop(self):
+                self.stopped = True
+                self._running = False
+                self.taskFinished.emit(1, True)
+
+            def deleteLater(self):
+                self.deleted = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp), \
+                    mock.patch.object(gui, "CrawlWorker", FakeWorker):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    win.url_input.setPlainText("https://example.com/a")
+                    win._launch_worker(["auto", "a"], "download", "任务一")
+                    win.url_input.setPlainText("https://example.com/b")
+                    win._launch_worker(["auto", "b"], "download", "任务二")
+                    self.assertEqual(len(FakeWorker.instances), 2)
+                    first, second = FakeWorker.instances
+                    self.assertTrue(win.submit_btn.isEnabled())
+                    self.assertTrue(win.stop_btn.isEnabled())
+                    self.assertEqual(win.worker, second)
+                    self.assertEqual(win.status_label.text(), "任务二")
+                    first.outputText.emit("[进度] 30%\n[下载 001/002] 一号\n")
+                    app.processEvents()
+                    self.assertEqual(win.progress_bar.value(), 0)
+                    self.assertEqual(win.status_label.text(), "任务二")
+                    second.outputText.emit("[进度] 10%\n[下载 001/001] 二号\n")
+                    app.processEvents()
+                    self.assertEqual(win.progress_bar.value(), 10)
+                    self.assertIn("二号", win.status_label.text())
+                    first.outputText.emit("[进度] 80%\n")
+                    app.processEvents()
+                    self.assertEqual(win.progress_bar.value(), 10)
+                    first.taskFinished.emit(0, False)
+                    app.processEvents()
+                    self.assertTrue(win._worker_running())
+                    self.assertEqual(win.worker, second)
+                    self.assertIn("二号", win.status_label.text())
+                    self.assertTrue(first.deleted)
+                    self.assertIn("成功", win.log_view.toPlainText())
+                    second.taskFinished.emit(1, False)
+                    app.processEvents()
+                    self.assertFalse(win._worker_running())
+                    self.assertIsNone(win.worker)
+                    self.assertFalse(win.stop_btn.isEnabled())
+                    self.assertIn("失败", win.status_label.text())
+                    self.assertNotIn("完成", win.status_label.text())
+                    self.assertTrue(second.deleted)
+                    self.assertNotIn("\n\n", win.log_view.toPlainText())
+                    FakeWorker.instances.clear()
+                    win._launch_worker(["auto", "c"], "download", "任务三")
+                    win._launch_worker(["auto", "d"], "download", "任务四")
+                    third, fourth = FakeWorker.instances
+                    win._stop_crawl()
+                    app.processEvents()
+                    self.assertTrue(third.stopped and fourth.stopped)
+                    self.assertFalse(win._worker_running())
+                    self.assertIn("已停止", win.status_label.text())
+                finally:
+                    win.close()
+                    app.processEvents()
 
     def test_crawl_worker_runs_in_thread_and_stops(self):
         gui = self.gui

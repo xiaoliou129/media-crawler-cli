@@ -66,4 +66,4 @@ from crawler.cli import *  # noqa: E402,F401,F403
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

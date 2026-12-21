@@ -212,22 +212,57 @@ def extract_progress(text: str):
 
 
 def filter_worker_log(text: str) -> str:
-    parts = re.split(r"(\r\n|\r|\n)", text or "")
+    raw = str(text or "")
+    if not raw:
+        return ""
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
     kept = []
-    for part in parts:
-        if part in ("\r\n", "\r", "\n"):
-            kept.append("\n")
+    for line in normalized.split("\n"):
+        if not line.strip():
             continue
-        if re.fullmatch(r"\s*\[进度\]\s*\d{1,3}\s*%\s*", part):
+        if re.fullmatch(r"\s*\[进度\]\s*\d{1,3}\s*%\s*", line):
             continue
-        if re.search(r"\d{1,3}%\|", part):
+        if re.search(r"\d{1,3}%\|", line):
             continue
-        if re.match(r"\s*\[download\]\s+\d+(?:\.\d+)?%", part):
+        if re.match(r"\s*\[download\]\s+\d+(?:\.\d+)?%", line):
             continue
-        kept.append(part)
-    cleaned = "".join(kept)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        kept.append(line.rstrip())
+    if not kept:
+        return ""
+    cleaned = "\n".join(kept)
+    if normalized.endswith("\n"):
+        cleaned += "\n"
     return cleaned
+
+
+def output_indicates_failure(text: str) -> bool:
+    text = str(text or "")
+    if not text:
+        return False
+    if re.search(r"(?m)^\s*\[错误\]", text):
+        return True
+    if "处理失败:" in text:
+        return True
+    if re.search(r"未取到主页作品列表|未匹配到所选视频", text):
+        return True
+    for match in re.finditer(
+        r"\[bilibili\](?:\s*合集)?\s*下载完成:\s*成功\s*\d+,\s*失败\s*(\d+)",
+        text,
+    ):
+        if int(match.group(1)) > 0:
+            return True
+    for match in re.finditer(
+        r"\[抖音\]\s*主页下载完成:\s*成功\s*(\d+)/(\d+)", text
+    ):
+        if int(match.group(1)) < int(match.group(2)):
+            if not re.search(r"跳过\s*\d+\s*个图文", text):
+                return True
+    for match in re.finditer(
+        r"\[抖音\]\s*图文下载完成:\s*(\d+)/(\d+)", text
+    ):
+        if int(match.group(1)) < int(match.group(2)):
+            return True
+    return False
 
 
 def _version_key(name: str):
@@ -645,6 +680,9 @@ class CrawlerWindow(QMainWindow):
         self.setMinimumSize(940, 620)
         self.settings = dict(DEFAULT_SETTINGS)
         self.worker = None
+        self._tasks = {}
+        self._next_task_id = 1
+        self._focused_task_id = None
         self._active_mode = None
         self._worker_output_chunks = []
         self._picker_homepage = ""
@@ -1398,8 +1436,42 @@ class CrawlerWindow(QMainWindow):
             ),
         )
 
+    def _list_running(self):
+        return any(task["mode"] == "list" for task in self._tasks.values())
+
     def _worker_running(self):
+        if self._tasks:
+            return True
         return self.worker is not None and self.worker.isRunning()
+
+    def _active_download_tasks(self):
+        return [
+            task
+            for task in self._tasks.values()
+            if task["mode"] == "download"
+        ]
+
+    def _sync_worker_refs(self):
+        if not self._tasks:
+            self.worker = None
+            self._active_mode = None
+            self._worker_output_chunks = []
+            return
+        latest = self._tasks[max(self._tasks)]
+        self.worker = latest["worker"]
+        self._active_mode = latest["mode"]
+        self._worker_output_chunks = latest["chunks"]
+
+    def _task_from_signal(self):
+        sender = self.sender()
+        if sender is not None:
+            for task in self._tasks.values():
+                if task["worker"] is sender:
+                    return task
+            return None
+        if self._tasks:
+            return self._tasks[max(self._tasks)]
+        return None
 
     def _clear_picker(self):
         self._picker_homepage = ""
@@ -1457,13 +1529,13 @@ class CrawlerWindow(QMainWindow):
             self.picker_count_label.setText(f"已选 {selected} / {total}")
         else:
             self.picker_count_label.setText("")
-        busy = self._worker_running()
+        busy = self._list_running()
         self.select_all_btn.setEnabled(total > 0 and not busy)
         self.select_none_btn.setEnabled(total > 0 and not busy)
         self.download_selected_btn.setEnabled(total > 0 and selected > 0 and not busy)
 
     def select_all_videos(self):
-        if self._worker_running():
+        if self._list_running():
             return
         self.video_list.blockSignals(True)
         for index in range(self.video_list.count()):
@@ -1472,7 +1544,7 @@ class CrawlerWindow(QMainWindow):
         self._update_picker_count()
 
     def select_no_videos(self):
-        if self._worker_running():
+        if self._list_running():
             return
         self.video_list.blockSignals(True)
         for index in range(self.video_list.count()):
@@ -1482,26 +1554,36 @@ class CrawlerWindow(QMainWindow):
 
     def _launch_worker(self, cli_args, mode, status):
         argv = worker_command(DEFAULT_TOOL, cli_args)
-        self._active_mode = mode
-        self._worker_output_chunks = []
-        self.progress_bar.setValue(0)
-        self.submit_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.select_all_btn.setEnabled(False)
-        self.select_none_btn.setEnabled(False)
-        self.download_selected_btn.setEnabled(False)
-        self.status_label.setText(status)
-        self.append_log("\n" + "=" * 60)
-        self.append_log("$ " + format_cmd_for_log(cli_args))
+        entries = parse_entries(self.url_input.toPlainText())
+        homepage = entries[0] if entries else ""
+        task_id = self._next_task_id
+        self._next_task_id += 1
         worker = CrawlWorker(argv, cwd=HERE)
+        task = {
+            "id": task_id,
+            "worker": worker,
+            "mode": mode,
+            "chunks": [],
+            "progress": 0,
+            "status": status,
+            "list_kind": self._list_kind,
+            "homepage": homepage,
+        }
+        self._tasks[task_id] = task
+        self._focused_task_id = task_id
+        self._sync_worker_refs()
+        self.progress_bar.setValue(0)
+        self.submit_btn.setEnabled(True)
+        self.stop_btn.setEnabled(True)
+        self._update_picker_count()
+        self.status_label.setText(status)
+        self.append_log("=" * 60)
+        self.append_log("$ " + format_cmd_for_log(cli_args))
         worker.outputText.connect(self._on_worker_output)
         worker.taskFinished.connect(self._on_worker_finished)
-        self.worker = worker
         worker.start()
 
     def _start_crawl(self):
-        if self._worker_running():
-            return
         entries = parse_entries(self.url_input.toPlainText())
         if not entries:
             self.status_label.setText("请输入网址或分享口令")
@@ -1542,8 +1624,6 @@ class CrawlerWindow(QMainWindow):
         self._launch_worker(cli_args, mode="download", status="正在分析与下载…")
 
     def _start_selected_download(self):
-        if self._worker_running():
-            return
         selected = self._selected_picker_videos()
         if not selected:
             self.status_label.setText("请先选择要下载的视频")
@@ -1578,19 +1658,80 @@ class CrawlerWindow(QMainWindow):
         )
 
     def _stop_crawl(self):
-        if not self._worker_running():
+        targets = []
+        seen = set()
+        for task in list(self._tasks.values()):
+            worker = task.get("worker")
+            if worker is not None and worker not in seen:
+                seen.add(worker)
+                targets.append(worker)
+        legacy_worker = self.worker
+        if (
+            legacy_worker is not None
+            and legacy_worker not in seen
+            and legacy_worker.isRunning()
+        ):
+            targets.append(legacy_worker)
+        if not targets:
             return
         self.stop_btn.setEnabled(False)
         self.status_label.setText("正在停止…")
-        self.append_log("\n[停止] 正在结束下载与分析任务")
-        self.worker.stop()
+        if len(targets) > 1:
+            self.append_log(f"[停止] 正在结束 {len(targets)} 个下载与分析任务")
+        else:
+            self.append_log("[停止] 正在结束下载与分析任务")
+        for worker in targets:
+            try:
+                worker.stop()
+            except Exception:
+                pass
 
     def _on_worker_output(self, text: str):
         if not text:
             return
+        task = self._task_from_signal()
         display = filter_worker_log(text)
+        if task is not None:
+            task["chunks"].append(text)
+            if task["mode"] == "list":
+                if display:
+                    self.append_log(display, newline=False)
+                return
+            values = []
+            fallback = extract_progress(text)
+            if fallback is not None:
+                values.append(fallback)
+            for match in re.finditer(r"\[进度\]\s*(\d{1,3})\s*%", text):
+                values.append(int(match.group(1)))
+            if values:
+                value = max(0, min(100, max(values)))
+                if value > task["progress"]:
+                    task["progress"] = value
+                if (
+                    self._focused_task_id == task["id"]
+                    and task["progress"] > self.progress_bar.value()
+                ):
+                    self.progress_bar.setValue(task["progress"])
+            for match in re.finditer(r"\[下载\s+(\d{3})/(\d{3})\]\s*(.+)", text):
+                total = int(match.group(2))
+                index = int(match.group(1))
+                title = match.group(3).strip()
+                if title:
+                    status = f"正在下载 {index}/{total}：{title}"
+                    task["status"] = status
+                    if self._focused_task_id == task["id"]:
+                        self.status_label.setText(status)
+            count_match = re.search(r"\[抖音\]\s*共\s*(\d+)\s*个作品", text)
+            if count_match:
+                status = f"共 {count_match.group(1)} 个作品，正在下载…"
+                task["status"] = status
+                if self._focused_task_id == task["id"]:
+                    self.status_label.setText(status)
+            if display:
+                self.append_log(display, newline=False)
+            return
+        self._worker_output_chunks.append(text)
         if self._active_mode == "list":
-            self._worker_output_chunks.append(text)
             if display:
                 self.append_log(display, newline=False)
             return
@@ -1620,18 +1761,110 @@ class CrawlerWindow(QMainWindow):
         if display:
             self.append_log(display, newline=False)
 
+    def _finish_task(self, task, code: int, stopped: bool):
+        task_id = task["id"]
+        self._tasks.pop(task_id, None)
+        mode = task["mode"]
+        chunks = "".join(task["chunks"])
+        worker = task["worker"]
+        failed = (code != 0) or (
+            not stopped and output_indicates_failure(chunks)
+        )
+        was_focused = self._focused_task_id == task_id
+        remaining_downloads = self._active_download_tasks()
+        status_override = None
+        if mode == "list":
+            if stopped:
+                status_override = "已停止"
+                self.append_log("[任务结束] 已停止")
+            elif not failed:
+                list_kind = task.get("list_kind") or self._list_kind
+                if list_kind == "bilibili":
+                    videos = parse_bilibili_list_output(chunks)
+                else:
+                    videos = parse_douyin_list_output(chunks)
+                homepage = task.get("homepage") or self._picker_homepage
+                if not homepage:
+                    entries = parse_entries(self.url_input.toPlainText())
+                    homepage = entries[0] if entries else ""
+                if videos:
+                    self._populate_picker(homepage, videos, kind=list_kind)
+                    status_override = (
+                        f"找到 {len(videos)} 个可下载视频，请勾选后下载"
+                    )
+                    self.append_log(
+                        f"[任务结束] 共找到 {len(videos)} 个可下载视频"
+                    )
+                else:
+                    self._clear_picker()
+                    status_override = "未获取到可下载的视频"
+                    self.append_log("[任务结束] 未解析到可下载的视频")
+            else:
+                label = f"退出码 {code}" if code != 0 else "详见日志"
+                status_override = f"获取列表失败（{label}）"
+                self.append_log(f"[任务结束] 失败（{label}）")
+        else:
+            if stopped:
+                status_override = "已停止"
+                self.append_log("[任务结束] 已停止")
+            elif not failed:
+                self.append_log("[任务结束] 成功")
+                if was_focused and not remaining_downloads:
+                    self.progress_bar.setValue(100)
+                    status_override = "完成"
+            else:
+                label = f"退出码 {code}" if code != 0 else "详见日志"
+                status_override = f"失败（{label}）"
+                self.append_log(f"[任务结束] 失败（{label}）")
+        if was_focused:
+            if self._tasks:
+                next_id = max(self._tasks)
+                self._focused_task_id = next_id
+                next_task = self._tasks[next_id]
+                if next_task["mode"] == "download":
+                    self.progress_bar.setValue(next_task["progress"])
+                    self.status_label.setText(next_task["status"])
+                else:
+                    self.progress_bar.setValue(0)
+                    self.status_label.setText(next_task["status"])
+            else:
+                self._focused_task_id = None
+                if status_override is not None:
+                    self.status_label.setText(status_override)
+                if mode != "list" and not stopped and not failed:
+                    self.progress_bar.setValue(100)
+        elif (
+            mode == "list"
+            and status_override is not None
+            and not remaining_downloads
+        ):
+            self.status_label.setText(status_override)
+        if worker is not None:
+            worker.deleteLater()
+        self._sync_worker_refs()
+        self.submit_btn.setEnabled(True)
+        self.stop_btn.setEnabled(bool(self._tasks))
+        self._update_picker_count()
+
     def _on_worker_finished(self, code: int, stopped: bool):
+        task = self._task_from_signal()
+        if task is not None:
+            self._finish_task(task, code, stopped)
+            return
         mode = self._active_mode
         chunks = "".join(self._worker_output_chunks)
         self._active_mode = None
         self._worker_output_chunks = []
         worker = self.worker
         self.worker = None
+        failed = (code != 0) or (
+            not stopped and output_indicates_failure(chunks)
+        )
         if mode == "list":
             if stopped:
                 self.status_label.setText("已停止")
-                self.append_log("\n[任务结束] 已停止")
-            elif code == 0:
+                self.append_log("[任务结束] 已停止")
+            elif not failed:
                 if self._list_kind == "bilibili":
                     videos = parse_bilibili_list_output(chunks)
                 else:
@@ -1643,29 +1876,38 @@ class CrawlerWindow(QMainWindow):
                     self.status_label.setText(
                         f"找到 {len(videos)} 个可下载视频，请勾选后下载"
                     )
-                    self.append_log(f"\n[任务结束] 共找到 {len(videos)} 个可下载视频")
+                    self.append_log(f"[任务结束] 共找到 {len(videos)} 个可下载视频")
                 else:
                     self._clear_picker()
                     self.status_label.setText("未获取到可下载的视频")
-                    self.append_log("\n[任务结束] 未解析到可下载的视频")
+                    self.append_log("[任务结束] 未解析到可下载的视频")
             else:
-                self.status_label.setText(f"获取列表失败（退出码 {code}）")
-                self.append_log(f"\n[任务结束] 退出码 {code}")
+                label = f"退出码 {code}" if code != 0 else "详见日志"
+                self.status_label.setText(f"获取列表失败（{label}）")
+                self.append_log(f"[任务结束] 失败（{label}）")
         elif stopped:
             self.status_label.setText("已停止")
-            self.append_log("\n[任务结束] 已停止")
-        elif code == 0:
+            self.append_log("[任务结束] 已停止")
+        elif not failed:
             self.progress_bar.setValue(100)
             self.status_label.setText("完成")
-            self.append_log("\n[任务结束] 成功")
+            self.append_log("[任务结束] 成功")
         else:
-            self.status_label.setText(f"失败（退出码 {code}）")
-            self.append_log(f"\n[任务结束] 退出码 {code}")
+            label = f"退出码 {code}" if code != 0 else "详见日志"
+            self.status_label.setText(f"失败（{label}）")
+            self.append_log(f"[任务结束] 失败（{label}）")
         self.submit_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
+        self.stop_btn.setEnabled(bool(self._tasks))
         if worker is not None:
             worker.deleteLater()
         self._update_picker_count()
+
+    def _normalize_log_text(self, text: str) -> str:
+        text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+        lines = [line.rstrip() for line in text.split("\n")]
+        text = "\n".join(lines).lstrip("\n")
+        text = re.sub(r"\n{2,}", "\n", text)
+        return text
 
     def _buffer_hidden_log(self, text: str):
         self._hidden_log_chunks.append(text)
@@ -1676,8 +1918,8 @@ class CrawlerWindow(QMainWindow):
             self._hidden_log_size = len(merged)
 
     def _append_log_text(self, text: str, newline: bool = True):
-        text = str(text).replace("\r\n", "\n").replace("\r", "\n")
-        if not text and not newline:
+        text = self._normalize_log_text(text)
+        if not text:
             return
         cursor = self.log_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -1696,12 +1938,13 @@ class CrawlerWindow(QMainWindow):
             cursor.removeSelectedText()
 
     def append_log(self, text: str, newline: bool = True):
-        text = str(text)
+        text = self._normalize_log_text(str(text))
+        if not text:
+            return
         if not self._log_visible:
-            if newline and text and not text.endswith("\n"):
+            if newline and not text.endswith("\n"):
                 text += "\n"
-            if text:
-                self._buffer_hidden_log(text)
+            self._buffer_hidden_log(text)
             return
         self._append_log_text(text, newline)
 
@@ -1769,8 +2012,17 @@ class CrawlerWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def closeEvent(self, event):
-        worker = self.worker
-        if worker is not None and worker.isRunning():
+        workers = []
+        seen = set()
+        for task in self._tasks.values():
+            worker = task.get("worker")
+            if worker is not None and worker not in seen:
+                seen.add(worker)
+                workers.append(worker)
+        if self.worker is not None and self.worker not in seen:
+            workers.append(self.worker)
+        running = [worker for worker in workers if worker.isRunning()]
+        if running:
             answer = QMessageBox.question(
                 self,
                 "确认退出",
@@ -1779,8 +2031,13 @@ class CrawlerWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            worker.stop()
-            worker.wait(2500)
+            for worker in running:
+                worker.stop()
+            for worker in running:
+                try:
+                    worker.wait(2500)
+                except Exception:
+                    pass
         self.settings = self.collect_settings()
         self._persist_state()
         app = QApplication.instance()
