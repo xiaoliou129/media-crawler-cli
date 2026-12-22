@@ -7097,8 +7097,21 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertEqual(win.detail_stack.currentIndex(), 1)
                     self.assertEqual(win.search_result_list.count(), 0)
                     self.assertFalse(win.search_download_btn.isEnabled())
-                    win._populate_search_results(results)
+                    preview_requests = []
+                    with mock.patch.object(
+                        win,
+                        "_load_preview_image",
+                        side_effect=lambda url, source="": preview_requests.append(
+                            (url, source)
+                        ),
+                    ):
+                        win._populate_search_results(results)
                     app.processEvents()
+                    self.assertEqual(preview_requests, [])
+                    self.assertEqual(win.search_preview_title.text(), results[0]["title"])
+                    self.assertIn(
+                        "B站 · 视频", win.search_preview_meta.text()
+                    )
                     self.assertEqual(win.search_result_list.count(), 3)
                     self.assertEqual(win.search_count_label.text(), "已选 3 / 3")
                     self.assertTrue(win.search_download_btn.isEnabled())
@@ -7218,6 +7231,141 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertEqual(win.search_status_label.text(), "已清空搜索结果")
                 finally:
                     win.search_worker = None
+                    win.close()
+                    app.processEvents()
+
+    def test_search_inline_preview_loads_renders_caches_and_handles_errors(self):
+        gui = self.gui
+        app = self.app
+        png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8"
+            b"\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND"
+            b"\xaeB`\x82"
+        )
+        results = [
+            {
+                "source": "bilibili",
+                "kind": "video",
+                "title": "带封面视频",
+                "author": "UP",
+                "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+                "cover": "https://i0.hdslb.com/cover.jpg",
+            },
+            {
+                "source": "douyin",
+                "kind": "image",
+                "title": "图文第二",
+                "author": "抖主",
+                "url": "https://www.douyin.com/note/222",
+                "image_urls": ["https://p3.douyinpic.com/1.webp"],
+            },
+            {
+                "source": "iqiyi",
+                "kind": "video",
+                "title": "无图",
+                "url": "https://www.iqiyi.com/v_1.html",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    win.nav.setCurrentRow(1)
+                    app.processEvents()
+                    requests_seen = []
+                    with mock.patch.object(
+                        win,
+                        "_load_preview_image",
+                        side_effect=lambda url, source="": requests_seen.append(
+                            (url, source)
+                        ),
+                    ):
+                        win._populate_search_results(results)
+                        app.processEvents()
+                        self.assertEqual(
+                            requests_seen,
+                            [
+                                ("https://i0.hdslb.com/cover.jpg", "bilibili"),
+                            ],
+                        )
+                        self.assertEqual(
+                            win.search_preview_title.text(), "带封面视频"
+                        )
+                        self.assertIn("作者：UP", win.search_preview_meta.text())
+                        self.assertEqual(
+                            win.search_preview_label.text(), "正在加载预览…"
+                        )
+                        win._on_preview_image_ready(
+                            "https://i0.hdslb.com/cover.jpg", png
+                        )
+                        app.processEvents()
+                        self.assertIsNotNone(
+                            win.search_preview_label._source_pixmap
+                        )
+                        self.assertFalse(
+                            win.search_preview_label._source_pixmap.isNull()
+                        )
+                        self.assertIn(
+                            "https://i0.hdslb.com/cover.jpg", win._preview_cache
+                        )
+                        requests_seen.clear()
+                        win.search_result_list.setCurrentRow(1)
+                        app.processEvents()
+                        self.assertEqual(
+                            requests_seen,
+                            [("https://p3.douyinpic.com/1.webp", "douyin")],
+                        )
+                        self.assertEqual(
+                            win.search_preview_title.text(), "图文第二"
+                        )
+                        win._on_preview_image_failed(
+                            "https://p3.douyinpic.com/1.webp", "HTTP 403"
+                        )
+                        self.assertIn(
+                            "预览加载失败", win.search_preview_label.text()
+                        )
+                        requests_seen.clear()
+                        win.search_result_list.setCurrentRow(0)
+                        app.processEvents()
+                        self.assertEqual(requests_seen, [])
+                        self.assertIsNotNone(
+                            win.search_preview_label._source_pixmap
+                        )
+                        win.search_result_list.setCurrentRow(2)
+                        app.processEvents()
+                        self.assertIn(
+                            "没有可预览", win.search_preview_label.text()
+                        )
+                        self.assertEqual(win.search_preview_title.text(), "无图")
+                        win._on_preview_image_failed(
+                            "https://i0.hdslb.com/old-cover.jpg", "stale"
+                        )
+                        self.assertIn(
+                            "没有可预览", win.search_preview_label.text()
+                        )
+                        win.search_result_list.setCurrentRow(0)
+                        app.processEvents()
+                        self.assertIsNotNone(
+                            win.search_preview_label._source_pixmap
+                        )
+                        win._clear_search_results()
+                        app.processEvents()
+                        self.assertIsNone(
+                            win.search_preview_label._source_pixmap
+                        )
+                        self.assertEqual(win.search_preview_title.text(), "")
+                finally:
+                    for worker in list(win._preview_workers):
+                        try:
+                            if worker.isRunning():
+                                worker.wait(1000)
+                        except Exception:
+                            pass
                     win.close()
                     app.processEvents()
 

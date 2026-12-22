@@ -11,6 +11,8 @@ from codecs import getincrementaldecoder
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import requests
+
 from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
@@ -20,7 +22,7 @@ from PyQt6.QtCore import (
     Qt,
     pyqtSignal,
 )
-from PyQt6.QtGui import QTextCursor
+from PyQt6.QtGui import QPixmap, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -272,6 +274,15 @@ SEARCH_SOURCE_LABELS = {
     "iqiyi": "爱奇艺",
 }
 SEARCH_KIND_LABELS = {"video": "视频", "image": "图片"}
+SEARCH_REFERERS = {
+    "bilibili": "https://www.bilibili.com/",
+    "douyin": "https://www.douyin.com/",
+    "iqiyi": "https://www.iqiyi.com/",
+}
+DEFAULT_PREVIEW_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
 
 
 def _search_source_name(value) -> str:
@@ -549,6 +560,8 @@ QProgressBar { background: @@progressBg@@; border: none; border-radius: 7px; min
 QProgressBar::chunk { background: @@accent@@; border-radius: 7px; }
 QPlainTextEdit#logView { background: @@logBg@@; color: @@logText@@; border: 1px solid @@border@@; font-family: Consolas, 'Courier New', monospace; font-size: 12px; }
 QListWidget#videoList { background: @@inputBg@@; color: @@inputText@@; border: 1px solid @@inputBorder@@; border-radius: 8px; padding: 6px; outline: 0; }
+QFrame#previewPanel { background: @@inputBg@@; border: 1px solid @@border@@; border-radius: 10px; }
+QLabel#previewImage { background: @@card@@; color: @@muted@@; border: 1px solid @@inputBorder@@; border-radius: 8px; padding: 6px; }
 QListWidget#videoList::item { padding: 6px 4px; border-radius: 4px; }
 QListWidget#videoList::item:hover { background: @@buttonHover@@; }
 QListWidget#videoList::item:selected { background: @@progressBg@@; color: @@inputText@@; }
@@ -661,6 +674,67 @@ class CrawlWorker(QThread):
         self.taskFinished.emit(int(code if code is not None else 0), bool(stopped))
 
 
+class PreviewLabel(QLabel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._source_pixmap = None
+
+    def set_preview_pixmap(self, pixmap):
+        self._source_pixmap = pixmap
+        self._rescale()
+
+    def clear_preview(self):
+        self._source_pixmap = None
+        self.clear()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rescale()
+
+    def _rescale(self):
+        pixmap = self._source_pixmap
+        if pixmap is None or pixmap.isNull():
+            return
+        size = self.size()
+        if size.width() <= 0 or size.height() <= 0:
+            return
+        super().setPixmap(
+            pixmap.scaled(
+                size,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+
+class ImageLoader(QThread):
+    imageLoaded = pyqtSignal(str, bytes)
+    imageFailed = pyqtSignal(str, str)
+
+    def __init__(self, url, headers=None, proxy="", timeout=15):
+        super().__init__()
+        self.url = url
+        self.headers = dict(headers or {})
+        self.proxy = proxy
+        self.timeout = timeout
+
+    def run(self):
+        try:
+            kwargs = {"headers": self.headers, "timeout": self.timeout}
+            if self.proxy:
+                kwargs["proxies"] = {"http": self.proxy, "https": self.proxy}
+            response = requests.get(self.url, **kwargs)
+            status = int(getattr(response, "status_code", 200) or 200)
+            if status >= 400:
+                raise RuntimeError(f"HTTP {status}")
+            data = response.content
+            if not data:
+                raise RuntimeError("图片内容为空")
+            self.imageLoaded.emit(self.url, bytes(data))
+        except Exception as exc:
+            self.imageFailed.emit(self.url, str(exc))
+
+
 class UrlInput(QPlainTextEdit):
     submitRequested = pyqtSignal()
 
@@ -740,6 +814,9 @@ class CrawlerWindow(QMainWindow):
         self.search_worker = None
         self._search_output_chunks = []
         self._search_results = []
+        self._preview_cache = {}
+        self._preview_request_url = ""
+        self._preview_workers = []
         self._build_ui()
         self._load_state()
         self.apply_theme(self.settings.get("theme", "blue"))
@@ -995,11 +1072,42 @@ class CrawlerWindow(QMainWindow):
             "输入关键词开始搜索；抖音搜索需要在设置中填写 Cookie。", "statusLabel"
         )
         results_layout.addWidget(self.search_status_label)
+        body = QHBoxLayout()
+        body.setSpacing(12)
         self.search_result_list = QListWidget()
         self.search_result_list.setObjectName("videoList")
         self.search_result_list.itemChanged.connect(self._update_search_count)
         self.search_result_list.itemDoubleClicked.connect(self._preview_search_item)
-        results_layout.addWidget(self.search_result_list, 1)
+        self.search_result_list.currentItemChanged.connect(
+            self._on_search_current_changed
+        )
+        body.addWidget(self.search_result_list, 1)
+        preview_panel = QFrame()
+        preview_panel.setObjectName("previewPanel")
+        preview_panel.setFixedWidth(340)
+        preview_layout = QVBoxLayout(preview_panel)
+        preview_layout.setContentsMargins(12, 12, 12, 12)
+        preview_layout.setSpacing(8)
+        preview_layout.addWidget(_make_label("封面 / 图片预览", "sectionTitle"))
+        self.search_preview_label = PreviewLabel()
+        self.search_preview_label.setObjectName("previewImage")
+        self.search_preview_label.setMinimumSize(300, 230)
+        self.search_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.search_preview_label.setWordWrap(True)
+        self.search_preview_label.setText("选择左侧结果预览封面或图片")
+        preview_layout.addWidget(self.search_preview_label)
+        self.search_preview_title = _make_label("", "sectionTitle")
+        self.search_preview_title.setWordWrap(True)
+        preview_layout.addWidget(self.search_preview_title)
+        self.search_preview_meta = _make_label("", "statusLabel")
+        self.search_preview_meta.setWordWrap(True)
+        preview_layout.addWidget(self.search_preview_meta)
+        self.search_preview_open_btn = QPushButton("在浏览器打开")
+        self.search_preview_open_btn.clicked.connect(self.preview_selected_search)
+        preview_layout.addWidget(self.search_preview_open_btn)
+        preview_layout.addStretch()
+        body.addWidget(preview_panel)
+        results_layout.addLayout(body, 1)
         layout.addWidget(results_card, 1)
         self._update_search_count()
         return page
@@ -1725,6 +1833,136 @@ class CrawlerWindow(QMainWindow):
             self.search_result_list.addItem(row)
         self.search_result_list.blockSignals(False)
         self._update_search_count()
+        if self.search_result_list.count():
+            self.search_result_list.blockSignals(True)
+            self.search_result_list.setCurrentRow(0)
+            self.search_result_list.blockSignals(False)
+            current = self.search_result_list.currentItem()
+            data = current.data(Qt.ItemDataRole.UserRole) if current is not None else None
+            self._show_search_preview(data)
+        else:
+            self._clear_search_preview()
+
+    def _search_preview_url(self, data):
+        if not isinstance(data, dict):
+            return ""
+        url = str(data.get("cover") or "").strip()
+        if not url:
+            images = data.get("image_urls") or []
+            for candidate in images:
+                text = str(candidate or "").strip()
+                if text:
+                    url = text
+                    break
+        return url
+
+    def _on_search_current_changed(self, current, previous=None):
+        data = current.data(Qt.ItemDataRole.UserRole) if current is not None else None
+        self._show_search_preview(data)
+
+    def _clear_search_preview(self):
+        self._preview_request_url = ""
+        self.search_preview_label.clear_preview()
+        self.search_preview_label.setText("选择左侧结果预览封面或图片")
+        self.search_preview_title.setText("")
+        self.search_preview_meta.setText("")
+
+    def _show_search_preview(self, data):
+        if not isinstance(data, dict):
+            self._clear_search_preview()
+            return
+        source = data.get("source") or ""
+        kind = data.get("kind") or ""
+        title = str(data.get("title") or "未命名")
+        author = str(data.get("author") or "").strip()
+        duration = str(data.get("duration") or "").strip()
+        description = str(data.get("description") or "").strip()
+        self.search_preview_title.setText(title)
+        meta_parts = [
+            f"{SEARCH_SOURCE_LABELS.get(source, source)} · {SEARCH_KIND_LABELS.get(kind, kind)}"
+        ]
+        if author:
+            meta_parts.append(f"作者：{author}")
+        if duration:
+            meta_parts.append(f"时长：{duration}")
+        if description:
+            meta_parts.append(description)
+        self.search_preview_meta.setText("\n".join(meta_parts))
+        url = self._search_preview_url(data)
+        if not url:
+            self._preview_request_url = ""
+            self.search_preview_label.clear_preview()
+            self.search_preview_label.setText("该结果没有可预览的封面或图片")
+            return
+        self._preview_request_url = url
+        cached = self._preview_cache.get(url)
+        if cached is not None:
+            self._render_preview_image(url, cached)
+            return
+        self.search_preview_label.clear_preview()
+        self.search_preview_label.setText("正在加载预览…")
+        self._load_preview_image(url, source)
+
+    def _load_preview_image(self, url, source=""):
+        for pending in self._preview_workers:
+            try:
+                if pending.url == url and pending.isRunning():
+                    return
+            except Exception:
+                continue
+        settings = self.collect_settings()
+        headers = {
+            "User-Agent": settings.get("ua") or DEFAULT_PREVIEW_UA,
+            "Referer": SEARCH_REFERERS.get(source, "https://www.bilibili.com/"),
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        try:
+            timeout = min(max(float(settings.get("timeout") or 15), 3.0), 15.0)
+        except (TypeError, ValueError):
+            timeout = 15.0
+        loader = ImageLoader(
+            url,
+            headers=headers,
+            proxy=settings.get("proxy") or "",
+            timeout=timeout,
+        )
+        loader.imageLoaded.connect(self._on_preview_image_ready)
+        loader.imageFailed.connect(self._on_preview_image_failed)
+        loader.finished.connect(lambda worker=loader: self._preview_worker_done(worker))
+        self._preview_workers.append(loader)
+        loader.start()
+
+    def _preview_worker_done(self, worker):
+        if worker in self._preview_workers:
+            self._preview_workers.remove(worker)
+        try:
+            worker.deleteLater()
+        except Exception:
+            pass
+
+    def _on_preview_image_ready(self, url, data):
+        if url and data:
+            if len(self._preview_cache) >= 80:
+                self._preview_cache.pop(next(iter(self._preview_cache)), None)
+            self._preview_cache[url] = bytes(data)
+        if url != self._preview_request_url:
+            return
+        self._render_preview_image(url, data)
+
+    def _on_preview_image_failed(self, url, message):
+        if url != self._preview_request_url:
+            return
+        self.search_preview_label.clear_preview()
+        self.search_preview_label.setText(f"预览加载失败：{message}")
+
+    def _render_preview_image(self, url, data):
+        pixmap = QPixmap()
+        if not data or not pixmap.loadFromData(bytes(data)):
+            self.search_preview_label.clear_preview()
+            self.search_preview_label.setText("无法解码该图片")
+            return
+        self.search_preview_label.setText("")
+        self.search_preview_label.set_preview_pixmap(pixmap)
 
     def _selected_search_results(self):
         selected = []
@@ -1746,6 +1984,7 @@ class CrawlerWindow(QMainWindow):
         self.search_select_all_btn.setEnabled(total > 0)
         self.search_select_none_btn.setEnabled(total > 0)
         self.search_preview_btn.setEnabled(selected > 0)
+        self.search_preview_open_btn.setEnabled(selected > 0)
         self.search_download_btn.setEnabled(selected > 0)
         self.search_clear_btn.setEnabled(total > 0)
 
@@ -1803,6 +2042,7 @@ class CrawlerWindow(QMainWindow):
         self.search_result_list.clear()
         self.search_result_list.blockSignals(False)
         self._update_search_count()
+        self._clear_search_preview()
         self.search_status_label.setText("已清空搜索结果")
 
     def _start_search_download(self):
@@ -2446,6 +2686,15 @@ class CrawlerWindow(QMainWindow):
                     worker.wait(2500)
                 except Exception:
                     pass
+        for loader in list(self._preview_workers):
+            try:
+                if loader.isRunning():
+                    loader.requestInterruption()
+                    if not loader.wait(1200):
+                        loader.terminate()
+                        loader.wait(500)
+            except Exception:
+                pass
         self.settings = self.collect_settings()
         self._persist_state()
         app = QApplication.instance()
