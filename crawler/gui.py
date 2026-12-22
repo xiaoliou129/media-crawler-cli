@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import threading
+import webbrowser
 from codecs import getincrementaldecoder
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -263,6 +264,49 @@ def output_indicates_failure(text: str) -> bool:
         if int(match.group(1)) < int(match.group(2)):
             return True
     return False
+
+
+SEARCH_SOURCE_LABELS = {
+    "bilibili": "B站",
+    "douyin": "抖音",
+    "iqiyi": "爱奇艺",
+}
+SEARCH_KIND_LABELS = {"video": "视频", "image": "图片"}
+
+
+def _search_source_name(value) -> str:
+    if value == "all":
+        return "全部来源"
+    return SEARCH_SOURCE_LABELS.get(value, str(value or ""))
+
+
+def _search_kind_name(value) -> str:
+    if value == "all":
+        return "全部类型"
+    return SEARCH_KIND_LABELS.get(value, str(value or ""))
+
+
+def parse_search_output(text: str):
+    results = []
+    summary = {}
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    for line in normalized.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("[搜索结果] "):
+            try:
+                item = json.loads(stripped[len("[搜索结果] "):])
+            except Exception:
+                continue
+            if isinstance(item, dict):
+                results.append(item)
+        elif stripped.startswith("[搜索摘要] "):
+            try:
+                parsed = json.loads(stripped[len("[搜索摘要] "):])
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                summary = parsed
+    return results, summary
 
 
 def _version_key(name: str):
@@ -693,6 +737,9 @@ class CrawlerWindow(QMainWindow):
         self._log_visible = True
         self._hidden_log_chunks = []
         self._hidden_log_size = 0
+        self.search_worker = None
+        self._search_output_chunks = []
+        self._search_results = []
         self._build_ui()
         self._load_state()
         self.apply_theme(self.settings.get("theme", "blue"))
@@ -715,12 +762,12 @@ class CrawlerWindow(QMainWindow):
         side_layout.setContentsMargins(18, 24, 18, 18)
         side_layout.setSpacing(4)
         side_layout.addWidget(_make_label("CrawlerTool", "brand"))
-        side_layout.addWidget(_make_label("下载 · 分析 · 管理", "brandSub"))
+        side_layout.addWidget(_make_label("下载 · 搜索 · 管理", "brandSub"))
         side_layout.addSpacing(22)
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
         self.nav.setFrameShape(QFrame.Shape.NoFrame)
-        for text in ("爬取", "设置"):
+        for text in ("爬取", "搜索", "设置"):
             self.nav.addItem(text)
         self.nav.currentRowChanged.connect(self._on_nav_changed)
         side_layout.addWidget(self.nav)
@@ -759,6 +806,7 @@ class CrawlerWindow(QMainWindow):
         right.addWidget(self.title_bar)
         self.detail_stack = QStackedWidget()
         self.detail_stack.addWidget(self._build_crawl_page())
+        self.detail_stack.addWidget(self._build_search_page())
         self.detail_stack.addWidget(self._build_settings_page())
         right.addWidget(self.detail_stack)
 
@@ -866,6 +914,94 @@ class CrawlerWindow(QMainWindow):
         self.log_view.setReadOnly(True)
         self.log_view.setPlaceholderText("下载与分析日志会显示在这里")
         layout.addWidget(self.log_view, 1)
+        return page
+
+    def _build_search_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        layout.addWidget(_make_label("搜索", "pageTitle"))
+        layout.addWidget(
+            _make_label(
+                "通过 B 站、抖音、爱奇艺搜索视频与图片，可勾选结果直接下载或在线预览。",
+                "hint",
+            )
+        )
+
+        card = QFrame()
+        card.setObjectName("card")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(18, 18, 18, 18)
+        card_layout.setSpacing(12)
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("输入关键词，按回车或点击搜索")
+        self.search_input.returnPressed.connect(self._start_search)
+        self.search_source_combo = _make_combo(
+            [
+                ("全部来源", "all"),
+                ("B 站", "bilibili"),
+                ("抖音", "douyin"),
+                ("爱奇艺", "iqiyi"),
+            ],
+            "all",
+        )
+        self.search_kind_combo = _make_combo(
+            [("全部类型", "all"), ("视频", "video"), ("图片", "image")],
+            "all",
+        )
+        self.search_btn = QPushButton("搜索")
+        self.search_btn.setObjectName("primaryBtn")
+        self.search_btn.setMinimumWidth(100)
+        self.search_btn.clicked.connect(self._start_search)
+        controls.addWidget(self.search_input, 1)
+        controls.addWidget(self.search_source_combo)
+        controls.addWidget(self.search_kind_combo)
+        controls.addWidget(self.search_btn)
+        card_layout.addLayout(controls)
+        layout.addWidget(card)
+
+        results_card = QFrame()
+        results_card.setObjectName("card")
+        results_layout = QVBoxLayout(results_card)
+        results_layout.setContentsMargins(18, 14, 18, 16)
+        results_layout.setSpacing(10)
+        header = QHBoxLayout()
+        header.addWidget(_make_label("搜索结果", "sectionTitle"))
+        self.search_count_label = _make_label("", "statusLabel")
+        header.addSpacing(10)
+        header.addWidget(self.search_count_label)
+        header.addStretch()
+        self.search_select_all_btn = QPushButton("全选")
+        self.search_select_all_btn.clicked.connect(self.select_all_search)
+        self.search_select_none_btn = QPushButton("取消全选")
+        self.search_select_none_btn.clicked.connect(self.select_no_search)
+        self.search_preview_btn = QPushButton("在线预览")
+        self.search_preview_btn.clicked.connect(self.preview_selected_search)
+        self.search_download_btn = QPushButton("下载所选")
+        self.search_download_btn.setObjectName("primaryBtn")
+        self.search_download_btn.clicked.connect(self._start_search_download)
+        self.search_clear_btn = QPushButton("清空结果")
+        self.search_clear_btn.clicked.connect(self._clear_search_results)
+        header.addWidget(self.search_select_all_btn)
+        header.addWidget(self.search_select_none_btn)
+        header.addWidget(self.search_preview_btn)
+        header.addWidget(self.search_download_btn)
+        header.addWidget(self.search_clear_btn)
+        results_layout.addLayout(header)
+        self.search_status_label = _make_label(
+            "输入关键词开始搜索；抖音搜索需要在设置中填写 Cookie。", "statusLabel"
+        )
+        results_layout.addWidget(self.search_status_label)
+        self.search_result_list = QListWidget()
+        self.search_result_list.setObjectName("videoList")
+        self.search_result_list.itemChanged.connect(self._update_search_count)
+        self.search_result_list.itemDoubleClicked.connect(self._preview_search_item)
+        results_layout.addWidget(self.search_result_list, 1)
+        layout.addWidget(results_card, 1)
+        self._update_search_count()
         return page
 
     def _card(self, title: str):
@@ -1434,6 +1570,276 @@ class CrawlerWindow(QMainWindow):
                 collection=collection,
                 force_dry_run=force_dry_run,
             ),
+        )
+
+    def build_search_cli_args(
+        self,
+        keyword,
+        source="all",
+        kind="all",
+        page=1,
+        limit=20,
+    ):
+        settings = self.collect_settings()
+        args = []
+        if settings["debug"]:
+            args.append("--debug")
+        args.extend(
+            [
+                "search",
+                str(keyword),
+                "--source",
+                str(source or "all"),
+                "--kind",
+                str(kind or "all"),
+                "--page",
+                str(max(1, int(page or 1))),
+                "--limit",
+                str(max(1, int(limit or 20))),
+                "--json",
+            ]
+        )
+        if settings["timeout"] != DEFAULT_SETTINGS["timeout"]:
+            args.extend(["--timeout", str(settings["timeout"])])
+        if settings["retries"] != DEFAULT_SETTINGS["retries"]:
+            args.extend(["--retries", str(settings["retries"])])
+        if settings["cookie"]:
+            args.extend(["--cookie", settings["cookie"]])
+        if settings["cookie_file"]:
+            args.extend(["--cookies-file", settings["cookie_file"]])
+        if settings["cookies_from_browser"]:
+            args.extend(
+                ["--cookies-from-browser", settings["cookies_from_browser"]]
+            )
+        if settings["proxy"]:
+            args.extend(["--proxy", settings["proxy"]])
+        if settings["ua"]:
+            args.extend(["--ua", settings["ua"]])
+        if settings["stealth"] != "auto":
+            args.extend(["--stealth", settings["stealth"]])
+        if settings["fingerprint"] != "auto":
+            args.extend(["--fingerprint", settings["fingerprint"]])
+        if settings["stealth_js"]:
+            args.append("--stealth-js")
+        if settings["browser_visible"]:
+            args.append("--browser-visible")
+        for line in settings["headers"].splitlines():
+            header = line.strip()
+            if header:
+                args.extend(["-H", header])
+        return args
+
+    def _search_running(self):
+        worker = self.search_worker
+        return worker is not None and worker.isRunning()
+
+    def _start_search(self):
+        keyword = self.search_input.text().strip()
+        if not keyword:
+            self.search_status_label.setText("请输入搜索关键词")
+            self.search_input.setFocus()
+            return
+        if self._search_running():
+            return
+        self.settings = self.collect_settings()
+        source = self.search_source_combo.currentData() or "all"
+        kind = self.search_kind_combo.currentData() or "all"
+        cli_args = self.build_search_cli_args(keyword, source, kind)
+        self._search_output_chunks = []
+        self.search_btn.setEnabled(False)
+        self.search_btn.setText("搜索中…")
+        self.search_status_label.setText(
+            f"正在搜索「{keyword}」（{_search_source_name(source)} / {_search_kind_name(kind)}）…"
+        )
+        worker = CrawlWorker(worker_command(DEFAULT_TOOL, cli_args), cwd=HERE)
+        worker.outputText.connect(self._on_search_output)
+        worker.taskFinished.connect(self._on_search_finished)
+        self.search_worker = worker
+        worker.start()
+
+    def _on_search_output(self, text: str):
+        if text:
+            self._search_output_chunks.append(str(text))
+
+    def _on_search_finished(self, code: int, stopped: bool):
+        worker = self.search_worker
+        self.search_worker = None
+        chunks = "".join(self._search_output_chunks)
+        self._search_output_chunks = []
+        self.search_btn.setEnabled(True)
+        self.search_btn.setText("搜索")
+        if worker is not None:
+            worker.deleteLater()
+        if stopped:
+            self.search_status_label.setText("搜索已停止")
+            return
+        results, summary = parse_search_output(chunks)
+        errors = summary.get("errors") or []
+        error_text = "；".join(
+            f"{error.get('label') or SEARCH_SOURCE_LABELS.get(error.get('source'), error.get('source') or '')}: {error.get('message') or ''}"
+            for error in errors
+            if isinstance(error, dict)
+        )
+        if code != 0 and not results:
+            self._populate_search_results([])
+            if error_text:
+                self.search_status_label.setText(f"搜索失败：{error_text}")
+            else:
+                self.search_status_label.setText(f"搜索失败（退出码 {code}）")
+            return
+        self._populate_search_results(results)
+        if not results:
+            if error_text:
+                self.search_status_label.setText(f"搜索失败：{error_text}")
+            else:
+                self.search_status_label.setText("未找到相关结果")
+        elif errors:
+            self.search_status_label.setText(
+                f"找到 {len(results)} 条结果；部分来源失败：{error_text}"
+            )
+        else:
+            self.search_status_label.setText(f"找到 {len(results)} 条结果")
+
+    def _populate_search_results(self, results):
+        self._search_results = [dict(item) for item in (results or []) if isinstance(item, dict)]
+        self.search_result_list.blockSignals(True)
+        self.search_result_list.clear()
+        for position, item in enumerate(self._search_results, 1):
+            source = item.get("source") or ""
+            kind = item.get("kind") or ""
+            source_label = SEARCH_SOURCE_LABELS.get(source, source)
+            kind_label = SEARCH_KIND_LABELS.get(kind, kind)
+            title = str(item.get("title") or item.get("url") or "未命名")
+            author = str(item.get("author") or "").strip()
+            duration = str(item.get("duration") or "").strip()
+            line = f"{position:03d}. [{source_label}/{kind_label}] {title}"
+            if author:
+                line += f" — {author}"
+            if duration:
+                line += f" ({duration})"
+            row = QListWidgetItem(line)
+            row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            row.setCheckState(Qt.CheckState.Checked)
+            row.setData(Qt.ItemDataRole.UserRole, dict(item))
+            row.setToolTip(str(item.get("url") or item.get("cover") or ""))
+            self.search_result_list.addItem(row)
+        self.search_result_list.blockSignals(False)
+        self._update_search_count()
+
+    def _selected_search_results(self):
+        selected = []
+        for index in range(self.search_result_list.count()):
+            item = self.search_result_list.item(index)
+            if item.checkState() != Qt.CheckState.Checked:
+                continue
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, dict):
+                selected.append(data)
+        return selected
+
+    def _update_search_count(self, *_args):
+        total = self.search_result_list.count()
+        selected = len(self._selected_search_results())
+        self.search_count_label.setText(
+            f"已选 {selected} / {total}" if total else ""
+        )
+        self.search_select_all_btn.setEnabled(total > 0)
+        self.search_select_none_btn.setEnabled(total > 0)
+        self.search_preview_btn.setEnabled(selected > 0)
+        self.search_download_btn.setEnabled(selected > 0)
+        self.search_clear_btn.setEnabled(total > 0)
+
+    def select_all_search(self):
+        self.search_result_list.blockSignals(True)
+        for index in range(self.search_result_list.count()):
+            self.search_result_list.item(index).setCheckState(Qt.CheckState.Checked)
+        self.search_result_list.blockSignals(False)
+        self._update_search_count()
+
+    def select_no_search(self):
+        self.search_result_list.blockSignals(True)
+        for index in range(self.search_result_list.count()):
+            self.search_result_list.item(index).setCheckState(Qt.CheckState.Unchecked)
+        self.search_result_list.blockSignals(False)
+        self._update_search_count()
+
+    def _preview_search_item(self, item):
+        data = item.data(Qt.ItemDataRole.UserRole) if isinstance(item, QListWidgetItem) else item
+        if not isinstance(data, dict):
+            return ""
+        url = str(data.get("url") or data.get("cover") or "").strip()
+        if not url:
+            images = data.get("image_urls") or []
+            if images:
+                url = str(images[0] or "").strip()
+        if not url:
+            self.search_status_label.setText("该结果没有可预览的链接")
+            return ""
+        try:
+            webbrowser.open(url)
+        except Exception as exc:
+            self.search_status_label.setText(f"无法打开预览: {exc}")
+            return ""
+        title = str(data.get("title") or url)
+        self.search_status_label.setText(f"正在浏览器中预览：{title}")
+        return url
+
+    def preview_selected_search(self):
+        selected = self._selected_search_results()
+        if not selected:
+            self.search_status_label.setText("请先勾选要预览的结果")
+            return ""
+        current = self.search_result_list.currentItem()
+        target = selected[0]
+        if current is not None and current.checkState() == Qt.CheckState.Checked:
+            data = current.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, dict):
+                target = data
+        return self._preview_search_item(target)
+
+    def _clear_search_results(self):
+        self._search_results = []
+        self.search_result_list.blockSignals(True)
+        self.search_result_list.clear()
+        self.search_result_list.blockSignals(False)
+        self._update_search_count()
+        self.search_status_label.setText("已清空搜索结果")
+
+    def _start_search_download(self):
+        selected = self._selected_search_results()
+        if not selected:
+            self.search_status_label.setText("请先勾选要下载的结果")
+            return
+        entries = []
+        seen = set()
+        for item in selected:
+            urls = []
+            if (
+                item.get("source") == "bilibili"
+                and item.get("kind") == "image"
+                and item.get("image_urls")
+            ):
+                urls = [str(url) for url in item.get("image_urls") or [] if str(url or "").strip()]
+            else:
+                url = str(item.get("url") or "").strip()
+                if url:
+                    urls = [url]
+            for url in urls:
+                if url and url not in seen:
+                    seen.add(url)
+                    entries.append(url)
+        if not entries:
+            self.search_status_label.setText("所选结果没有可下载的链接")
+            return
+        self.settings = self.collect_settings()
+        cli_args = self.build_cli_args(entries, force_dry_run=False)
+        self._launch_worker(
+            cli_args,
+            mode="download",
+            status=f"正在下载所选搜索结果（{len(selected)} 项）…",
+        )
+        self.search_status_label.setText(
+            f"已开始下载 {len(selected)} 项结果，可在「爬取」页查看进度与日志"
         )
 
     def _list_running(self):
@@ -2021,6 +2427,8 @@ class CrawlerWindow(QMainWindow):
                 workers.append(worker)
         if self.worker is not None and self.worker not in seen:
             workers.append(self.worker)
+        if self.search_worker is not None and self.search_worker not in seen:
+            workers.append(self.search_worker)
         running = [worker for worker in workers if worker.isRunning()]
         if running:
             answer = QMessageBox.question(

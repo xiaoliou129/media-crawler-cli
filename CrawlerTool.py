@@ -63,6 +63,7 @@ from crawler.douyin import *  # noqa: E402,F401,F403
 from crawler.web import *  # noqa: E402,F401,F403
 from crawler import wasm  # noqa: E402,F401
 from crawler.cli import *  # noqa: E402,F401,F403
+from crawler.search import *  # noqa: E402,F401,F403
 
 
 if __name__ == "__main__":

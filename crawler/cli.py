@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from dataclasses import replace
@@ -39,6 +40,7 @@ from .iqiyi import is_iqiyi_url
 from . import bilibili
 from . import recipes as recipes_mod
 from . import scanner as scanner_mod
+from . import search as search_mod
 from .media import (
     cmd_music,
     cmd_video,
@@ -80,6 +82,7 @@ __all__ = [
     "cmd_deps",
     "cmd_scan",
     "cmd_auto",
+    "cmd_search",
     "cmd_wasm_inspect",
     "cmd_wasm_run",
     "cmd_wasm_discover",
@@ -884,6 +887,61 @@ def cmd_wasm_discover(args: argparse.Namespace) -> None:
         _wasm_close(session)
 
 
+def cmd_search(args: argparse.Namespace) -> int:
+    keyword = " ".join(getattr(args, "keyword", []) or []).strip()
+    if not keyword:
+        log("[搜索] 请输入搜索关键词")
+        return 1
+    opts = DownloadOptions.from_args(args)
+    try:
+        outcome = search_mod.search_all(
+            keyword,
+            sources=getattr(args, "source", "all"),
+            kind=getattr(args, "kind", "all"),
+            page=getattr(args, "page", 1),
+            limit=getattr(args, "limit", 20),
+            opts=opts,
+        )
+    except Exception as exc:
+        log(f"[搜索] 失败: {exc}")
+        return 1
+    results = outcome.get("results") or []
+    errors = outcome.get("errors") or []
+    if getattr(args, "json", False):
+        summary = {
+            "keyword": keyword,
+            "count": len(results),
+            "errors": errors,
+            "results": results,
+        }
+        print(
+            "[搜索摘要] " + json.dumps(summary, ensure_ascii=False),
+            flush=True,
+        )
+        for item in results:
+            print(
+                "[搜索结果] " + json.dumps(item, ensure_ascii=False),
+                flush=True,
+            )
+        return 1 if errors and not results else 0
+    log(f"[搜索] 关键词: {keyword}")
+    labels = outcome.get("label") or {}
+    kind_labels = {"video": "视频", "image": "图片"}
+    for index, item in enumerate(results, 1):
+        source = labels.get(item.get("source"), item.get("source") or "")
+        kind = kind_labels.get(item.get("kind"), item.get("kind") or "")
+        author = f" - {item['author']}" if item.get("author") else ""
+        duration = f" ({item['duration']})" if item.get("duration") else ""
+        log(f"{index:03d}. [{source}·{kind}] {item.get('title', '')}{author}{duration}")
+        if item.get("url"):
+            log(f"     {item['url']}")
+    for error in errors:
+        label = error.get("label") or error.get("source") or ""
+        log(f"[搜索] {label}失败: {error.get('message', '')}")
+    log(f"[搜索] 共 {len(results)} 条结果")
+    return 1 if errors and not results else 0
+
+
 # ============================ 命令行解析 ============================
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
@@ -1027,6 +1085,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--videos-only", action="store_true", help="网页中只处理视频/音频")
     p_auto.add_argument("--dry-run", action="store_true", help="只分析类型, 不下载")
     p_auto.set_defaults(func=cmd_auto)
+
+    # search
+    p_search = sub.add_parser(
+        "search", parents=[common], help="搜索 B 站 / 抖音 / 爱奇艺的视频与图片"
+    )
+    p_search.add_argument("keyword", nargs="+", help="搜索关键词")
+    p_search.add_argument(
+        "--source",
+        choices=["all", "bilibili", "douyin", "iqiyi"],
+        default="all",
+        help="搜索来源 (默认 all 全部)",
+    )
+    p_search.add_argument(
+        "--kind",
+        choices=["all", "video", "image"],
+        default="all",
+        help="结果类型 (默认 all 全部)",
+    )
+    p_search.add_argument("--page", type=int, default=1, help="结果页码 (默认 1)")
+    p_search.add_argument("--limit", type=int, default=20, help="最多结果数 (默认 20)")
+    p_search.add_argument("--cookies-from-browser", help="从浏览器读取 Cookie, 如 chrome / edge / firefox")
+    p_search.add_argument(
+        "--cookies-file", dest="cookie_file",
+        help="Cookie 文件: Netscape cookies.txt 或浏览器扩展导出的 JSON (自动转换)",
+    )
+    p_search.add_argument("--json", action="store_true", help="输出可解析的 JSON 标记行")
+    p_search.set_defaults(func=cmd_search)
 
     # scan
     p_scan = sub.add_parser(
@@ -1213,7 +1298,7 @@ def main() -> None:
     wait = "--wait" in argv
     argv = [a for a in argv if a != "--wait"]
     # 直接传网址时自动走 auto 子命令
-    commands = {"auto", "scan", "file", "images", "video", "music", "wasm", "config", "deps"}
+    commands = {"auto", "search", "scan", "file", "images", "video", "music", "wasm", "config", "deps"}
     if argv and argv[0].lower() not in commands and not argv[0].startswith("-"):
         if argv[0].lower().startswith(("http://", "https://")):
             argv = ["auto", *argv]

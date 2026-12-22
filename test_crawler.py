@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -39,6 +40,7 @@ import crawler.media as media_mod  # noqa: E402
 import crawler.native as native_mod  # noqa: E402
 import crawler.recipes as recipes_mod  # noqa: E402
 import crawler.scanner as scanner_mod  # noqa: E402
+import crawler.search as search_mod  # noqa: E402
 import crawler.stealth as stealth_mod  # noqa: E402
 import crawler.wasm as wasm_mod  # noqa: E402
 import crawler.web as web_mod  # noqa: E402
@@ -6110,6 +6112,333 @@ class TestWasm(unittest.TestCase):
         self.assertIn("https://cdn.example.com/x.wasm", logs.text)
 
 
+class TestSearch(unittest.TestCase):
+    class _Resp:
+        def __init__(self, payload, status=200):
+            self._payload = payload
+            self.status_code = status
+
+        def json(self):
+            return self._payload
+
+    class _Session:
+        def __init__(self, payload=None, status=200):
+            self.payload = payload if payload is not None else {}
+            self.status = status
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return TestSearch._Resp(self.payload, self.status)
+
+    def test_bilibili_search_parses_video_and_article(self):
+        def fake_get_json(url, session, timeout, stealth, **kwargs):
+            if kwargs["params"]["search_type"] == "video":
+                return {
+                    "result": [
+                        {
+                            "bvid": "BV1xx411c7mD",
+                            "title": "<em class=\"keyword\">测试</em>视频",
+                            "author": "UP主",
+                            "pic": "//i0.hdslb.com/cover.jpg",
+                            "duration": "03:20",
+                            "description": "简介",
+                            "play": 1234,
+                        }
+                    ]
+                }
+            return {
+                "result": [
+                    {
+                        "id": 12345,
+                        "title": "图文&amp;相册",
+                        "author": "作者",
+                        "desc": "描述",
+                        "image_urls": ["//i0.hdslb.com/1.jpg", "http://i0.hdslb.com/2.jpg"],
+                        "view": 99,
+                    }
+                ]
+            }
+
+        session = self._Session()
+        opts = core_mod.DownloadOptions(stealth="off")
+        with mock.patch.object(search_mod.bili_mod, "_get_json", side_effect=fake_get_json):
+            out = search_mod.search_bilibili("测试", opts=opts, session=session)
+        self.assertEqual(len(out), 2)
+        video, article = out
+        self.assertEqual(video["source"], "bilibili")
+        self.assertEqual(video["kind"], "video")
+        self.assertEqual(video["title"], "测试视频")
+        self.assertEqual(video["url"], "https://www.bilibili.com/video/BV1xx411c7mD")
+        self.assertEqual(video["cover"], "https://i0.hdslb.com/cover.jpg")
+        self.assertEqual(video["play_count"], 1234)
+        self.assertEqual(article["kind"], "image")
+        self.assertEqual(article["title"], "图文&相册")
+        self.assertEqual(article["url"], "https://www.bilibili.com/read/cv12345")
+        self.assertEqual(
+            article["image_urls"],
+            ["https://i0.hdslb.com/1.jpg", "https://i0.hdslb.com/2.jpg"],
+        )
+        self.assertTrue(any("bilibili.com" in call[0] for call in session.calls))
+
+    def test_bilibili_search_kind_filter(self):
+        calls = []
+
+        def fake_get_json(url, session, timeout, stealth, **kwargs):
+            calls.append(kwargs["params"]["search_type"])
+            return {"result": []}
+
+        with mock.patch.object(search_mod.bili_mod, "_get_json", side_effect=fake_get_json):
+            out = search_mod.search_bilibili(
+                "图", kind="image", opts=core_mod.DownloadOptions(stealth="off"),
+                session=self._Session(),
+            )
+        self.assertEqual(out, [])
+        self.assertEqual(calls, ["article"])
+
+    def test_iqiyi_search_parses_templates_and_filters_kind(self):
+        payload = {
+            "data": {
+                "templates": [
+                    {
+                        "template": 112,
+                        "intentAlbumInfos": [
+                            {
+                                "title": "剧集一",
+                                "img": "//pic.iqiyipic.com/a.jpg",
+                                "pageUrl": "http://www.iqiyi.com/a_1.html",
+                                "subscriptContent": "更新至 10 集",
+                                "qipuId": 111,
+                                "uploader": "平台",
+                            },
+                            {
+                                "title": "无链接作品",
+                                "img": "//pic.iqiyipic.com/b.jpg",
+                            },
+                        ],
+                    },
+                    {
+                        "template": 108,
+                        "albumInfo": {
+                            "title": "短片二",
+                            "img": "https://pic.iqiyipic.com/c.avif",
+                            "pageUrl": "https://www.iqiyi.com/v_2.html",
+                            "duration": "15000",
+                            "brief": "简介",
+                            "qipuId": 222,
+                        },
+                    },
+                    {
+                        "template": 108,
+                        "albumInfos": [
+                            {
+                                "title": "剧集一",
+                                "img": "//pic.iqiyipic.com/a.jpg",
+                                "pageUrl": "https://www.iqiyi.com/a_1.html",
+                                "qipuId": 111,
+                            }
+                        ],
+                    },
+                    {"template": 108, "docs": [{"title": "非法链接", "pageUrl": "javascript:alert(1)"}]},
+                ]
+            }
+        }
+        session = self._Session(payload)
+        opts = core_mod.DownloadOptions(stealth="off")
+        out = search_mod.search_iqiyi("剧", opts=opts, session=session)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["source"], "iqiyi")
+        self.assertEqual(out[0]["kind"], "video")
+        self.assertEqual(out[0]["title"], "剧集一")
+        self.assertEqual(out[0]["url"], "https://www.iqiyi.com/a_1.html")
+        self.assertEqual(out[0]["cover"], "https://pic.iqiyipic.com/a.jpg")
+        self.assertEqual(out[1]["url"], "https://www.iqiyi.com/v_2.html")
+        self.assertEqual(out[1]["duration"], "00:15")
+        self.assertEqual(search_mod.search_iqiyi("图", kind="image", session=session), [])
+
+    def test_douyin_search_requires_cookie_and_handles_2483(self):
+        opts = core_mod.DownloadOptions(stealth="off")
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_douyin("猫", opts=opts, session=self._Session())
+        self.assertIn("Cookie", str(caught.exception))
+        opts.cookie = "sessionid=abc"
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_douyin(
+                "猫", opts=opts,
+                session=self._Session({"status_code": 2483, "status_msg": "请先登录，再继续搜索吧"}),
+            )
+        self.assertIn("登录", str(caught.exception))
+
+    def test_douyin_search_parses_video_and_image(self):
+        payload = {
+            "status_code": 0,
+            "data": [
+                {
+                    "type": 1,
+                    "aweme_info": {
+                        "aweme_id": "111",
+                        "desc": "视频标题",
+                        "author": {"nickname": "作者甲"},
+                        "video": {
+                            "duration": 15000,
+                            "cover": {"url_list": ["https://p3.douyinpic.com/cover.jpg"]},
+                        },
+                        "statistics": {"digg_count": 88, "play_count": 1000},
+                    },
+                },
+                {
+                    "type": 2,
+                    "aweme_info": {
+                        "aweme_id": "222",
+                        "desc": "图文标题",
+                        "author": {"nickname": "作者乙"},
+                        "images": [
+                            {"url_list": ["https://p3.douyinpic.com/1.webp"]},
+                            {"url_list": ["https://p3.douyinpic.com/2.webp"]},
+                        ],
+                    },
+                },
+            ],
+        }
+        opts = core_mod.DownloadOptions(stealth="off", cookie="sessionid=abc")
+        out = search_mod.search_douyin("测试", opts=opts, session=self._Session(payload))
+        self.assertEqual(len(out), 2)
+        video, image = out
+        self.assertEqual(video["kind"], "video")
+        self.assertEqual(video["url"], "https://www.douyin.com/video/111")
+        self.assertEqual(video["cover"], "https://p3.douyinpic.com/cover.jpg")
+        self.assertEqual(video["author"], "作者甲")
+        self.assertEqual(video["duration"], "00:15")
+        self.assertEqual(image["kind"], "image")
+        self.assertEqual(image["url"], "https://www.douyin.com/note/222")
+        self.assertEqual(
+            image["image_urls"],
+            ["https://p3.douyinpic.com/1.webp", "https://p3.douyinpic.com/2.webp"],
+        )
+        video_only = search_mod.search_douyin(
+            "视频", kind="video", opts=opts, session=self._Session(payload)
+        )
+        self.assertEqual([item["aweme_id"] for item in video_only], ["111"])
+        image_only = search_mod.search_douyin(
+            "图片", kind="image", opts=opts, session=self._Session(payload)
+        )
+        self.assertEqual([item["aweme_id"] for item in image_only], ["222"])
+
+    def test_douyin_search_reads_cookie_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cookies.json"
+            path.write_text(
+                json.dumps(
+                    [
+                        {"name": "sessionid", "value": "fileval", "domain": ".douyin.com"},
+                        {"name": "other", "value": "x", "domain": ".example.com"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            opts = core_mod.DownloadOptions(stealth="off", cookie_file=str(path))
+            session = self._Session({"status_code": 0, "data": []})
+            search_mod.search_douyin("测试", opts=opts, session=session)
+        headers = session.calls[0][1]["headers"]
+        self.assertIn("sessionid=fileval", headers["Cookie"])
+        self.assertNotIn("other=", headers["Cookie"])
+
+    def test_search_all_partial_failure_and_invalid_source(self):
+        video = {"source": "bilibili", "kind": "video", "title": "B", "url": "https://b/1"}
+        movie = {"source": "iqiyi", "kind": "video", "title": "I", "url": "https://i/1"}
+        opts = core_mod.DownloadOptions(stealth="off")
+        with mock.patch.object(search_mod, "search_bilibili", return_value=[video]), \
+                mock.patch.object(search_mod, "search_douyin", side_effect=search_mod.SearchError("需要 Cookie")), \
+                mock.patch.object(search_mod, "search_iqiyi", return_value=[movie]):
+            outcome = search_mod.search_all("测试", sources="all", kind="all", opts=opts)
+        self.assertEqual([item["source"] for item in outcome["results"]], ["bilibili", "iqiyi"])
+        self.assertEqual(len(outcome["errors"]), 1)
+        self.assertEqual(outcome["errors"][0]["source"], "douyin")
+        self.assertIn("Cookie", outcome["errors"][0]["message"])
+        with self.assertRaises(search_mod.SearchError):
+            search_mod.search_all("测试", sources="unknown", opts=opts)
+        with self.assertRaises(search_mod.SearchError):
+            search_mod.search_all(" ", opts=opts)
+
+    def test_cli_search_json_and_main_route(self):
+        parser = cli_mod.build_parser()
+        args = parser.parse_args(
+            [
+                "search", "测试", "关键词", "--source", "bilibili",
+                "--kind", "video", "--page", "2", "--limit", "5", "--json",
+            ]
+        )
+        self.assertEqual(args.keyword, ["测试", "关键词"])
+        self.assertEqual(args.source, "bilibili")
+        self.assertEqual(args.kind, "video")
+        self.assertEqual(args.page, 2)
+        self.assertEqual(args.limit, 5)
+        self.assertTrue(args.json)
+        outcome = {
+            "keyword": "测试 关键词",
+            "results": [
+                {
+                    "source": "bilibili",
+                    "kind": "video",
+                    "title": "视频一",
+                    "author": "UP",
+                    "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+                }
+            ],
+            "errors": [],
+            "label": search_mod._SOURCE_LABELS,
+        }
+        out = io.StringIO()
+        logs = []
+        with mock.patch.object(search_mod, "search_all", return_value=outcome), \
+                mock.patch.object(core_mod, "log", logs.append):
+            with mock.patch("sys.stdout", out):
+                rc = cli_mod.cmd_search(args)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("[搜索摘要] ", text)
+        self.assertIn("[搜索结果] ", text)
+        self.assertIn("视频一", text)
+        summary_line = [line for line in text.splitlines() if line.startswith("[搜索摘要] ")][0]
+        summary = json.loads(summary_line[len("[搜索摘要] "):])
+        self.assertEqual(summary["count"], 1)
+        out2 = io.StringIO()
+        args_plain = parser.parse_args(["search", "测试"])
+        with mock.patch.object(search_mod, "search_all", return_value=outcome), \
+                mock.patch.object(core_mod, "log", logs.append):
+            rc2 = cli_mod.cmd_search(args_plain)
+        self.assertEqual(rc2, 0)
+        self.assertTrue(any("视频一" in line for line in logs))
+        self.assertTrue(
+            any("https://www.bilibili.com/video/BV1xx411c7mD" in line for line in logs),
+            logs,
+        )
+        out3 = io.StringIO()
+        with mock.patch.object(sys, "argv", ["CrawlerTool.py", "search", "测试", "--json"]), \
+                mock.patch.object(search_mod, "search_all", return_value=outcome) as all_mock:
+            with mock.patch("sys.stdout", out3):
+                rc3 = cli_mod.main()
+        self.assertEqual(rc3, 0)
+        self.assertEqual(all_mock.call_args[0][0], "测试")
+
+    def test_cli_search_returns_failure_when_all_sources_fail(self):
+        args = cli_mod.build_parser().parse_args(["search", "测试", "--json"])
+        outcome = {
+            "keyword": "测试",
+            "results": [],
+            "errors": [{"source": "douyin", "label": "抖音", "message": "需要登录 Cookie"}],
+            "label": search_mod._SOURCE_LABELS,
+        }
+        logs = []
+        out = io.StringIO()
+        with mock.patch.object(search_mod, "search_all", return_value=outcome), \
+                mock.patch.object(core_mod, "log", logs.append):
+            with mock.patch("sys.stdout", out):
+                rc = cli_mod.cmd_search(args)
+        self.assertEqual(rc, 1)
+        self.assertIn("需要登录 Cookie", out.getvalue())
+
+
 class TestGuiMetadata(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -6205,10 +6534,11 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertTrue(win.min_btn.isVisible())
                     self.assertTrue(win.max_btn.isVisible())
                     self.assertTrue(win.close_btn.isVisible())
-                    self.assertEqual(win.nav.count(), 2)
-                    self.assertEqual(win.detail_stack.count(), 2)
+                    self.assertEqual(win.nav.count(), 3)
+                    self.assertEqual(win.detail_stack.count(), 3)
                     self.assertIn("爬取", win.nav.item(0).text())
-                    self.assertIn("设置", win.nav.item(1).text())
+                    self.assertIn("搜索", win.nav.item(1).text())
+                    self.assertIn("设置", win.nav.item(2).text())
                     win.url_input.setPlainText(
                         "https://example.com/a\nhttps://example.com/b"
                     )
@@ -6262,9 +6592,9 @@ class TestGuiMetadata(unittest.TestCase):
                     )
                     self.assertEqual(win.progress_bar.value(), 100)
                     self.assertIn("done", win.log_view.toPlainText())
-                    win.nav.setCurrentRow(1)
+                    win.nav.setCurrentRow(2)
                     app.processEvents()
-                    self.assertEqual(win.detail_stack.currentIndex(), 1)
+                    self.assertEqual(win.detail_stack.currentIndex(), 2)
                     self.assertIsNotNone(win._page_animation)
                     win._save_settings()
                     self.assertTrue(state.is_file())
@@ -6719,6 +7049,175 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertFalse(win._worker_running())
                     self.assertIn("已停止", win.status_label.text())
                 finally:
+                    win.close()
+                    app.processEvents()
+
+    def test_search_page_results_preview_download_and_worker(self):
+        gui = self.gui
+        app = self.app
+        results = [
+            {
+                "source": "bilibili",
+                "kind": "video",
+                "title": "B站视频",
+                "author": "UP",
+                "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+                "duration": "03:20",
+            },
+            {
+                "source": "bilibili",
+                "kind": "image",
+                "title": "B站图文",
+                "author": "作者",
+                "url": "https://www.bilibili.com/read/cv123",
+                "image_urls": [
+                    "https://i0.hdslb.com/1.jpg",
+                    "https://i0.hdslb.com/2.jpg",
+                ],
+            },
+            {
+                "source": "douyin",
+                "kind": "image",
+                "title": "抖音图文",
+                "author": "抖主",
+                "url": "https://www.douyin.com/note/222",
+                "image_urls": ["https://p3.douyinpic.com/1.webp"],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    win.nav.setCurrentRow(1)
+                    app.processEvents()
+                    self.assertEqual(win.detail_stack.currentIndex(), 1)
+                    self.assertEqual(win.search_result_list.count(), 0)
+                    self.assertFalse(win.search_download_btn.isEnabled())
+                    win._populate_search_results(results)
+                    app.processEvents()
+                    self.assertEqual(win.search_result_list.count(), 3)
+                    self.assertEqual(win.search_count_label.text(), "已选 3 / 3")
+                    self.assertTrue(win.search_download_btn.isEnabled())
+                    win.search_result_list.item(1).setCheckState(
+                        gui.Qt.CheckState.Unchecked
+                    )
+                    app.processEvents()
+                    self.assertEqual(win.search_count_label.text(), "已选 2 / 3")
+                    with mock.patch.object(gui.webbrowser, "open") as opened:
+                        previewed = win.preview_selected_search()
+                    self.assertEqual(previewed, results[0]["url"])
+                    opened.assert_called_once_with(results[0]["url"])
+                    with mock.patch.object(gui.webbrowser, "open") as opened:
+                        previewed = win._preview_search_item(
+                            win.search_result_list.item(1)
+                        )
+                    self.assertEqual(previewed, results[1]["url"])
+                    opened.assert_called_once_with(results[1]["url"])
+                    with mock.patch.object(gui.webbrowser, "open") as opened:
+                        previewed = win._preview_search_item(
+                            {"title": "仅图片", "image_urls": ["https://i0.hdslb.com/x.jpg"]}
+                        )
+                    self.assertEqual(previewed, "https://i0.hdslb.com/x.jpg")
+                    opened.assert_called_once_with("https://i0.hdslb.com/x.jpg")
+                    win.select_all_search()
+                    self.assertEqual(win.search_count_label.text(), "已选 3 / 3")
+                    win.select_no_search()
+                    self.assertEqual(win.search_count_label.text(), "已选 0 / 3")
+                    self.assertFalse(win.search_download_btn.isEnabled())
+                    win.select_all_search()
+                    win.cookie_edit.setPlainText("sessionid=abc")
+                    search_args = win.build_search_cli_args("猫", "bilibili", "video")
+                    self.assertIn("search", search_args)
+                    self.assertIn("猫", search_args)
+                    self.assertIn("--json", search_args)
+                    self.assertEqual(
+                        search_args[search_args.index("--source") + 1], "bilibili"
+                    )
+                    self.assertEqual(
+                        search_args[search_args.index("--kind") + 1], "video"
+                    )
+                    self.assertIn("--cookie", search_args)
+                    captured = {}
+
+                    def fake_launch(cli_args, mode, status):
+                        captured["cli_args"] = list(cli_args)
+                        captured["mode"] = mode
+                        captured["status"] = status
+
+                    with mock.patch.object(win, "_launch_worker", side_effect=fake_launch):
+                        win._start_search_download()
+                    self.assertEqual(captured["mode"], "download")
+                    cli = captured["cli_args"]
+                    self.assertIn(results[0]["url"], cli)
+                    self.assertIn(results[1]["image_urls"][0], cli)
+                    self.assertIn(results[1]["image_urls"][1], cli)
+                    self.assertIn(results[2]["url"], cli)
+                    self.assertNotIn(results[1]["url"], cli)
+                    fake_worker = mock.MagicMock()
+                    fake_worker.isRunning.return_value = False
+                    with mock.patch.object(
+                        gui, "CrawlWorker", return_value=fake_worker
+                    ) as worker_cls:
+                        win.search_input.setText("猫")
+                        win._start_search()
+                    self.assertTrue(worker_cls.called)
+                    argv = worker_cls.call_args[0][0]
+                    self.assertIn("search", argv)
+                    self.assertIn("猫", argv)
+                    self.assertIn("--json", argv)
+                    fake_worker.outputText.connect.assert_called_once_with(
+                        win._on_search_output
+                    )
+                    fake_worker.taskFinished.connect.assert_called_once_with(
+                        win._on_search_finished
+                    )
+                    fake_worker.start.assert_called_once()
+                    self.assertFalse(win.search_btn.isEnabled())
+                    self.assertEqual(win.search_btn.text(), "搜索中…")
+                    marker = json.dumps(results[0], ensure_ascii=False)
+                    win._on_search_output(
+                        "[搜索摘要] "
+                        + json.dumps({"count": 1, "errors": []}, ensure_ascii=False)
+                        + "\n[搜索结果] "
+                        + marker
+                        + "\n"
+                    )
+                    win._on_search_finished(0, False)
+                    app.processEvents()
+                    self.assertIsNone(win.search_worker)
+                    self.assertTrue(win.search_btn.isEnabled())
+                    self.assertEqual(win.search_btn.text(), "搜索")
+                    self.assertEqual(
+                        win.search_status_label.text(), "找到 1 条结果"
+                    )
+                    self.assertEqual(win.search_result_list.count(), 1)
+                    win._search_output_chunks = [
+                        "[搜索摘要] "
+                        + json.dumps(
+                            {
+                                "errors": [
+                                    {
+                                        "source": "douyin",
+                                        "label": "抖音",
+                                        "message": "需要登录 Cookie",
+                                    }
+                                ]
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    ]
+                    win._on_search_finished(1, False)
+                    self.assertIn("需要登录 Cookie", win.search_status_label.text())
+                    self.assertEqual(win.search_result_list.count(), 0)
+                    win._clear_search_results()
+                    self.assertEqual(win.search_status_label.text(), "已清空搜索结果")
+                finally:
+                    win.search_worker = None
                     win.close()
                     app.processEvents()
 
