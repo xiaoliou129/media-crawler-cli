@@ -13,6 +13,10 @@
 - 搜索页完善 worker 信号与停止控制：输出与结束处理按 `sender()` 对齐当前 `search_worker`，以 `search_worker is not None` 作为忙碌准入，忽略陈旧信号并避免误删新线程；新增「停止搜索」按钮并纳入 `_stop_crawl`，搜索期间禁用清空结果。
 - 图片结果预览优先使用 `image_urls[0]`，支持 WebP 通过 Pillow 兜底解码、加载或解码失败时回退下一候选，以及多图「上一张 / 下一张」分页切换。
 
+### 发布
+- 发布 v1.9.0 Windows 双版本：`CrawlerTool-1.9.0-basic.exe`（63,973,746 字节，61.0 MB，SHA256 `B5088814120C2FEDBE937FA0E84A341799C1D0A19CE3B94FEAF8CD90191616A2`；内置 Python 运行时、requests / Pillow / PyQt6 等基础依赖、stealth 组件与原生加速模块，需自行提供 ffmpeg / ffprobe / yt-dlp）与 `CrawlerTool-1.9.0-full.exe`（222,251,378 字节，212.0 MB，SHA256 `C88FEB2CC1F9388ED9FE6727C3B043927BC99734B9A17FE8C58CE747361060FB`；额外内置静态 ffmpeg / ffprobe、yt-dlp，开箱即用）。
+- 回归结果：`test_crawler.py` 284 例通过，stealth 82 例通过；两版 exe 均验证 `--version` 输出 1.9.0，且无参数启动后保持运行；基础版 CLI 实测 `search` 搜索返回结果。
+
 ## 2026-12-20
 
 ### 新增
