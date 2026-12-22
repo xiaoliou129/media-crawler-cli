@@ -7191,6 +7191,10 @@ class TestGuiMetadata(unittest.TestCase):
                     fake_worker.start.assert_called_once()
                     self.assertFalse(win.search_btn.isEnabled())
                     self.assertEqual(win.search_btn.text(), "搜索中…")
+                    self.assertTrue(win.search_stop_btn.isEnabled())
+                    self.assertFalse(win.search_clear_btn.isEnabled())
+                    win._clear_search_results()
+                    self.assertEqual(win.search_result_list.count(), 3)
                     marker = json.dumps(results[0], ensure_ascii=False)
                     win._on_search_output(
                         "[搜索摘要] "
@@ -7204,10 +7208,13 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertIsNone(win.search_worker)
                     self.assertTrue(win.search_btn.isEnabled())
                     self.assertEqual(win.search_btn.text(), "搜索")
+                    self.assertFalse(win.search_stop_btn.isEnabled())
+                    self.assertTrue(win.search_clear_btn.isEnabled())
                     self.assertEqual(
                         win.search_status_label.text(), "找到 1 条结果"
                     )
                     self.assertEqual(win.search_result_list.count(), 1)
+                    win.search_worker = fake_worker
                     win._search_output_chunks = [
                         "[搜索摘要] "
                         + json.dumps(
@@ -7359,6 +7366,252 @@ class TestGuiMetadata(unittest.TestCase):
                             win.search_preview_label._source_pixmap
                         )
                         self.assertEqual(win.search_preview_title.text(), "")
+                finally:
+                    for worker in list(win._preview_workers):
+                        try:
+                            if worker.isRunning():
+                                worker.wait(1000)
+                        except Exception:
+                            pass
+                    win.close()
+                    app.processEvents()
+
+    def test_search_worker_sender_guard_stop_and_clear_guard(self):
+        gui = self.gui
+        app = self.app
+        results = [
+            {
+                "source": "bilibili",
+                "kind": "video",
+                "title": "结果一",
+                "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+            },
+            {
+                "source": "iqiyi",
+                "kind": "video",
+                "title": "结果二",
+                "url": "https://www.iqiyi.com/v_1.html",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    with mock.patch.object(win, "_load_preview_image"):
+                        win._populate_search_results(results)
+                    app.processEvents()
+                    self.assertTrue(win.search_clear_btn.isEnabled())
+                    self.assertFalse(win.search_stop_btn.isEnabled())
+                    fake_worker = mock.MagicMock()
+                    fake_worker.isRunning.return_value = False
+                    fake_worker2 = mock.MagicMock()
+                    with mock.patch.object(
+                        gui, "CrawlWorker", return_value=fake_worker
+                    ) as worker_cls:
+                        win.search_input.setText("猫")
+                        win._start_search()
+                    self.assertEqual(win.search_worker, fake_worker)
+                    self.assertTrue(win.search_stop_btn.isEnabled())
+                    self.assertFalse(win.search_clear_btn.isEnabled())
+                    with mock.patch.object(
+                        gui, "CrawlWorker", return_value=fake_worker2
+                    ) as worker_cls2:
+                        win._start_search()
+                    self.assertFalse(worker_cls2.called)
+                    self.assertEqual(win.search_worker, fake_worker)
+                    stale = object()
+                    with mock.patch.object(win, "sender", return_value=stale):
+                        win._on_search_output("stale-output")
+                        win._on_search_finished(0, False)
+                    self.assertEqual(win.search_worker, fake_worker)
+                    self.assertEqual(win._search_output_chunks, [])
+                    fake_worker.deleteLater.assert_not_called()
+                    self.assertTrue(win.search_stop_btn.isEnabled())
+                    self.assertFalse(win.search_clear_btn.isEnabled())
+                    win._on_search_output("live-output")
+                    self.assertEqual(win._search_output_chunks, ["live-output"])
+                    win._clear_search_results()
+                    self.assertEqual(win.search_result_list.count(), 2)
+                    win._stop_search()
+                    fake_worker.stop.assert_called_once()
+                    self.assertFalse(win.search_stop_btn.isEnabled())
+                    self.assertEqual(win.search_status_label.text(), "正在停止搜索…")
+                    win._on_search_finished(0, True)
+                    app.processEvents()
+                    self.assertIsNone(win.search_worker)
+                    self.assertTrue(win.search_btn.isEnabled())
+                    self.assertEqual(win.search_btn.text(), "搜索")
+                    self.assertEqual(win.search_status_label.text(), "搜索已停止")
+                    self.assertTrue(win.search_clear_btn.isEnabled())
+                    fake_worker.deleteLater.assert_called_once()
+                    win._on_search_output("late-output")
+                    win._on_search_finished(1, False)
+                    self.assertIsNone(win.search_worker)
+                    self.assertEqual(win.search_status_label.text(), "搜索已停止")
+                    replace_worker = mock.MagicMock()
+                    win.search_worker = replace_worker
+                    win._update_search_count()
+                    with mock.patch.object(win, "append_log") as append_log:
+                        win._stop_crawl()
+                    replace_worker.stop.assert_called_once()
+                    self.assertFalse(win.search_stop_btn.isEnabled())
+                    self.assertEqual(win.search_status_label.text(), "正在停止搜索…")
+                    self.assertTrue(append_log.called)
+                    win._on_search_finished(0, True)
+                    app.processEvents()
+                    self.assertIsNone(win.search_worker)
+                    win._clear_search_results()
+                    self.assertEqual(win.search_status_label.text(), "已清空搜索结果")
+                    self.assertEqual(win.search_result_list.count(), 0)
+                finally:
+                    win.search_worker = None
+                    win.close()
+                    app.processEvents()
+
+    def test_search_preview_image_priority_webp_fallback_and_multi_image_pager(self):
+        gui = self.gui
+        app = self.app
+        from io import BytesIO
+        from PIL import Image
+
+        webp_buffer = BytesIO()
+        Image.new("RGB", (2, 2), (255, 0, 0)).save(webp_buffer, format="WEBP")
+        webp = webp_buffer.getvalue()
+        pixmap = gui._decode_preview_pixmap(webp)
+        self.assertFalse(pixmap.isNull())
+        pil_pixmap = gui._decode_preview_with_pil(webp)
+        self.assertFalse(pil_pixmap.isNull())
+        results = [
+            {
+                "source": "bilibili",
+                "kind": "image",
+                "title": "多图图文",
+                "author": "作者",
+                "url": "https://www.bilibili.com/read/cv123",
+                "cover": "https://i0.hdslb.com/cover.jpg",
+                "image_urls": [
+                    "https://i0.hdslb.com/1.webp",
+                    "https://i0.hdslb.com/2.jpg",
+                ],
+            },
+            {
+                "source": "douyin",
+                "kind": "image",
+                "title": "双图图文",
+                "url": "https://www.douyin.com/note/222",
+                "image_urls": [
+                    "https://p3.douyinpic.com/a.webp",
+                    "https://p3.douyinpic.com/b.jpg",
+                ],
+            },
+            {
+                "source": "iqiyi",
+                "kind": "video",
+                "title": "无图视频",
+                "url": "https://www.iqiyi.com/v_1.html",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    win.nav.setCurrentRow(1)
+                    app.processEvents()
+                    requests_seen = []
+                    with mock.patch.object(
+                        win,
+                        "_load_preview_image",
+                        side_effect=lambda url, source="": requests_seen.append(
+                            (url, source)
+                        ),
+                    ):
+                        win._populate_search_results(results)
+                        app.processEvents()
+                        self.assertEqual(
+                            requests_seen,
+                            [("https://i0.hdslb.com/1.webp", "bilibili")],
+                        )
+                        self.assertEqual(
+                            win.search_preview_pager_label.text(), "1 / 3"
+                        )
+                        self.assertFalse(win.search_preview_prev_btn.isEnabled())
+                        self.assertTrue(win.search_preview_next_btn.isEnabled())
+                        win._show_next_preview_image()
+                        self.assertEqual(
+                            requests_seen[-1], ("https://i0.hdslb.com/2.jpg", "bilibili")
+                        )
+                        self.assertEqual(
+                            win.search_preview_pager_label.text(), "2 / 3"
+                        )
+                        self.assertTrue(win.search_preview_prev_btn.isEnabled())
+                        self.assertTrue(win.search_preview_next_btn.isEnabled())
+                        win._on_preview_image_failed(
+                            "https://i0.hdslb.com/2.jpg", "HTTP 403"
+                        )
+                        self.assertEqual(
+                            requests_seen[-1],
+                            ("https://i0.hdslb.com/cover.jpg", "bilibili"),
+                        )
+                        self.assertEqual(
+                            win.search_preview_pager_label.text(), "3 / 3"
+                        )
+                        self.assertTrue(win.search_preview_prev_btn.isEnabled())
+                        self.assertFalse(win.search_preview_next_btn.isEnabled())
+                        win._render_preview_image(
+                            "https://i0.hdslb.com/cover.jpg", webp
+                        )
+                        self.assertIsNotNone(
+                            win.search_preview_label._source_pixmap
+                        )
+                        self.assertFalse(
+                            win.search_preview_label._source_pixmap.isNull()
+                        )
+                        win._show_prev_preview_image()
+                        self.assertEqual(
+                            win.search_preview_pager_label.text(), "2 / 3"
+                        )
+                        self.assertEqual(
+                            requests_seen[-1], ("https://i0.hdslb.com/2.jpg", "bilibili")
+                        )
+                        requests_seen.clear()
+                        win.search_result_list.setCurrentRow(1)
+                        app.processEvents()
+                        self.assertEqual(
+                            requests_seen,
+                            [("https://p3.douyinpic.com/a.webp", "douyin")],
+                        )
+                        self.assertEqual(
+                            win.search_preview_pager_label.text(), "1 / 2"
+                        )
+                        self.assertFalse(win.search_preview_prev_btn.isEnabled())
+                        self.assertTrue(win.search_preview_next_btn.isEnabled())
+                        requests_seen.clear()
+                        win.search_result_list.setCurrentRow(0)
+                        app.processEvents()
+                        self.assertEqual(
+                            requests_seen,
+                            [("https://i0.hdslb.com/1.webp", "bilibili")],
+                        )
+                        self.assertEqual(
+                            win.search_preview_pager_label.text(), "1 / 3"
+                        )
+                        win.search_result_list.setCurrentRow(2)
+                        app.processEvents()
+                        self.assertEqual(win.search_preview_pager_label.text(), "")
+                        self.assertFalse(win.search_preview_prev_btn.isEnabled())
+                        self.assertFalse(win.search_preview_next_btn.isEnabled())
+                        win._clear_search_results()
+                        self.assertEqual(win.search_preview_pager_label.text(), "")
+                        self.assertFalse(win.search_preview_prev_btn.isEnabled())
+                        self.assertFalse(win.search_preview_next_btn.isEnabled())
                 finally:
                     for worker in list(win._preview_workers):
                         try:

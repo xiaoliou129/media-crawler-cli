@@ -285,6 +285,39 @@ DEFAULT_PREVIEW_UA = (
 )
 
 
+def _decode_preview_with_pil(data):
+    raw = bytes(data or b"")
+    if not raw:
+        return QPixmap()
+    try:
+        from io import BytesIO
+        from PIL import Image
+
+        with Image.open(BytesIO(raw)) as image:
+            image.seek(0)
+            frame = image.copy()
+        if frame.mode not in ("RGB", "RGBA"):
+            frame = frame.convert("RGBA")
+        output = BytesIO()
+        frame.save(output, format="PNG")
+        pixmap = QPixmap()
+        if pixmap.loadFromData(output.getvalue()):
+            return pixmap
+    except Exception:
+        pass
+    return QPixmap()
+
+
+def _decode_preview_pixmap(data):
+    raw = bytes(data or b"")
+    if not raw:
+        return QPixmap()
+    pixmap = QPixmap()
+    if pixmap.loadFromData(raw):
+        return pixmap
+    return _decode_preview_with_pil(raw)
+
+
 def _search_source_name(value) -> str:
     if value == "all":
         return "全部来源"
@@ -817,6 +850,10 @@ class CrawlerWindow(QMainWindow):
         self._preview_cache = {}
         self._preview_request_url = ""
         self._preview_workers = []
+        self._preview_candidates = []
+        self._preview_index = 0
+        self._preview_source = ""
+        self._preview_failed_urls = set()
         self._build_ui()
         self._load_state()
         self.apply_theme(self.settings.get("theme", "blue"))
@@ -1033,10 +1070,14 @@ class CrawlerWindow(QMainWindow):
         self.search_btn.setObjectName("primaryBtn")
         self.search_btn.setMinimumWidth(100)
         self.search_btn.clicked.connect(self._start_search)
+        self.search_stop_btn = QPushButton("停止搜索")
+        self.search_stop_btn.setEnabled(False)
+        self.search_stop_btn.clicked.connect(self._stop_search)
         controls.addWidget(self.search_input, 1)
         controls.addWidget(self.search_source_combo)
         controls.addWidget(self.search_kind_combo)
         controls.addWidget(self.search_btn)
+        controls.addWidget(self.search_stop_btn)
         card_layout.addLayout(controls)
         layout.addWidget(card)
 
@@ -1096,6 +1137,20 @@ class CrawlerWindow(QMainWindow):
         self.search_preview_label.setWordWrap(True)
         self.search_preview_label.setText("选择左侧结果预览封面或图片")
         preview_layout.addWidget(self.search_preview_label)
+        pager = QHBoxLayout()
+        pager.setSpacing(8)
+        self.search_preview_prev_btn = QPushButton("上一张")
+        self.search_preview_prev_btn.setEnabled(False)
+        self.search_preview_prev_btn.clicked.connect(self._show_prev_preview_image)
+        self.search_preview_pager_label = _make_label("", "statusLabel")
+        self.search_preview_pager_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.search_preview_next_btn = QPushButton("下一张")
+        self.search_preview_next_btn.setEnabled(False)
+        self.search_preview_next_btn.clicked.connect(self._show_next_preview_image)
+        pager.addWidget(self.search_preview_prev_btn)
+        pager.addWidget(self.search_preview_pager_label, 1)
+        pager.addWidget(self.search_preview_next_btn)
+        preview_layout.addLayout(pager)
         self.search_preview_title = _make_label("", "sectionTitle")
         self.search_preview_title.setWordWrap(True)
         preview_layout.addWidget(self.search_preview_title)
@@ -1738,8 +1793,18 @@ class CrawlerWindow(QMainWindow):
         return args
 
     def _search_running(self):
+        return self.search_worker is not None
+
+    def _stop_search(self):
         worker = self.search_worker
-        return worker is not None and worker.isRunning()
+        if worker is None:
+            return
+        self.search_stop_btn.setEnabled(False)
+        self.search_status_label.setText("正在停止搜索…")
+        try:
+            worker.stop()
+        except Exception:
+            pass
 
     def _start_search(self):
         keyword = self.search_input.text().strip()
@@ -1756,6 +1821,7 @@ class CrawlerWindow(QMainWindow):
         self._search_output_chunks = []
         self.search_btn.setEnabled(False)
         self.search_btn.setText("搜索中…")
+        self.search_stop_btn.setEnabled(True)
         self.search_status_label.setText(
             f"正在搜索「{keyword}」（{_search_source_name(source)} / {_search_kind_name(kind)}）…"
         )
@@ -1763,21 +1829,34 @@ class CrawlerWindow(QMainWindow):
         worker.outputText.connect(self._on_search_output)
         worker.taskFinished.connect(self._on_search_finished)
         self.search_worker = worker
+        self._update_search_count()
         worker.start()
 
     def _on_search_output(self, text: str):
+        worker = self.search_worker
+        if worker is None:
+            return
+        sender = self.sender()
+        if sender is not None and sender is not worker:
+            return
         if text:
             self._search_output_chunks.append(str(text))
 
     def _on_search_finished(self, code: int, stopped: bool):
         worker = self.search_worker
+        if worker is None:
+            return
+        sender = self.sender()
+        if sender is not None and sender is not worker:
+            return
         self.search_worker = None
         chunks = "".join(self._search_output_chunks)
         self._search_output_chunks = []
         self.search_btn.setEnabled(True)
         self.search_btn.setText("搜索")
-        if worker is not None:
-            worker.deleteLater()
+        self.search_stop_btn.setEnabled(False)
+        worker.deleteLater()
+        self._update_search_count()
         if stopped:
             self.search_status_label.setText("搜索已停止")
             return
@@ -1843,29 +1922,51 @@ class CrawlerWindow(QMainWindow):
         else:
             self._clear_search_preview()
 
-    def _search_preview_url(self, data):
+    def _search_preview_candidates(self, data):
         if not isinstance(data, dict):
-            return ""
-        url = str(data.get("cover") or "").strip()
-        if not url:
-            images = data.get("image_urls") or []
-            for candidate in images:
-                text = str(candidate or "").strip()
-                if text:
-                    url = text
-                    break
-        return url
+            return []
+        urls = []
+        for candidate in data.get("image_urls") or []:
+            text = str(candidate or "").strip()
+            if text and text not in urls:
+                urls.append(text)
+        cover = str(data.get("cover") or "").strip()
+        if cover and cover not in urls:
+            if str(data.get("kind") or "").lower() == "image":
+                urls.append(cover)
+            else:
+                urls.insert(0, cover)
+        return urls
+
+    def _search_preview_url(self, data):
+        candidates = self._search_preview_candidates(data)
+        return candidates[0] if candidates else ""
 
     def _on_search_current_changed(self, current, previous=None):
         data = current.data(Qt.ItemDataRole.UserRole) if current is not None else None
         self._show_search_preview(data)
 
+    def _update_preview_pager(self):
+        total = len(self._preview_candidates)
+        multiple = total > 1
+        index = self._preview_index
+        self.search_preview_prev_btn.setEnabled(multiple and index > 0)
+        self.search_preview_next_btn.setEnabled(multiple and index < total - 1)
+        self.search_preview_pager_label.setText(
+            f"{index + 1} / {total}" if multiple else ""
+        )
+
     def _clear_search_preview(self):
         self._preview_request_url = ""
+        self._preview_candidates = []
+        self._preview_index = 0
+        self._preview_source = ""
+        self._preview_failed_urls = set()
         self.search_preview_label.clear_preview()
         self.search_preview_label.setText("选择左侧结果预览封面或图片")
         self.search_preview_title.setText("")
         self.search_preview_meta.setText("")
+        self._update_preview_pager()
 
     def _show_search_preview(self, data):
         if not isinstance(data, dict):
@@ -1888,20 +1989,46 @@ class CrawlerWindow(QMainWindow):
         if description:
             meta_parts.append(description)
         self.search_preview_meta.setText("\n".join(meta_parts))
-        url = self._search_preview_url(data)
-        if not url:
+        self._preview_candidates = self._search_preview_candidates(data)
+        self._preview_index = 0
+        self._preview_source = source
+        self._preview_failed_urls = set()
+        if not self._preview_candidates:
             self._preview_request_url = ""
             self.search_preview_label.clear_preview()
             self.search_preview_label.setText("该结果没有可预览的封面或图片")
+            self._update_preview_pager()
             return
+        self._show_preview_candidate(0)
+
+    def _show_preview_candidate(self, index):
+        total = len(self._preview_candidates)
+        if index < 0 or index >= total:
+            return
+        self._preview_index = index
+        url = self._preview_candidates[index]
         self._preview_request_url = url
+        self._update_preview_pager()
         cached = self._preview_cache.get(url)
         if cached is not None:
             self._render_preview_image(url, cached)
             return
         self.search_preview_label.clear_preview()
         self.search_preview_label.setText("正在加载预览…")
-        self._load_preview_image(url, source)
+        self._load_preview_image(url, self._preview_source)
+
+    def _show_prev_preview_image(self):
+        self._show_preview_candidate(self._preview_index - 1)
+
+    def _show_next_preview_image(self):
+        self._show_preview_candidate(self._preview_index + 1)
+
+    def _fallback_preview_candidate(self):
+        for index in range(self._preview_index + 1, len(self._preview_candidates)):
+            if self._preview_candidates[index] not in self._preview_failed_urls:
+                self._show_preview_candidate(index)
+                return True
+        return False
 
     def _load_preview_image(self, url, source=""):
         for pending in self._preview_workers:
@@ -1952,12 +2079,18 @@ class CrawlerWindow(QMainWindow):
     def _on_preview_image_failed(self, url, message):
         if url != self._preview_request_url:
             return
+        self._preview_failed_urls.add(url)
+        if self._fallback_preview_candidate():
+            return
         self.search_preview_label.clear_preview()
         self.search_preview_label.setText(f"预览加载失败：{message}")
 
     def _render_preview_image(self, url, data):
-        pixmap = QPixmap()
-        if not data or not pixmap.loadFromData(bytes(data)):
+        pixmap = _decode_preview_pixmap(data)
+        if pixmap.isNull():
+            self._preview_failed_urls.add(url)
+            if url == self._preview_request_url and self._fallback_preview_candidate():
+                return
             self.search_preview_label.clear_preview()
             self.search_preview_label.setText("无法解码该图片")
             return
@@ -1986,7 +2119,8 @@ class CrawlerWindow(QMainWindow):
         self.search_preview_btn.setEnabled(selected > 0)
         self.search_preview_open_btn.setEnabled(selected > 0)
         self.search_download_btn.setEnabled(selected > 0)
-        self.search_clear_btn.setEnabled(total > 0)
+        busy = self.search_worker is not None
+        self.search_clear_btn.setEnabled(total > 0 and not busy)
 
     def select_all_search(self):
         self.search_result_list.blockSignals(True)
@@ -2037,6 +2171,8 @@ class CrawlerWindow(QMainWindow):
         return self._preview_search_item(target)
 
     def _clear_search_results(self):
+        if self.search_worker is not None:
+            return
         self._search_results = []
         self.search_result_list.blockSignals(True)
         self.search_result_list.clear()
@@ -2306,26 +2442,43 @@ class CrawlerWindow(QMainWindow):
     def _stop_crawl(self):
         targets = []
         seen = set()
+        download_targets = []
         for task in list(self._tasks.values()):
             worker = task.get("worker")
             if worker is not None and worker not in seen:
                 seen.add(worker)
                 targets.append(worker)
+                download_targets.append(worker)
         legacy_worker = self.worker
         if (
             legacy_worker is not None
             and legacy_worker not in seen
             and legacy_worker.isRunning()
         ):
+            seen.add(legacy_worker)
             targets.append(legacy_worker)
+            download_targets.append(legacy_worker)
+        search_worker = self.search_worker
+        search_target = None
+        if search_worker is not None and search_worker not in seen:
+            seen.add(search_worker)
+            targets.append(search_worker)
+            search_target = search_worker
         if not targets:
             return
-        self.stop_btn.setEnabled(False)
-        self.status_label.setText("正在停止…")
-        if len(targets) > 1:
-            self.append_log(f"[停止] 正在结束 {len(targets)} 个下载与分析任务")
-        else:
-            self.append_log("[停止] 正在结束下载与分析任务")
+        if download_targets:
+            self.stop_btn.setEnabled(False)
+            self.status_label.setText("正在停止…")
+            if len(download_targets) > 1:
+                self.append_log(
+                    f"[停止] 正在结束 {len(download_targets)} 个下载与分析任务"
+                )
+            else:
+                self.append_log("[停止] 正在结束下载与分析任务")
+        if search_target is not None:
+            self.search_stop_btn.setEnabled(False)
+            self.search_status_label.setText("正在停止搜索…")
+            self.append_log("[停止] 正在结束搜索任务")
         for worker in targets:
             try:
                 worker.stop()
