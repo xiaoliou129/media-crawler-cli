@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import html
+import json
 import re
+import secrets
+import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 from . import bilibili as bili_mod
@@ -15,6 +22,8 @@ __all__ = [
     "search_iqiyi",
     "search_douyin",
     "search_netease",
+    "search_qq",
+    "search_kugou",
     "search_all",
 ]
 
@@ -22,6 +31,11 @@ _BILI_SEARCH_URL = "https://api.bilibili.com/x/web-interface/search/type"
 _IQIYI_SEARCH_URL = "https://mesh.if.iqiyi.com/portal/lw/search/homePageV3"
 _DOUYIN_SEARCH_URL = "https://www.douyin.com/aweme/v1/web/general/search/single/"
 _NETEASE_SEARCH_URL = "https://music.163.com/api/cloudsearch/pc"
+_QQ_SEARCH_URL = "https://u6.y.qq.com/cgi-bin/musics.fcg"
+_QQ_VKEY_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
+_QQ_UA = "QQMusic/73282 CFNetwork/3860.100.1 Darwin/25.0.0"
+_KUGOU_SEARCH_URL = "https://songsearch.kugou.com/song_search_v2"
+_KUGOU_PLAY_URL = "https://m.kugou.com/app/i/getSongInfo.php"
 _SOURCE_ALIASES = {
     "all": "all",
     "bilibili": "bilibili",
@@ -35,12 +49,22 @@ _SOURCE_ALIASES = {
     "网易云": "netease",
     "网易云音乐": "netease",
     "163": "netease",
+    "qq": "qq",
+    "qq音乐": "qq",
+    "qqmusic": "qq",
+    "qmusic": "qq",
+    "kugou": "kugou",
+    "酷狗": "kugou",
+    "酷狗音乐": "kugou",
+    "kg": "kugou",
 }
 _SOURCE_LABELS = {
     "bilibili": "B站",
     "douyin": "抖音",
     "iqiyi": "爱奇艺",
     "netease": "网易云音乐",
+    "qq": "QQ音乐",
+    "kugou": "酷狗音乐",
 }
 
 
@@ -76,6 +100,18 @@ def _format_duration(value) -> str:
     if text.isdigit():
         return _format_duration(int(text))
     return text
+
+
+def _format_seconds(value) -> str:
+    if value is None or value == "":
+        return ""
+    try:
+        total = int(float(value))
+    except (TypeError, ValueError):
+        return str(value)
+    if total < 0:
+        return ""
+    return f"{total // 60:02d}:{total % 60:02d}"
 
 
 def _dedupe(results):
@@ -135,7 +171,7 @@ def _source_list(sources) -> list[str]:
         if not source:
             continue
         if source == "all":
-            return ["bilibili", "douyin", "iqiyi", "netease"]
+            return ["bilibili", "douyin", "iqiyi", "netease", "qq", "kugou"]
         if source not in selected:
             selected.append(source)
     return selected
@@ -641,6 +677,445 @@ def search_netease(
     return _dedupe(results)[:limit]
 
 
+def _tea_encrypt_block(y: int, z: int, k: list[int]) -> tuple[int, int]:
+    total = 0
+    for _ in range(16):
+        total = (total + 0x9E3779B9) & 0xFFFFFFFF
+        y = (
+            y
+            + (
+                (((z << 4) + k[0]) & 0xFFFFFFFF)
+                ^ ((z + total) & 0xFFFFFFFF)
+                ^ (((z >> 5) + k[1]) & 0xFFFFFFFF)
+            )
+        ) & 0xFFFFFFFF
+        z = (
+            z
+            + (
+                (((y << 4) + k[2]) & 0xFFFFFFFF)
+                ^ ((y + total) & 0xFFFFFFFF)
+                ^ (((y >> 5) + k[3]) & 0xFFFFFFFF)
+            )
+        ) & 0xFFFFFFFF
+    return y, z
+
+
+def _tea_encrypt(data: bytes, key: bytes) -> bytes:
+    words = [
+        int.from_bytes(key[index * 4 : index * 4 + 4], "big")
+        for index in range(4)
+    ]
+    pad = (8 - ((len(data) + 10) % 8)) % 8
+    noise = secrets.token_bytes(pad + 3)
+    plain = bytearray(1 + pad + 2 + len(data) + 7)
+    plain[0] = (noise[0] & 0xF8) | pad
+    plain[1 : pad + 3] = noise[1 : pad + 3].ljust(pad + 2, b"\x00")
+    plain[pad + 3 : pad + 3 + len(data)] = data
+    out = bytearray(len(plain))
+    prev_plain = (0, 0)
+    prev_cipher = (0, 0)
+    for offset in range(0, len(plain), 8):
+        block = bytes(plain[offset : offset + 8])
+        current_plain = (
+            int.from_bytes(block[:4], "big") ^ prev_cipher[0],
+            int.from_bytes(block[4:], "big") ^ prev_cipher[1],
+        )
+        encrypted = _tea_encrypt_block(current_plain[0], current_plain[1], words)
+        current_cipher = (
+            (encrypted[0] ^ prev_plain[0]) & 0xFFFFFFFF,
+            (encrypted[1] ^ prev_plain[1]) & 0xFFFFFFFF,
+        )
+        out[offset : offset + 4] = current_cipher[0].to_bytes(4, "big")
+        out[offset + 4 : offset + 8] = current_cipher[1].to_bytes(4, "big")
+        prev_plain = current_plain
+        prev_cipher = current_cipher
+    return bytes(out)
+
+
+def _qq_sign(body: str, uin: str = "", uid: str = "") -> dict[str, str]:
+    reversed_body = base64.b64encode(body.encode("utf-8")).decode("ascii")[::-1]
+    digest = hmac.new(
+        b"9FF169D646A3", reversed_body.encode("utf-8"), hashlib.sha1
+    ).digest()
+    nonce = bytes(65 + byte % 26 for byte in secrets.token_bytes(12))
+    sign = base64.b64encode(nonce + digest).decode("ascii")
+    header = f"6&111000&&{uin}&{int(time.time())}&{uid}&"
+    sign_bytes = sign.encode("utf-8")
+    key = sign_bytes[:8] + sign_bytes[-8:]
+    mask = base64.b64encode(_tea_encrypt(header.encode("utf-8"), key)).decode("ascii")
+    return {"Sign": sign, "Mask": mask}
+
+
+def _qq_audio_urls(mids, opts: DownloadOptions, session) -> dict[str, str]:
+    mids = [str(mid) for mid in mids if str(mid or "").strip()]
+    if not mids:
+        return {}
+    payload = {
+        "comm": {
+            "ct": 24,
+            "cv": 0,
+            "uin": "0",
+            "format": "json",
+            "platform": "yqq.json",
+        },
+        "req_0": {
+            "module": "vkey.GetVkeyServer",
+            "method": "CgiGetVkey",
+            "param": {
+                "guid": "10000",
+                "songmid": mids,
+                "songtype": [0] * len(mids),
+                "uin": "0",
+                "loginflag": 1,
+                "platform": "20",
+            },
+        },
+    }
+    headers = {
+        "User-Agent": opts.ua or DEFAULT_UA,
+        "Referer": "https://y.qq.com/",
+    }
+    try:
+        response = session.get(
+            _QQ_VKEY_URL,
+            params={
+                "format": "json",
+                "data": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            },
+            headers=headers,
+            timeout=opts.timeout,
+        )
+        status = int(getattr(response, "status_code", 200) or 200)
+        if status >= 400:
+            return {}
+        body = response.json()
+    except Exception:
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    req = body.get("req_0")
+    data = req.get("data") if isinstance(req, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    sip = data.get("sip") or []
+    base = str(sip[0] if isinstance(sip, list) and sip else "")
+    urls = {}
+    for info in data.get("midurlinfo") or []:
+        if not isinstance(info, dict):
+            continue
+        mid = str(info.get("songmid") or info.get("mid") or "").strip()
+        purl = str(info.get("purl") or "").strip()
+        if not mid or not purl:
+            continue
+        urls[mid] = (
+            purl if purl.startswith(("http://", "https://")) else base + purl
+        )
+    return urls
+
+
+def search_qq(
+    keyword: str,
+    page: int = 1,
+    limit: int = 20,
+    *,
+    kind: str = "all",
+    opts: DownloadOptions | None = None,
+    session=None,
+) -> list[dict]:
+    keyword = str(keyword or "").strip()
+    if not keyword:
+        raise SearchError("请输入搜索关键词")
+    kind = (kind or "all").lower()
+    if kind not in ("all", "music"):
+        return []
+    opts = opts or DownloadOptions()
+    session = session or opts.session()
+    page = max(1, int(page or 1))
+    limit = max(1, int(limit or 20))
+    payload = {
+        "comm": {
+            "ct": "6",
+            "cv": "111000",
+            "uid": "",
+            "sid": "",
+            "OpenUDID": secrets.token_hex(20),
+            "gray": "1",
+            "patch": "1",
+            "nettype": "2",
+            "qq": "0",
+            "tmeAppID": "qqmusic",
+            "authst": "",
+        },
+        "req": {
+            "module": "music.search.SearchCgiService",
+            "method": "DoSearchForQQMusicDesktop",
+            "param": {
+                "num_per_page": min(limit, 50),
+                "page_num": page,
+                "query": keyword,
+                "search_type": 0,
+                "highlight": 0,
+                "nqc_flag": 0,
+                "page_id": 1,
+                "grp": 1,
+                "search_id": str(int(time.time() * 1000)),
+            },
+        },
+    }
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    headers = {
+        "User-Agent": _QQ_UA,
+        "Referer": "http://y.qq.com",
+        "Content-Type": "application/json",
+    }
+    headers.update(_qq_sign(body))
+    try:
+        response = session.post(
+            _QQ_SEARCH_URL, data=body, headers=headers, timeout=opts.timeout
+        )
+        status = int(getattr(response, "status_code", 200) or 200)
+        if status >= 400:
+            raise SearchError(f"接口请求失败: HTTP {status}")
+        payload = response.json()
+    except SearchError:
+        raise
+    except Exception as exc:
+        raise SearchError(f"QQ音乐搜索失败: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SearchError("QQ音乐搜索失败: 返回数据格式异常")
+    code = payload.get("code")
+    if code not in (None, 0, "0"):
+        message = payload.get("message") or payload.get("msg") or ""
+        raise SearchError(f"QQ音乐搜索失败: code={code} {message}".strip())
+    req = payload.get("req")
+    if not isinstance(req, dict):
+        raise SearchError("QQ音乐搜索失败: 返回数据格式异常")
+    req_code = req.get("code")
+    if req_code not in (None, 0, "0"):
+        message = req.get("message") or req.get("msg") or ""
+        raise SearchError(f"QQ音乐搜索失败: code={req_code} {message}".strip())
+    data = req.get("data") if isinstance(req.get("data"), dict) else {}
+    body_data = data.get("body") if isinstance(data.get("body"), dict) else {}
+    song_block = body_data.get("song") if isinstance(body_data.get("song"), dict) else {}
+    songs = song_block.get("list") or []
+    records = []
+    for song in songs:
+        if not isinstance(song, dict):
+            continue
+        mid = str(song.get("mid") or song.get("songmid") or "").strip()
+        if not mid:
+            continue
+        singers = song.get("singer") or song.get("singers") or []
+        artist_names = []
+        if isinstance(singers, list):
+            for singer in singers:
+                if not isinstance(singer, dict):
+                    continue
+                name = _clean_text(singer.get("name") or singer.get("title"))
+                if name and name not in artist_names:
+                    artist_names.append(name)
+        album = song.get("album") if isinstance(song.get("album"), dict) else {}
+        album_mid = str(album.get("mid") or song.get("albummid") or "").strip()
+        album_name = _clean_text(
+            album.get("name") or album.get("title") or song.get("albumname")
+        )
+        cover = (
+            f"https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg"
+            if album_mid
+            else str(album.get("pic") or "")
+        )
+        records.append(
+            (
+                mid,
+                song.get("name") or song.get("title") or song.get("songname"),
+                " / ".join(artist_names),
+                album_name,
+                cover,
+                song,
+            )
+        )
+    audio_urls = _qq_audio_urls([record[0] for record in records], opts, session)
+    results = []
+    for mid, title, author, album_name, cover, song in records:
+        song_id = song.get("id") or song.get("songid")
+        page_url = f"https://y.qq.com/n/ryqq/songDetail/{mid}"
+        results.append(
+            _make_result(
+                "qq",
+                "music",
+                title,
+                author=author,
+                url=page_url,
+                cover=cover,
+                duration=_format_seconds(song.get("interval") or song.get("duration")),
+                description=f"专辑：{album_name}" if album_name else "",
+                album=album_name,
+                song_mid=mid,
+                song_id=str(song_id) if song_id else "",
+                audio_url=audio_urls.get(mid, ""),
+                page_url=page_url,
+            )
+        )
+    return _dedupe(results)[:limit]
+
+
+def _kugou_audio_url(file_hash: str, opts: DownloadOptions, session) -> str:
+    file_hash = str(file_hash or "").strip()
+    if not file_hash:
+        return ""
+    headers = {
+        "User-Agent": opts.ua or DEFAULT_UA,
+        "Referer": "https://m.kugou.com/",
+        "Accept": "application/json, text/plain, */*",
+    }
+    try:
+        response = session.get(
+            _KUGOU_PLAY_URL,
+            params={"cmd": "playInfo", "hash": file_hash},
+            headers=headers,
+            timeout=opts.timeout,
+        )
+        status = int(getattr(response, "status_code", 200) or 200)
+        if status >= 400:
+            return ""
+        payload = response.json()
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    url = payload.get("url") or ""
+    return url.strip() if isinstance(url, str) else ""
+
+
+def _kugou_audio_urls(records, opts: DownloadOptions, session) -> dict[str, str]:
+    hashes = list(
+        dict.fromkeys(record[0] for record in records if str(record[0] or "").strip())
+    )
+    if not hashes:
+        return {}
+    if len(hashes) == 1:
+        return {hashes[0]: _kugou_audio_url(hashes[0], opts, session)}
+    urls = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(hashes))) as pool:
+        futures = {
+            file_hash: pool.submit(_kugou_audio_url, file_hash, opts, session)
+            for file_hash in hashes
+        }
+        for file_hash, future in futures.items():
+            try:
+                urls[file_hash] = future.result()
+            except Exception:
+                urls[file_hash] = ""
+    return urls
+
+
+def search_kugou(
+    keyword: str,
+    page: int = 1,
+    limit: int = 20,
+    *,
+    kind: str = "all",
+    opts: DownloadOptions | None = None,
+    session=None,
+) -> list[dict]:
+    keyword = str(keyword or "").strip()
+    if not keyword:
+        raise SearchError("请输入搜索关键词")
+    kind = (kind or "all").lower()
+    if kind not in ("all", "music"):
+        return []
+    opts = opts or DownloadOptions()
+    session = session or opts.session()
+    page = max(1, int(page or 1))
+    limit = max(1, int(limit or 20))
+    params = {
+        "platform": "WebFilter",
+        "keyword": keyword,
+        "page": page,
+        "pagesize": min(limit, 50),
+    }
+    headers = {
+        "User-Agent": opts.ua or DEFAULT_UA,
+        "Referer": "https://www.kugou.com/",
+        "Accept": "application/json, text/plain, */*",
+    }
+    try:
+        response = session.get(
+            _KUGOU_SEARCH_URL, params=params, headers=headers, timeout=opts.timeout
+        )
+        status = int(getattr(response, "status_code", 200) or 200)
+        if status >= 400:
+            raise SearchError(f"接口请求失败: HTTP {status}")
+        payload = response.json()
+    except SearchError:
+        raise
+    except Exception as exc:
+        raise SearchError(f"酷狗音乐搜索失败: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SearchError("酷狗音乐搜索失败: 返回数据格式异常")
+    state = payload.get("status")
+    err_code = payload.get("error_code")
+    if state not in (None, 1, "1") or err_code not in (None, 0, "0"):
+        message = payload.get("error_msg") or payload.get("err_msg") or ""
+        code = err_code if err_code not in (None, 0, "0") else state
+        raise SearchError(f"酷狗音乐搜索失败: code={code} {message}".strip())
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    items = data.get("lists") or []
+    records = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        file_hash = str(item.get("FileHash") or item.get("HQFileHash") or "").strip()
+        title = item.get("SongName") or item.get("FileName")
+        if not file_hash or not title:
+            continue
+        mix_id = item.get("MixSongID") or item.get("Audioid") or item.get("SongID") or ""
+        page_url = (
+            f"https://www.kugou.com/mixsong/{mix_id}.html"
+            if mix_id
+            else f"https://www.kugou.com/song/#hash={file_hash}"
+        )
+        image = str(item.get("Image") or item.get("AlbumImage") or "").replace(
+            "{size}", "400"
+        )
+        if not image:
+            trans = item.get("trans_param")
+            if isinstance(trans, dict):
+                image = str(trans.get("union_cover") or "").replace("{size}", "400")
+        records.append(
+            (
+                file_hash,
+                title,
+                _clean_text(item.get("SingerName")),
+                _clean_text(item.get("AlbumName")),
+                image,
+                page_url,
+                item,
+            )
+        )
+    audio_urls = _kugou_audio_urls(records, opts, session)
+    results = []
+    for file_hash, title, author, album_name, image, page_url, item in records:
+        results.append(
+            _make_result(
+                "kugou",
+                "music",
+                title,
+                author=author,
+                url=page_url,
+                cover=image,
+                duration=_format_seconds(item.get("Duration")),
+                description=f"专辑：{album_name}" if album_name else "",
+                album=album_name,
+                file_hash=file_hash,
+                mix_song_id=str(item.get("MixSongID") or ""),
+                audio_url=audio_urls.get(file_hash, ""),
+                page_url=page_url,
+            )
+        )
+    return _dedupe(results)[:limit]
+
+
 def search_all(
     keyword: str,
     sources="all",
@@ -665,6 +1140,8 @@ def search_all(
         "douyin": search_douyin,
         "iqiyi": search_iqiyi,
         "netease": search_netease,
+        "qq": search_qq,
+        "kugou": search_kugou,
     }
     results = []
     errors = []

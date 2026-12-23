@@ -492,6 +492,7 @@ _MUSIC_SITES = (
     "audiomack.com",
     "jamendo.com",
     "music.163.com",
+    "y.qq.com",
 )
 
 _DRM_MUSIC_SITES = (

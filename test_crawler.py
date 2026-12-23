@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import io
 import json
@@ -209,6 +210,7 @@ class TestSiteDetection(unittest.TestCase):
             "https://soundcloud.com/a/b",
             "https://artist.bandcamp.com/track/x",
             "https://music.163.com/song?id=1",
+            "https://y.qq.com/n/ryqq/songDetail/001yS0N33yPm1B",
         ):
             self.assertTrue(ct._is_music_site(url), url)
         self.assertFalse(ct._is_music_site("https://example.com/a.mp3"))
@@ -2851,6 +2853,31 @@ class TestUnifiedDownload(unittest.TestCase):
                 ), \
                 mock.patch.object(core_mod, "log", lambda msg: logs.append(msg)):
             self.assertEqual(cli_mod.cmd_auto(args), 0)
+
+    def test_cmd_auto_treats_audio_response_as_music(self):
+        info = {
+            "kind": "video",
+            "final_url": "https://cdn.example/a.mp3",
+            "size": 10,
+            "content_type": "audio/mpeg",
+            "filename": "a.mp3",
+        }
+        args = cli_mod.build_parser().parse_args(
+            ["auto", "https://cdn.example/a.mp3"]
+        )
+        with mock.patch.object(cli_mod, "analyze_url", return_value=info), \
+                mock.patch.object(
+                    cli_mod,
+                    "download",
+                    return_value=core_mod.DownloadResult(True, 1, 0),
+                ) as download_mock, \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            self.assertEqual(cli_mod.cmd_auto(args), 0)
+        download_mock.assert_called_once()
+        self.assertEqual(download_mock.call_args[0][0], "music")
+        self.assertEqual(
+            download_mock.call_args[0][1], ["https://cdn.example/a.mp3"]
+        )
 
 
 class _JsonResp:
@@ -6131,6 +6158,10 @@ class TestSearch(unittest.TestCase):
             self.calls.append((url, kwargs))
             return TestSearch._Resp(self.payload, self.status)
 
+        def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return TestSearch._Resp(self.payload, self.status)
+
     def test_bilibili_search_parses_video_and_article(self):
         def fake_get_json(url, session, timeout, stealth, **kwargs):
             if kwargs["params"]["search_type"] == "video":
@@ -6451,18 +6482,27 @@ class TestSearch(unittest.TestCase):
         video = {"source": "bilibili", "kind": "video", "title": "B", "url": "https://b/1"}
         movie = {"source": "iqiyi", "kind": "video", "title": "I", "url": "https://i/1"}
         song = {"source": "netease", "kind": "music", "title": "M", "url": "https://music.163.com/song?id=1"}
+        qq_song = {"source": "qq", "kind": "music", "title": "Q", "url": "https://y.qq.com/n/ryqq/songDetail/1"}
+        kugou_song = {"source": "kugou", "kind": "music", "title": "K", "url": "https://www.kugou.com/mixsong/1.html"}
         opts = core_mod.DownloadOptions(stealth="off")
         with mock.patch.object(search_mod, "search_bilibili", return_value=[video]), \
                 mock.patch.object(search_mod, "search_douyin", side_effect=search_mod.SearchError("需要 Cookie")), \
                 mock.patch.object(search_mod, "search_iqiyi", return_value=[movie]), \
-                mock.patch.object(search_mod, "search_netease", return_value=[song]):
+                mock.patch.object(search_mod, "search_netease", return_value=[song]), \
+                mock.patch.object(search_mod, "search_qq", return_value=[qq_song]), \
+                mock.patch.object(search_mod, "search_kugou", return_value=[kugou_song]):
             outcome = search_mod.search_all("测试", sources="all", kind="all", opts=opts)
-        self.assertEqual(outcome["sources"], ["bilibili", "douyin", "iqiyi", "netease"])
+        self.assertEqual(
+            outcome["sources"],
+            ["bilibili", "douyin", "iqiyi", "netease", "qq", "kugou"],
+        )
         self.assertEqual(
             [item["source"] for item in outcome["results"]],
-            ["bilibili", "iqiyi", "netease"],
+            ["bilibili", "iqiyi", "netease", "qq", "kugou"],
         )
         self.assertEqual(outcome["label"]["netease"], "网易云音乐")
+        self.assertEqual(outcome["label"]["qq"], "QQ音乐")
+        self.assertEqual(outcome["label"]["kugou"], "酷狗音乐")
         self.assertEqual(len(outcome["errors"]), 1)
         self.assertEqual(outcome["errors"][0]["source"], "douyin")
         self.assertIn("Cookie", outcome["errors"][0]["message"])
@@ -6490,6 +6530,388 @@ class TestSearch(unittest.TestCase):
         )
         self.assertEqual(session.calls, [])
         self.assertEqual(calls, [])
+
+    def test_qq_search_signs_and_parses_songs(self):
+        class QQSession:
+            def __init__(self):
+                self.calls = []
+
+            def post(self, url, **kwargs):
+                self.calls.append(("post", url, kwargs))
+                return TestSearch._Resp(
+                    {
+                        "code": 0,
+                        "req": {
+                            "code": 0,
+                            "data": {
+                                "body": {
+                                    "song": {
+                                        "list": [
+                                            {
+                                                "mid": "mid1",
+                                                "id": 4835784,
+                                                "name": "<em>海阔天空</em>",
+                                                "interval": 324,
+                                                "singer": [
+                                                    {"name": "BEYOND"},
+                                                    {"name": "甲"},
+                                                ],
+                                                "album": {
+                                                    "mid": "alb1",
+                                                    "name": "乐与怒",
+                                                },
+                                            },
+                                            {
+                                                "mid": "mid2",
+                                                "id": 2,
+                                                "name": "第二首",
+                                                "interval": 1500,
+                                                "singer": [{"name": "歌手"}],
+                                                "album": {
+                                                    "mid": "",
+                                                    "name": "专辑二",
+                                                    "pic": "http://img.example/p.jpg",
+                                                },
+                                            },
+                                            {"name": "无 mid"},
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                    }
+                )
+
+            def get(self, url, **kwargs):
+                self.calls.append(("get", url, kwargs))
+                return TestSearch._Resp(
+                    {
+                        "code": 0,
+                        "req_0": {
+                            "code": 0,
+                            "data": {
+                                "sip": ["http://dl.example/"],
+                                "midurlinfo": [
+                                    {"songmid": "mid1", "purl": "a.m4a?vkey=1"},
+                                    {"songmid": "mid2", "purl": ""},
+                                ],
+                            },
+                        },
+                    }
+                )
+
+        session = QQSession()
+        opts = core_mod.DownloadOptions(stealth="off")
+        with mock.patch.object(search_mod.time, "time", return_value=1700000000), \
+                mock.patch.object(search_mod.secrets, "token_hex", return_value="a" * 40), \
+                mock.patch.object(search_mod.secrets, "token_bytes", side_effect=lambda n: b"A" * n):
+            out = search_mod.search_qq(
+                "海阔天空", page=1, limit=2, kind="music", opts=opts, session=session
+            )
+        self.assertEqual(len(out), 2)
+        first, second = out
+        self.assertEqual(first["source"], "qq")
+        self.assertEqual(first["kind"], "music")
+        self.assertEqual(first["title"], "海阔天空")
+        self.assertEqual(first["author"], "BEYOND / 甲")
+        self.assertEqual(first["url"], "https://y.qq.com/n/ryqq/songDetail/mid1")
+        self.assertEqual(
+            first["cover"],
+            "https://y.gtimg.cn/music/photo_new/T002R300x300M000alb1.jpg",
+        )
+        self.assertEqual(first["duration"], "05:24")
+        self.assertEqual(first["description"], "专辑：乐与怒")
+        self.assertEqual(first["album"], "乐与怒")
+        self.assertEqual(first["song_mid"], "mid1")
+        self.assertEqual(first["song_id"], "4835784")
+        self.assertEqual(first["audio_url"], "http://dl.example/a.m4a?vkey=1")
+        self.assertEqual(second["cover"], "https://img.example/p.jpg")
+        self.assertEqual(second["audio_url"], "")
+        self.assertEqual(second["duration"], "25:00")
+        method, call_url, kwargs = session.calls[0]
+        self.assertEqual(method, "post")
+        self.assertEqual(call_url, search_mod._QQ_SEARCH_URL)
+        headers = kwargs["headers"]
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertEqual(headers["Referer"], "http://y.qq.com")
+        self.assertEqual(headers["User-Agent"], search_mod._QQ_UA)
+        decoded_sign = base64.b64decode(headers["Sign"])
+        self.assertEqual(len(decoded_sign), 32)
+        self.assertEqual(decoded_sign[:12], b"N" * 12)
+        self.assertEqual(len(base64.b64decode(headers["Mask"])) % 8, 0)
+        body = json.loads(kwargs["data"])
+        self.assertEqual(body["comm"]["OpenUDID"], "a" * 40)
+        self.assertEqual(body["comm"]["tmeAppID"], "qqmusic")
+        req = body["req"]
+        self.assertEqual(req["module"], "music.search.SearchCgiService")
+        self.assertEqual(req["method"], "DoSearchForQQMusicDesktop")
+        self.assertEqual(req["param"]["query"], "海阔天空")
+        self.assertEqual(req["param"]["num_per_page"], 2)
+        self.assertEqual(req["param"]["page_num"], 1)
+        get_method, get_url, get_kwargs = session.calls[1]
+        self.assertEqual(get_method, "get")
+        self.assertEqual(get_url, search_mod._QQ_VKEY_URL)
+        self.assertEqual(
+            get_kwargs["headers"]["Referer"], "https://y.qq.com/"
+        )
+        vkey_data = json.loads(get_kwargs["params"]["data"])
+        self.assertEqual(
+            vkey_data["req_0"]["param"]["songmid"], ["mid1", "mid2"]
+        )
+        self.assertEqual(vkey_data["req_0"]["param"]["songtype"], [0, 0])
+        no_calls = QQSession()
+        self.assertEqual(
+            search_mod.search_qq(
+                "海阔天空", kind="video", opts=opts, session=no_calls
+            ),
+            [],
+        )
+        self.assertEqual(no_calls.calls, [])
+        with self.assertRaises(search_mod.SearchError):
+            search_mod.search_qq(" ", opts=opts, session=no_calls)
+
+    def test_qq_search_errors_and_vkey_fallback(self):
+        opts = core_mod.DownloadOptions(stealth="off")
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_qq(
+                "测试", opts=opts, session=self._Session({}, status=500)
+            )
+        self.assertIn("HTTP 500", str(caught.exception))
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_qq(
+                "测试",
+                opts=opts,
+                session=self._Session({"code": -1, "message": "bad"}),
+            )
+        self.assertIn("code=-1", str(caught.exception))
+        self.assertIn("bad", str(caught.exception))
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_qq(
+                "测试",
+                opts=opts,
+                session=self._Session(
+                    {"code": 0, "req": {"code": 2001, "message": "limited"}}
+                ),
+            )
+        self.assertIn("code=2001", str(caught.exception))
+        self.assertIn("limited", str(caught.exception))
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_qq(
+                "测试", opts=opts, session=self._Session(["bad"])
+            )
+        self.assertIn("返回数据格式异常", str(caught.exception))
+
+        class VkeyFailSession:
+            def __init__(self):
+                self.calls = []
+
+            def post(self, url, **kwargs):
+                self.calls.append(("post", url, kwargs))
+                return TestSearch._Resp(
+                    {
+                        "code": 0,
+                        "req": {
+                            "code": 0,
+                            "data": {
+                                "body": {
+                                    "song": {
+                                        "list": [
+                                            {
+                                                "mid": "mid1",
+                                                "name": "歌",
+                                                "interval": 60,
+                                                "singer": [{"name": "手"}],
+                                            }
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                    }
+                )
+
+            def get(self, url, **kwargs):
+                raise OSError("vkey down")
+
+        with mock.patch.object(search_mod.time, "time", return_value=1700000000), \
+                mock.patch.object(search_mod.secrets, "token_hex", return_value="b" * 40), \
+                mock.patch.object(search_mod.secrets, "token_bytes", side_effect=lambda n: b"B" * n):
+            out = search_mod.search_qq(
+                "歌", opts=opts, session=VkeyFailSession()
+            )
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["audio_url"], "")
+        self.assertEqual(out[0]["duration"], "01:00")
+
+    def test_kugou_search_parses_songs_and_audio_urls(self):
+        class KugouSession:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                if url == search_mod._KUGOU_SEARCH_URL:
+                    return TestSearch._Resp(
+                        {
+                            "status": 1,
+                            "error_code": 0,
+                            "error_msg": "",
+                            "data": {
+                                "total": 2,
+                                "lists": [
+                                    {
+                                        "SongName": "<em>晴天</em>",
+                                        "SingerName": "周杰伦",
+                                        "AlbumName": "叶惠美",
+                                        "Duration": 269,
+                                        "FileHash": "hash1",
+                                        "MixSongID": 32100650,
+                                        "Image": "http://imge.kugou.com/stdmusic/{size}/a.jpg",
+                                    },
+                                    {
+                                        "SongName": "第二首",
+                                        "SingerName": "甲/乙",
+                                        "AlbumName": "",
+                                        "Duration": 65,
+                                        "FileHash": "",
+                                        "HQFileHash": "hash2",
+                                        "trans_param": {
+                                            "union_cover": "http://imge.kugou.com/stdmusic/{size}/b.jpg"
+                                        },
+                                    },
+                                    {"SongName": "无 hash"},
+                                    "bad",
+                                ],
+                            },
+                        }
+                    )
+                if url == search_mod._KUGOU_PLAY_URL:
+                    file_hash = kwargs["params"]["hash"]
+                    url_value = (
+                        "https://sharefs.example/a.mp3"
+                        if file_hash == "hash1"
+                        else ""
+                    )
+                    return TestSearch._Resp({"url": url_value})
+                raise AssertionError(url)
+
+        session = KugouSession()
+        opts = core_mod.DownloadOptions(stealth="off")
+        out = search_mod.search_kugou(
+            "晴天", page=2, limit=5, kind="music", opts=opts, session=session
+        )
+        self.assertEqual(len(out), 2)
+        first, second = out
+        self.assertEqual(first["source"], "kugou")
+        self.assertEqual(first["kind"], "music")
+        self.assertEqual(first["title"], "晴天")
+        self.assertEqual(first["author"], "周杰伦")
+        self.assertEqual(first["album"], "叶惠美")
+        self.assertEqual(first["description"], "专辑：叶惠美")
+        self.assertEqual(first["duration"], "04:29")
+        self.assertEqual(
+            first["cover"],
+            "https://imge.kugou.com/stdmusic/400/a.jpg",
+        )
+        self.assertEqual(first["url"], "https://www.kugou.com/mixsong/32100650.html")
+        self.assertEqual(first["file_hash"], "hash1")
+        self.assertEqual(first["mix_song_id"], "32100650")
+        self.assertEqual(first["audio_url"], "https://sharefs.example/a.mp3")
+        self.assertEqual(second["author"], "甲/乙")
+        self.assertEqual(second["duration"], "01:05")
+        self.assertEqual(second["url"], "https://www.kugou.com/song/#hash=hash2")
+        self.assertEqual(second["file_hash"], "hash2")
+        self.assertEqual(
+            second["cover"],
+            "https://imge.kugou.com/stdmusic/400/b.jpg",
+        )
+        self.assertEqual(second["audio_url"], "")
+        self.assertEqual(second["description"], "")
+        search_calls = [
+            (url, kwargs)
+            for url, kwargs in session.calls
+            if url == search_mod._KUGOU_SEARCH_URL
+        ]
+        self.assertEqual(len(search_calls), 1)
+        self.assertEqual(
+            search_calls[0][1]["params"],
+            {"platform": "WebFilter", "keyword": "晴天", "page": 2, "pagesize": 5},
+        )
+        self.assertEqual(
+            search_calls[0][1]["headers"]["Referer"], "https://www.kugou.com/"
+        )
+        play_calls = [
+            kwargs
+            for url, kwargs in session.calls
+            if url == search_mod._KUGOU_PLAY_URL
+        ]
+        self.assertEqual(
+            {call["params"]["hash"] for call in play_calls}, {"hash1", "hash2"}
+        )
+        self.assertTrue(all(call["params"]["cmd"] == "playInfo" for call in play_calls))
+        self.assertTrue(
+            all(call["headers"]["Referer"] == "https://m.kugou.com/" for call in play_calls)
+        )
+        no_calls = KugouSession()
+        self.assertEqual(
+            search_mod.search_kugou(
+                "晴天", kind="image", opts=opts, session=no_calls
+            ),
+            [],
+        )
+        self.assertEqual(no_calls.calls, [])
+        with self.assertRaises(search_mod.SearchError):
+            search_mod.search_kugou(" ", opts=opts, session=no_calls)
+
+    def test_kugou_search_errors(self):
+        opts = core_mod.DownloadOptions(stealth="off")
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_kugou(
+                "测试", opts=opts, session=self._Session({}, status=500)
+            )
+        self.assertIn("HTTP 500", str(caught.exception))
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_kugou(
+                "测试",
+                opts=opts,
+                session=self._Session(
+                    {"status": 0, "error_code": 20006, "error_msg": "err"}
+                ),
+            )
+        self.assertIn("code=20006", str(caught.exception))
+        self.assertIn("err", str(caught.exception))
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_kugou(
+                "测试", opts=opts, session=self._Session(["bad"])
+            )
+        self.assertIn("返回数据格式异常", str(caught.exception))
+
+        class PlayFailSession:
+            def get(self, url, **kwargs):
+                if url == search_mod._KUGOU_SEARCH_URL:
+                    return TestSearch._Resp(
+                        {
+                            "status": 1,
+                            "error_code": 0,
+                            "data": {
+                                "lists": [
+                                    {
+                                        "SongName": "歌",
+                                        "SingerName": "手",
+                                        "Duration": 60,
+                                        "FileHash": "hash1",
+                                    }
+                                ]
+                            },
+                        }
+                    )
+                return TestSearch._Resp({}, status=500)
+
+        out = search_mod.search_kugou(
+            "歌", opts=opts, session=PlayFailSession()
+        )
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["audio_url"], "")
 
     def test_cli_search_json_and_main_route(self):
         parser = cli_mod.build_parser()
@@ -6572,6 +6994,12 @@ class TestSearch(unittest.TestCase):
             any("[网易云音乐·音乐]" in line and "歌曲一" in line for line in music_logs),
             music_logs,
         )
+        for source in ("qq", "kugou"):
+            args_more = parser.parse_args(
+                ["search", "歌", "--source", source, "--kind", "music"]
+            )
+            self.assertEqual(args_more.source, source)
+            self.assertEqual(args_more.kind, "music")
         out3 = io.StringIO()
         with mock.patch.object(sys, "argv", ["CrawlerTool.py", "search", "测试", "--json"]), \
                 mock.patch.object(search_mod, "search_all", return_value=outcome) as all_mock:
@@ -7954,10 +8382,20 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertEqual(
                         win.search_kind_combo.findData("music"), 3
                     )
+                    self.assertEqual(win.search_source_combo.findData("qq"), 5)
+                    self.assertEqual(win.search_source_combo.findData("kugou"), 6)
                     self.assertEqual(gui._search_source_name("netease"), "网易云音乐")
+                    self.assertEqual(gui._search_source_name("qq"), "QQ音乐")
+                    self.assertEqual(gui._search_source_name("kugou"), "酷狗音乐")
                     self.assertEqual(gui._search_kind_name("music"), "音乐")
                     self.assertEqual(
                         gui.SEARCH_REFERERS["netease"], "https://music.163.com/"
+                    )
+                    self.assertEqual(
+                        gui.SEARCH_REFERERS["qq"], "https://y.qq.com/"
+                    )
+                    self.assertEqual(
+                        gui.SEARCH_REFERERS["kugou"], "https://www.kugou.com/"
                     )
                     with mock.patch.object(win, "_load_preview_image") as load:
                         win._populate_search_results([song])
@@ -7975,6 +8413,16 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertEqual(
                         win._search_download_entries(row), [song["url"]]
                     )
+                    song_direct = dict(
+                        song,
+                        source="qq",
+                        audio_url="https://dl.example/a.m4a",
+                    )
+                    self.assertEqual(
+                        win._search_download_entries(song_direct),
+                        ["https://dl.example/a.m4a"],
+                    )
+                    self.assertEqual(win._search_result_link(song_direct), song["url"])
                     self.assertEqual(win._search_result_link(song), song["url"])
                     argv = win.build_search_cli_args("歌", "netease", "music")
                     self.assertIn("--source", argv)

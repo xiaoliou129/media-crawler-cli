@@ -223,7 +223,12 @@ def cmd_auto(args: argparse.Namespace) -> int:
             failed = True
             continue
 
-        music_site = _is_music_site(info["final_url"]) and args.method != "ffmpeg"
+        audio_url = kind == "video" and str(
+            info.get("content_type") or ""
+        ).startswith("audio/")
+        music_site = (
+            _is_music_site(info["final_url"]) or audio_url
+        ) and args.method != "ffmpeg"
         if music_site and not args.images_only:
             log("       [音乐] 检测到音乐站点, 将按音频下载 (含标签/封面)")
 
@@ -1088,12 +1093,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # search
     p_search = sub.add_parser(
-        "search", parents=[common], help="搜索 B 站 / 抖音 / 爱奇艺的视频与图片、网易云音乐的音乐"
+        "search",
+        parents=[common],
+        help="搜索 B 站 / 抖音 / 爱奇艺的视频与图片、网易云音乐 / QQ 音乐 / 酷狗音乐的音乐",
     )
     p_search.add_argument("keyword", nargs="+", help="搜索关键词")
     p_search.add_argument(
         "--source",
-        choices=["all", "bilibili", "douyin", "iqiyi", "netease"],
+        choices=["all", "bilibili", "douyin", "iqiyi", "netease", "qq", "kugou"],
         default="all",
         help="搜索来源 (默认 all 全部)",
     )

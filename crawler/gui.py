@@ -274,6 +274,8 @@ SEARCH_SOURCE_LABELS = {
     "douyin": "抖音",
     "iqiyi": "爱奇艺",
     "netease": "网易云音乐",
+    "qq": "QQ音乐",
+    "kugou": "酷狗音乐",
 }
 SEARCH_KIND_LABELS = {"video": "视频", "image": "图片", "music": "音乐"}
 SEARCH_REFERERS = {
@@ -281,6 +283,8 @@ SEARCH_REFERERS = {
     "douyin": "https://www.douyin.com/",
     "iqiyi": "https://www.iqiyi.com/",
     "netease": "https://music.163.com/",
+    "qq": "https://y.qq.com/",
+    "kugou": "https://www.kugou.com/",
 }
 DEFAULT_PREVIEW_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1041,7 +1045,7 @@ class CrawlerWindow(QMainWindow):
         layout.addWidget(_make_label("搜索", "pageTitle"))
         layout.addWidget(
             _make_label(
-                "通过 B 站、抖音、爱奇艺与网易云音乐搜索视频、图片与音乐，可勾选结果直接下载或在线预览。",
+                "通过 B 站、抖音、爱奇艺、网易云音乐、QQ 音乐与酷狗音乐搜索视频、图片与音乐，可勾选结果直接下载或在线预览。",
                 "hint",
             )
         )
@@ -1063,6 +1067,8 @@ class CrawlerWindow(QMainWindow):
                 ("抖音", "douyin"),
                 ("爱奇艺", "iqiyi"),
                 ("网易云音乐", "netease"),
+                ("QQ 音乐", "qq"),
+                ("酷狗音乐", "kugou"),
             ],
             "all",
         )
@@ -2208,7 +2214,9 @@ class CrawlerWindow(QMainWindow):
                 for url in data.get("image_urls") or []
                 if str(url or "").strip()
             ]
-        url = str(data.get("url") or "").strip()
+        url = str(data.get("audio_url") or "").strip() or str(
+            data.get("url") or ""
+        ).strip()
         return [url] if url else []
 
     def _collect_search_download_entries(self, items):
