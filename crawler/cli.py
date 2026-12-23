@@ -926,7 +926,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         return 1 if errors and not results else 0
     log(f"[搜索] 关键词: {keyword}")
     labels = outcome.get("label") or {}
-    kind_labels = {"video": "视频", "image": "图片"}
+    kind_labels = {"video": "视频", "image": "图片", "music": "音乐"}
     for index, item in enumerate(results, 1):
         source = labels.get(item.get("source"), item.get("source") or "")
         kind = kind_labels.get(item.get("kind"), item.get("kind") or "")
@@ -1088,18 +1088,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     # search
     p_search = sub.add_parser(
-        "search", parents=[common], help="搜索 B 站 / 抖音 / 爱奇艺的视频与图片"
+        "search", parents=[common], help="搜索 B 站 / 抖音 / 爱奇艺的视频与图片、网易云音乐的音乐"
     )
     p_search.add_argument("keyword", nargs="+", help="搜索关键词")
     p_search.add_argument(
         "--source",
-        choices=["all", "bilibili", "douyin", "iqiyi"],
+        choices=["all", "bilibili", "douyin", "iqiyi", "netease"],
         default="all",
         help="搜索来源 (默认 all 全部)",
     )
     p_search.add_argument(
         "--kind",
-        choices=["all", "video", "image"],
+        choices=["all", "video", "image", "music"],
         default="all",
         help="结果类型 (默认 all 全部)",
     )

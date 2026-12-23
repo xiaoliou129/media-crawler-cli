@@ -6343,15 +6343,126 @@ class TestSearch(unittest.TestCase):
         self.assertIn("sessionid=fileval", headers["Cookie"])
         self.assertNotIn("other=", headers["Cookie"])
 
+    def test_netease_search_parses_songs_and_filters_kind(self):
+        payload = {
+            "code": 200,
+            "result": {
+                "songs": [
+                    {
+                        "id": 347230,
+                        "name": "海阔天空",
+                        "dt": 326000,
+                        "ar": [{"name": "Beyond"}],
+                        "al": {
+                            "name": "乐与怒",
+                            "picUrl": "http://p1.music.126.net/a.jpg",
+                        },
+                        "pop": 100,
+                    },
+                    {
+                        "id": 2,
+                        "name": "合唱",
+                        "dt": 65000,
+                        "ar": [
+                            {
+                                "name": "甲",
+                                "img1v1Url": "http://p1.music.126.net/artist.jpg",
+                            },
+                            {"name": "乙"},
+                        ],
+                        "al": {"name": "专辑二"},
+                    },
+                    {"name": "无 ID"},
+                ]
+            },
+        }
+        session = self._Session(payload)
+        opts = core_mod.DownloadOptions(stealth="off")
+        out = search_mod.search_netease("海阔天空", opts=opts, session=session)
+        self.assertEqual(len(out), 2)
+        first, second = out
+        self.assertEqual(first["source"], "netease")
+        self.assertEqual(first["kind"], "music")
+        self.assertEqual(first["title"], "海阔天空")
+        self.assertEqual(first["author"], "Beyond")
+        self.assertEqual(first["url"], "https://music.163.com/song?id=347230")
+        self.assertEqual(first["cover"], "https://p1.music.126.net/a.jpg")
+        self.assertEqual(first["duration"], "05:26")
+        self.assertEqual(first["description"], "专辑：乐与怒")
+        self.assertEqual(first["album"], "乐与怒")
+        self.assertEqual(first["song_id"], "347230")
+        self.assertEqual(first["play_count"], 100)
+        self.assertEqual(second["author"], "甲 / 乙")
+        self.assertEqual(second["cover"], "https://p1.music.126.net/artist.jpg")
+        self.assertEqual(second["duration"], "01:05")
+        self.assertEqual(second["description"], "专辑：专辑二")
+        self.assertEqual(second["url"], "https://music.163.com/song?id=2")
+        call_url, kwargs = session.calls[0]
+        self.assertEqual(call_url, search_mod._NETEASE_SEARCH_URL)
+        self.assertEqual(
+            kwargs["params"],
+            {"s": "海阔天空", "type": 1, "limit": 20, "offset": 0},
+        )
+        self.assertEqual(kwargs["headers"]["Referer"], "https://music.163.com/")
+        self.assertIn("User-Agent", kwargs["headers"])
+        no_calls = self._Session(payload)
+        self.assertEqual(
+            search_mod.search_netease(
+                "海阔天空", kind="video", opts=opts, session=no_calls
+            ),
+            [],
+        )
+        self.assertEqual(no_calls.calls, [])
+        page_session = self._Session({"code": 200, "result": {"songs": []}})
+        search_mod.search_netease(
+            "海阔天空", page=2, limit=5, kind="music", opts=opts, session=page_session
+        )
+        self.assertEqual(
+            page_session.calls[0][1]["params"],
+            {"s": "海阔天空", "type": 1, "limit": 5, "offset": 5},
+        )
+
+    def test_netease_search_errors(self):
+        opts = core_mod.DownloadOptions(stealth="off")
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_netease(
+                "测试", opts=opts, session=self._Session({}, status=500)
+            )
+        self.assertIn("HTTP 500", str(caught.exception))
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_netease(
+                "测试",
+                opts=opts,
+                session=self._Session({"code": 400, "message": "参数错误"}),
+            )
+        self.assertIn("code=400", str(caught.exception))
+        self.assertIn("参数错误", str(caught.exception))
+        with self.assertRaises(search_mod.SearchError) as caught:
+            search_mod.search_netease(
+                "测试", opts=opts, session=self._Session(["bad"])
+            )
+        self.assertIn("返回数据格式异常", str(caught.exception))
+        with mock.patch.object(search_mod, "_source_list", return_value=["netease"]), \
+                mock.patch.object(search_mod, "search_netease", return_value=[]):
+            with self.assertRaises(search_mod.SearchError):
+                search_mod.search_all("测试", sources="netease", kind="audio", opts=opts)
+
     def test_search_all_partial_failure_and_invalid_source(self):
         video = {"source": "bilibili", "kind": "video", "title": "B", "url": "https://b/1"}
         movie = {"source": "iqiyi", "kind": "video", "title": "I", "url": "https://i/1"}
+        song = {"source": "netease", "kind": "music", "title": "M", "url": "https://music.163.com/song?id=1"}
         opts = core_mod.DownloadOptions(stealth="off")
         with mock.patch.object(search_mod, "search_bilibili", return_value=[video]), \
                 mock.patch.object(search_mod, "search_douyin", side_effect=search_mod.SearchError("需要 Cookie")), \
-                mock.patch.object(search_mod, "search_iqiyi", return_value=[movie]):
+                mock.patch.object(search_mod, "search_iqiyi", return_value=[movie]), \
+                mock.patch.object(search_mod, "search_netease", return_value=[song]):
             outcome = search_mod.search_all("测试", sources="all", kind="all", opts=opts)
-        self.assertEqual([item["source"] for item in outcome["results"]], ["bilibili", "iqiyi"])
+        self.assertEqual(outcome["sources"], ["bilibili", "douyin", "iqiyi", "netease"])
+        self.assertEqual(
+            [item["source"] for item in outcome["results"]],
+            ["bilibili", "iqiyi", "netease"],
+        )
+        self.assertEqual(outcome["label"]["netease"], "网易云音乐")
         self.assertEqual(len(outcome["errors"]), 1)
         self.assertEqual(outcome["errors"][0]["source"], "douyin")
         self.assertIn("Cookie", outcome["errors"][0]["message"])
@@ -6359,6 +6470,26 @@ class TestSearch(unittest.TestCase):
             search_mod.search_all("测试", sources="unknown", opts=opts)
         with self.assertRaises(search_mod.SearchError):
             search_mod.search_all(" ", opts=opts)
+
+    def test_search_music_skips_video_sources_without_requests(self):
+        opts = core_mod.DownloadOptions(stealth="off")
+        session = self._Session()
+        calls = []
+        with mock.patch.object(search_mod.bili_mod, "_get_json", side_effect=lambda *a, **k: calls.append("bili")):
+            self.assertEqual(
+                search_mod.search_bilibili("歌", kind="music", opts=opts, session=session),
+                [],
+            )
+        self.assertEqual(
+            search_mod.search_iqiyi("歌", kind="music", opts=opts, session=session),
+            [],
+        )
+        self.assertEqual(
+            search_mod.search_douyin("歌", kind="music", opts=opts, session=session),
+            [],
+        )
+        self.assertEqual(session.calls, [])
+        self.assertEqual(calls, [])
 
     def test_cli_search_json_and_main_route(self):
         parser = cli_mod.build_parser()
@@ -6412,6 +6543,34 @@ class TestSearch(unittest.TestCase):
         self.assertTrue(
             any("https://www.bilibili.com/video/BV1xx411c7mD" in line for line in logs),
             logs,
+        )
+        args_music = parser.parse_args(
+            ["search", "歌", "--source", "netease", "--kind", "music"]
+        )
+        self.assertEqual(args_music.source, "netease")
+        self.assertEqual(args_music.kind, "music")
+        music_outcome = {
+            "keyword": "歌",
+            "results": [
+                {
+                    "source": "netease",
+                    "kind": "music",
+                    "title": "歌曲一",
+                    "author": "歌手",
+                    "url": "https://music.163.com/song?id=1",
+                }
+            ],
+            "errors": [],
+            "label": search_mod._SOURCE_LABELS,
+        }
+        music_logs = []
+        with mock.patch.object(search_mod, "search_all", return_value=music_outcome), \
+                mock.patch.object(core_mod, "log", music_logs.append):
+            rc_music = cli_mod.cmd_search(args_music)
+        self.assertEqual(rc_music, 0)
+        self.assertTrue(
+            any("[网易云音乐·音乐]" in line and "歌曲一" in line for line in music_logs),
+            music_logs,
         )
         out3 = io.StringIO()
         with mock.patch.object(sys, "argv", ["CrawlerTool.py", "search", "测试", "--json"]), \
@@ -7762,6 +7921,66 @@ class TestGuiMetadata(unittest.TestCase):
                     ) as create_menu:
                         win._show_search_context_menu(QPoint(-10, -10))
                     self.assertFalse(create_menu.called)
+                finally:
+                    win.close()
+                    app.processEvents()
+
+    def test_search_page_music_source_kind_preview_and_download_entries(self):
+        gui = self.gui
+        app = self.app
+        song = {
+            "source": "netease",
+            "kind": "music",
+            "title": "海阔天空",
+            "author": "Beyond",
+            "url": "https://music.163.com/song?id=347230",
+            "cover": "https://p1.music.126.net/a.jpg",
+            "duration": "05:26",
+            "description": "专辑：乐与怒",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    win.nav.setCurrentRow(1)
+                    app.processEvents()
+                    self.assertEqual(
+                        win.search_source_combo.findData("netease"), 4
+                    )
+                    self.assertEqual(
+                        win.search_kind_combo.findData("music"), 3
+                    )
+                    self.assertEqual(gui._search_source_name("netease"), "网易云音乐")
+                    self.assertEqual(gui._search_kind_name("music"), "音乐")
+                    self.assertEqual(
+                        gui.SEARCH_REFERERS["netease"], "https://music.163.com/"
+                    )
+                    with mock.patch.object(win, "_load_preview_image") as load:
+                        win._populate_search_results([song])
+                    app.processEvents()
+                    load.assert_called_once_with(
+                        "https://p1.music.126.net/a.jpg", "netease"
+                    )
+                    self.assertEqual(win.search_result_list.count(), 1)
+                    row = win.search_result_list.item(0)
+                    self.assertIn("[网易云音乐/音乐]", row.text())
+                    self.assertIn("海阔天空", row.text())
+                    self.assertIn("Beyond", row.text())
+                    self.assertIn("网易云音乐 · 音乐", win.search_preview_meta.text())
+                    self.assertEqual(win._search_preview_url(song), song["cover"])
+                    self.assertEqual(
+                        win._search_download_entries(row), [song["url"]]
+                    )
+                    self.assertEqual(win._search_result_link(song), song["url"])
+                    argv = win.build_search_cli_args("歌", "netease", "music")
+                    self.assertIn("--source", argv)
+                    self.assertIn("netease", argv)
+                    self.assertIn("--kind", argv)
+                    self.assertIn("music", argv)
                 finally:
                     win.close()
                     app.processEvents()

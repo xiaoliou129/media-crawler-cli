@@ -14,12 +14,14 @@ __all__ = [
     "search_bilibili",
     "search_iqiyi",
     "search_douyin",
+    "search_netease",
     "search_all",
 ]
 
 _BILI_SEARCH_URL = "https://api.bilibili.com/x/web-interface/search/type"
 _IQIYI_SEARCH_URL = "https://mesh.if.iqiyi.com/portal/lw/search/homePageV3"
 _DOUYIN_SEARCH_URL = "https://www.douyin.com/aweme/v1/web/general/search/single/"
+_NETEASE_SEARCH_URL = "https://music.163.com/api/cloudsearch/pc"
 _SOURCE_ALIASES = {
     "all": "all",
     "bilibili": "bilibili",
@@ -29,11 +31,16 @@ _SOURCE_ALIASES = {
     "抖音": "douyin",
     "iqiyi": "iqiyi",
     "爱奇艺": "iqiyi",
+    "netease": "netease",
+    "网易云": "netease",
+    "网易云音乐": "netease",
+    "163": "netease",
 }
 _SOURCE_LABELS = {
     "bilibili": "B站",
     "douyin": "抖音",
     "iqiyi": "爱奇艺",
+    "netease": "网易云音乐",
 }
 
 
@@ -128,7 +135,7 @@ def _source_list(sources) -> list[str]:
         if not source:
             continue
         if source == "all":
-            return ["bilibili", "douyin", "iqiyi"]
+            return ["bilibili", "douyin", "iqiyi", "netease"]
         if source not in selected:
             selected.append(source)
     return selected
@@ -146,9 +153,11 @@ def search_bilibili(
     keyword = str(keyword or "").strip()
     if not keyword:
         raise SearchError("请输入搜索关键词")
+    kind = (kind or "all").lower()
+    if kind == "music":
+        return []
     opts = opts or DownloadOptions()
     session = session or opts.session()
-    kind = (kind or "all").lower()
     page = max(1, int(page or 1))
     limit = max(1, int(limit or 20))
     headers = {"User-Agent": opts.ua or DEFAULT_UA, "Referer": "https://www.bilibili.com/"}
@@ -280,7 +289,7 @@ def search_iqiyi(
     if not keyword:
         raise SearchError("请输入搜索关键词")
     kind = (kind or "all").lower()
-    if kind == "image":
+    if kind in ("image", "music"):
         return []
     opts = opts or DownloadOptions()
     session = session or opts.session()
@@ -440,6 +449,9 @@ def search_douyin(
     keyword = str(keyword or "").strip()
     if not keyword:
         raise SearchError("请输入搜索关键词")
+    kind = (kind or "all").lower()
+    if kind == "music":
+        return []
     opts = opts or DownloadOptions()
     cookie_header = _douyin_cookie_header(opts)
     if not cookie_header:
@@ -448,7 +460,6 @@ def search_douyin(
         )
     page = max(1, int(page or 1))
     limit = max(1, int(limit or 20))
-    kind = (kind or "all").lower()
     offset = (page - 1) * limit
     params = {
         "keyword": keyword,
@@ -536,6 +547,100 @@ def search_douyin(
     return _dedupe(results)[:limit]
 
 
+def search_netease(
+    keyword: str,
+    page: int = 1,
+    limit: int = 20,
+    *,
+    kind: str = "all",
+    opts: DownloadOptions | None = None,
+    session=None,
+) -> list[dict]:
+    keyword = str(keyword or "").strip()
+    if not keyword:
+        raise SearchError("请输入搜索关键词")
+    kind = (kind or "all").lower()
+    if kind not in ("all", "music"):
+        return []
+    opts = opts or DownloadOptions()
+    session = session or opts.session()
+    page = max(1, int(page or 1))
+    limit = max(1, int(limit or 20))
+    params = {
+        "s": keyword,
+        "type": 1,
+        "limit": min(limit, 50),
+        "offset": (page - 1) * limit,
+    }
+    headers = {
+        "User-Agent": opts.ua or DEFAULT_UA,
+        "Referer": "https://music.163.com/",
+        "Accept": "application/json, text/plain, */*",
+    }
+    try:
+        response = session.get(
+            _NETEASE_SEARCH_URL, params=params, headers=headers, timeout=opts.timeout
+        )
+        status = int(getattr(response, "status_code", 200) or 200)
+        if status >= 400:
+            raise SearchError(f"接口请求失败: HTTP {status}")
+        payload = response.json()
+    except SearchError:
+        raise
+    except Exception as exc:
+        raise SearchError(f"网易云音乐搜索失败: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SearchError("网易云音乐搜索失败: 返回数据格式异常")
+    code = payload.get("code")
+    if code not in (None, 200, "200"):
+        message = payload.get("message") or payload.get("msg") or ""
+        raise SearchError(f"网易云音乐搜索失败: code={code} {message}".strip())
+    result = payload.get("result")
+    songs = result.get("songs") if isinstance(result, dict) else payload.get("songs")
+    results = []
+    for song in songs or []:
+        if not isinstance(song, dict):
+            continue
+        song_id = song.get("id") or song.get("song_id")
+        if not song_id:
+            continue
+        artists = song.get("ar") or song.get("artists") or []
+        artist_names = []
+        for artist in artists:
+            if isinstance(artist, dict):
+                name = str(artist.get("name") or "").strip()
+                if name and name not in artist_names:
+                    artist_names.append(name)
+        album = song.get("al") or song.get("album") or {}
+        if not isinstance(album, dict):
+            album = {}
+        album_name = str(album.get("name") or song.get("album_name") or "").strip()
+        cover = album.get("picUrl") or album.get("pic_url") or ""
+        if not cover:
+            for artist in artists:
+                if not isinstance(artist, dict):
+                    continue
+                cover = artist.get("img1v1Url") or artist.get("avatar") or ""
+                if cover:
+                    break
+        results.append(
+            _make_result(
+                "netease",
+                "music",
+                song.get("name"),
+                author=" / ".join(artist_names),
+                url=f"https://music.163.com/song?id={song_id}",
+                cover=cover,
+                duration=_format_duration(song.get("dt") or song.get("duration")),
+                description=f"专辑：{album_name}" if album_name else "",
+                play_count=song.get("pop") if song.get("pop") is not None else "",
+                album=album_name,
+                song_id=str(song_id),
+            )
+        )
+    return _dedupe(results)[:limit]
+
+
 def search_all(
     keyword: str,
     sources="all",
@@ -553,12 +658,13 @@ def search_all(
     if not selected:
         raise SearchError("不支持的搜索来源")
     kind = (kind or "all").lower()
-    if kind not in ("all", "video", "image"):
+    if kind not in ("all", "video", "image", "music"):
         raise SearchError("不支持的搜索类型")
     handlers = {
         "bilibili": search_bilibili,
         "douyin": search_douyin,
         "iqiyi": search_iqiyi,
+        "netease": search_netease,
     }
     results = []
     errors = []
