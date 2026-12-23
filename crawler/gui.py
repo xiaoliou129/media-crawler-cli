@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -1122,6 +1123,12 @@ class CrawlerWindow(QMainWindow):
         self.search_result_list.currentItemChanged.connect(
             self._on_search_current_changed
         )
+        self.search_result_list.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.search_result_list.customContextMenuRequested.connect(
+            self._show_search_context_menu
+        )
         body.addWidget(self.search_result_list, 1)
         preview_panel = QFrame()
         preview_panel.setObjectName("previewPanel")
@@ -2136,8 +2143,11 @@ class CrawlerWindow(QMainWindow):
         self.search_result_list.blockSignals(False)
         self._update_search_count()
 
-    def _preview_search_item(self, item):
+    def _search_item_data(self, item):
         data = item.data(Qt.ItemDataRole.UserRole) if isinstance(item, QListWidgetItem) else item
+        return data if isinstance(data, dict) else None
+
+    def _search_result_link(self, data):
         if not isinstance(data, dict):
             return ""
         url = str(data.get("url") or data.get("cover") or "").strip()
@@ -2145,6 +2155,13 @@ class CrawlerWindow(QMainWindow):
             images = data.get("image_urls") or []
             if images:
                 url = str(images[0] or "").strip()
+        return url
+
+    def _preview_search_item(self, item):
+        data = self._search_item_data(item)
+        if data is None:
+            return ""
+        url = self._search_result_link(data)
         if not url:
             self.search_status_label.setText("该结果没有可预览的链接")
             return ""
@@ -2156,6 +2173,84 @@ class CrawlerWindow(QMainWindow):
         title = str(data.get("title") or url)
         self.search_status_label.setText(f"正在浏览器中预览：{title}")
         return url
+
+    def _copy_search_item_link(self, item):
+        data = self._search_item_data(item)
+        url = self._search_result_link(data)
+        if not url:
+            self.search_status_label.setText("该结果没有可复制的链接")
+            return ""
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(url)
+        self.search_status_label.setText(f"已复制链接：{url}")
+        return url
+
+    def _search_download_entries(self, item):
+        data = self._search_item_data(item)
+        if data is None:
+            return []
+        if (
+            data.get("source") == "bilibili"
+            and data.get("kind") == "image"
+            and data.get("image_urls")
+        ):
+            return [
+                str(url).strip()
+                for url in data.get("image_urls") or []
+                if str(url or "").strip()
+            ]
+        url = str(data.get("url") or "").strip()
+        return [url] if url else []
+
+    def _collect_search_download_entries(self, items):
+        entries = []
+        seen = set()
+        for item in items:
+            for url in self._search_download_entries(item):
+                if url and url not in seen:
+                    seen.add(url)
+                    entries.append(url)
+        return entries
+
+    def _begin_search_download(self, entries, status, count):
+        self.settings = self.collect_settings()
+        cli_args = self.build_cli_args(entries, force_dry_run=False)
+        self._launch_worker(cli_args, mode="download", status=status)
+        self.search_status_label.setText(
+            f"已开始下载 {count} 项结果，可在「爬取」页查看进度与日志"
+        )
+
+    def _download_search_item(self, item):
+        entries = self._search_download_entries(item)
+        if not entries:
+            self.search_status_label.setText("该结果没有可下载的链接")
+            return
+        self._begin_search_download(entries, "正在下载该搜索结果…", 1)
+
+    def _create_search_context_menu(self, item):
+        menu = QMenu(self)
+        open_action = menu.addAction("打开")
+        open_action.triggered.connect(
+            lambda checked=False, target=item: self._preview_search_item(target)
+        )
+        copy_action = menu.addAction("复制链接")
+        copy_action.triggered.connect(
+            lambda checked=False, target=item: self._copy_search_item_link(target)
+        )
+        download_action = menu.addAction("单条下载")
+        download_action.triggered.connect(
+            lambda checked=False, target=item: self._download_search_item(target)
+        )
+        return menu
+
+    def _show_search_context_menu(self, pos):
+        item = self.search_result_list.itemAt(pos)
+        if item is None:
+            return
+        self.search_result_list.setCurrentItem(item)
+        menu = self._create_search_context_menu(item)
+        menu.exec(self.search_result_list.viewport().mapToGlobal(pos))
 
     def preview_selected_search(self):
         selected = self._selected_search_results()
@@ -2186,36 +2281,14 @@ class CrawlerWindow(QMainWindow):
         if not selected:
             self.search_status_label.setText("请先勾选要下载的结果")
             return
-        entries = []
-        seen = set()
-        for item in selected:
-            urls = []
-            if (
-                item.get("source") == "bilibili"
-                and item.get("kind") == "image"
-                and item.get("image_urls")
-            ):
-                urls = [str(url) for url in item.get("image_urls") or [] if str(url or "").strip()]
-            else:
-                url = str(item.get("url") or "").strip()
-                if url:
-                    urls = [url]
-            for url in urls:
-                if url and url not in seen:
-                    seen.add(url)
-                    entries.append(url)
+        entries = self._collect_search_download_entries(selected)
         if not entries:
             self.search_status_label.setText("所选结果没有可下载的链接")
             return
-        self.settings = self.collect_settings()
-        cli_args = self.build_cli_args(entries, force_dry_run=False)
-        self._launch_worker(
-            cli_args,
-            mode="download",
-            status=f"正在下载所选搜索结果（{len(selected)} 项）…",
-        )
-        self.search_status_label.setText(
-            f"已开始下载 {len(selected)} 项结果，可在「爬取」页查看进度与日志"
+        self._begin_search_download(
+            entries,
+            f"正在下载所选搜索结果（{len(selected)} 项）…",
+            len(selected),
         )
 
     def _list_running(self):

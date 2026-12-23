@@ -7622,6 +7622,150 @@ class TestGuiMetadata(unittest.TestCase):
                     win.close()
                     app.processEvents()
 
+    def test_search_context_menu_open_copy_and_single_download(self):
+        gui = self.gui
+        app = self.app
+        from PyQt6.QtCore import QPoint
+
+        results = [
+            {
+                "source": "bilibili",
+                "kind": "image",
+                "title": "B站图文",
+                "url": "https://www.bilibili.com/read/cv123",
+                "image_urls": [
+                    "https://i0.hdslb.com/1.jpg",
+                    "https://i0.hdslb.com/2.jpg",
+                ],
+            },
+            {
+                "source": "douyin",
+                "kind": "image",
+                "title": "抖音图文",
+                "url": "https://www.douyin.com/note/222",
+                "image_urls": ["https://p3.douyinpic.com/1.webp"],
+            },
+            {
+                "source": "iqiyi",
+                "kind": "video",
+                "title": "无链接视频",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    win.nav.setCurrentRow(1)
+                    app.processEvents()
+                    with mock.patch.object(win, "_load_preview_image"):
+                        win._populate_search_results(results)
+                    app.processEvents()
+                    self.assertEqual(
+                        win.search_result_list.contextMenuPolicy(),
+                        gui.Qt.ContextMenuPolicy.CustomContextMenu,
+                    )
+                    item0 = win.search_result_list.item(0)
+                    menu = win._create_search_context_menu(item0)
+                    self.assertEqual(
+                        [action.text() for action in menu.actions()],
+                        ["打开", "复制链接", "单条下载"],
+                    )
+                    with mock.patch.object(gui.webbrowser, "open") as opened:
+                        menu.actions()[0].trigger()
+                    opened.assert_called_once_with(results[0]["url"])
+                    gui.QApplication.clipboard().clear()
+                    menu.actions()[1].trigger()
+                    self.assertEqual(
+                        gui.QApplication.clipboard().text(), results[0]["url"]
+                    )
+                    self.assertIn("已复制链接", win.search_status_label.text())
+                    self.assertEqual(
+                        win._copy_search_item_link(
+                            {
+                                "title": "仅封面",
+                                "cover": "https://i0.hdslb.com/c.jpg",
+                            }
+                        ),
+                        "https://i0.hdslb.com/c.jpg",
+                    )
+                    self.assertEqual(
+                        gui.QApplication.clipboard().text(),
+                        "https://i0.hdslb.com/c.jpg",
+                    )
+                    self.assertEqual(
+                        win._copy_search_item_link(
+                            {
+                                "title": "仅图片",
+                                "image_urls": ["https://i0.hdslb.com/x.jpg"],
+                            }
+                        ),
+                        "https://i0.hdslb.com/x.jpg",
+                    )
+                    self.assertEqual(
+                        win._copy_search_item_link({"title": "空"}), ""
+                    )
+                    self.assertIn("没有可复制", win.search_status_label.text())
+                    captured = {}
+
+                    def fake_launch(cli_args, mode, status):
+                        captured["cli_args"] = list(cli_args)
+                        captured["mode"] = mode
+                        captured["status"] = status
+
+                    with mock.patch.object(
+                        win, "_launch_worker", side_effect=fake_launch
+                    ):
+                        menu.actions()[2].trigger()
+                    self.assertEqual(captured["mode"], "download")
+                    cli = captured["cli_args"]
+                    self.assertIn(results[0]["image_urls"][0], cli)
+                    self.assertIn(results[0]["image_urls"][1], cli)
+                    self.assertNotIn(results[0]["url"], cli)
+                    self.assertNotIn(results[1]["url"], cli)
+                    self.assertIn("1 项结果", win.search_status_label.text())
+                    item1 = win.search_result_list.item(1)
+                    menu1 = win._create_search_context_menu(item1)
+                    captured.clear()
+                    with mock.patch.object(
+                        win, "_launch_worker", side_effect=fake_launch
+                    ):
+                        menu1.actions()[2].trigger()
+                    cli = captured["cli_args"]
+                    self.assertIn(results[1]["url"], cli)
+                    self.assertNotIn(results[1]["image_urls"][0], cli)
+                    item2 = win.search_result_list.item(2)
+                    menu2 = win._create_search_context_menu(item2)
+                    with mock.patch.object(win, "_launch_worker") as launch:
+                        menu2.actions()[2].trigger()
+                    self.assertFalse(launch.called)
+                    self.assertIn("没有可下载", win.search_status_label.text())
+                    win.search_result_list.setCurrentRow(0)
+                    fake_menu = mock.MagicMock()
+                    with mock.patch.object(
+                        win,
+                        "_create_search_context_menu",
+                        return_value=fake_menu,
+                    ):
+                        win._show_search_context_menu(
+                            win.search_result_list.visualItemRect(item1).center()
+                        )
+                    fake_menu.exec.assert_called_once()
+                    self.assertEqual(
+                        win.search_result_list.currentItem(), item1
+                    )
+                    with mock.patch.object(
+                        win, "_create_search_context_menu"
+                    ) as create_menu:
+                        win._show_search_context_menu(QPoint(-10, -10))
+                    self.assertFalse(create_menu.called)
+                finally:
+                    win.close()
+                    app.processEvents()
+
     def test_crawl_worker_runs_in_thread_and_stops(self):
         gui = self.gui
         app = self.app
