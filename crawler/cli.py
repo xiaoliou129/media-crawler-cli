@@ -45,6 +45,7 @@ from .media import (
     cmd_music,
     cmd_video,
     ensure_ytdlp,
+    normalize_music_url,
     video_download_urls,
     ytdlp_available,
 )
@@ -516,7 +517,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
         if music_site and kind in ("video", "stream", "page"):
             result = download(
                 "music",
-                [info["final_url"]],
+                [normalize_music_url(info["final_url"])],
                 url_opts,
                 audio_format=args.audio_format,
                 audio_quality=args.audio_quality,

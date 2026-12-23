@@ -2218,6 +2218,23 @@ class TestMusicDownload(unittest.TestCase):
         # 始终记录实际落盘文件, 用于统计成功数量与试听检测
         self.assertIn("--print-to-file", cmd)
 
+    def test_normalizes_qq_ryqq_v2_url(self):
+        self.assertTrue(
+            self._run(
+                urls=[
+                    "https://y.qq.com/n/ryqq_v2/songDetail/000IiOz230VY2Z?from=1"
+                ],
+                ffprobe=False,
+            )
+        )
+        self.assertEqual(
+            self.cmds[0][-1],
+            "https://y.qq.com/n/ryqq/songDetail/000IiOz230VY2Z?from=1",
+        )
+        self.cmds.clear()
+        self.assertTrue(self._run(urls=["https://example.com/a.mp3"], ffprobe=False))
+        self.assertEqual(self.cmds[0][-1], "https://example.com/a.mp3")
+
     def test_playlist_and_name_templates(self):
         self.assertTrue(self._run(ffprobe=False, playlist=True))
         self.assertIn("--yes-playlist", self.cmds[0])
@@ -2853,6 +2870,32 @@ class TestUnifiedDownload(unittest.TestCase):
                 ), \
                 mock.patch.object(core_mod, "log", lambda msg: logs.append(msg)):
             self.assertEqual(cli_mod.cmd_auto(args), 0)
+
+    def test_cmd_auto_normalizes_qq_ryqq_v2_music_url(self):
+        info = {
+            "kind": "page",
+            "final_url": "https://y.qq.com/n/ryqq_v2/songDetail/000IiOz230VY2Z",
+            "size": 0,
+            "content_type": "text/html",
+            "filename": "000IiOz230VY2Z",
+        }
+        args = cli_mod.build_parser().parse_args(
+            ["auto", "https://y.qq.com/n/ryqq/songDetail/000IiOz230VY2Z"]
+        )
+        with mock.patch.object(cli_mod, "analyze_url", return_value=info), \
+                mock.patch.object(
+                    cli_mod,
+                    "download",
+                    return_value=core_mod.DownloadResult(True, 1, 0),
+                ) as download_mock, \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            self.assertEqual(cli_mod.cmd_auto(args), 0)
+        download_mock.assert_called_once()
+        self.assertEqual(download_mock.call_args[0][0], "music")
+        self.assertEqual(
+            download_mock.call_args[0][1],
+            ["https://y.qq.com/n/ryqq/songDetail/000IiOz230VY2Z"],
+        )
 
     def test_cmd_auto_treats_audio_response_as_music(self):
         info = {

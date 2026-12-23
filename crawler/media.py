@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from . import core
 from . import iqiyi as iqiyi_mod
@@ -48,6 +48,7 @@ __all__ = [
     "video_download",
     "video_download_urls",
     "music_download",
+    "normalize_music_url",
     "cmd_music",
     "video_merge",
     "video_convert",
@@ -69,6 +70,23 @@ def _is_direct_http_media(url: str) -> bool:
     if parsed.scheme not in ("http", "https"):
         return False
     return not parsed.path.lower().endswith((".m3u8", ".m3u", ".mpd"))
+
+
+def normalize_music_url(url: str) -> str:
+    text = str(url or "").strip()
+    if not text:
+        return text
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return text
+    host = (parsed.hostname or "").lower()
+    if host == "y.qq.com" or host.endswith(".y.qq.com"):
+        path = parsed.path
+        if path.startswith("/n/ryqq_v2/"):
+            path = "/n/ryqq/" + path[len("/n/ryqq_v2/"):]
+            return urlunparse(parsed._replace(path=path))
+    return text
 
 
 def _ytdlp_header_args(opts: DownloadOptions) -> list[str]:
@@ -695,6 +713,7 @@ def music_download(
         str(info_path),
     ]
     base_cmd += ["--windows-filenames", "--no-overwrites", "-o", outtmpl]
+    urls = [normalize_music_url(url) for url in urls]
     cmd = base_cmd + urls
 
     log(f"\n[音乐] 下载 {len(urls)} 个链接 -> {out_dir}")
