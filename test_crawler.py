@@ -34,6 +34,7 @@ import crawler.cookies as ck_mod  # noqa: E402
 import crawler.dns as dns_mod  # noqa: E402
 import crawler.douyin as dy_mod  # noqa: E402
 import crawler.downloader as dl_mod  # noqa: E402
+import crawler.github as github_mod
 import crawler.headers as headers_mod  # noqa: E402
 import crawler.images as img_mod  # noqa: E402
 import crawler.iqiyi as iqiyi_mod  # noqa: E402
@@ -3050,6 +3051,761 @@ class _SeqSession:
         if isinstance(item, Exception):
             raise item
         return _JsonResp(item)
+
+
+class _GitHubResp:
+    def __init__(self, data, status_code=200):
+        self._data = data
+        self.status_code = status_code
+
+    def json(self):
+        return self._data
+
+
+class _GitHubSession:
+    def __init__(self, *responses):
+        self._responses = list(responses)
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, _GitHubResp):
+            return item
+        return _GitHubResp(item)
+
+
+def _gh_asset(name, size=1234, asset_id=1, tag="v1.2.3"):
+    return {
+        "name": name,
+        "size": size,
+        "browser_download_url": f"https://github.com/acme/tool/releases/download/{tag}/{name}",
+        "url": f"https://api.github.com/repos/acme/tool/releases/assets/{asset_id}",
+        "content_type": "application/octet-stream",
+        "id": asset_id,
+    }
+
+
+def _gh_release(
+    tag="v1.2.3",
+    *,
+    name="Tool 1.2.3",
+    assets=None,
+    draft=False,
+    prerelease=False,
+):
+    return {
+        "owner": "acme",
+        "repo": "tool",
+        "tag_name": tag,
+        "name": name,
+        "html_url": f"https://github.com/acme/tool/releases/tag/{tag}",
+        "published_at": "2026-12-24T00:00:00Z",
+        "prerelease": prerelease,
+        "draft": draft,
+        "assets": list(assets if assets is not None else [_gh_asset("Tool-Setup.exe")]),
+    }
+
+
+class TestGitHubReleases(unittest.TestCase):
+    def test_parse_release_url_variants(self):
+        repo = github_mod.parse_release_url("https://github.com/acme/tool.git")
+        self.assertEqual(repo["owner"], "acme")
+        self.assertEqual(repo["repo"], "tool")
+        self.assertEqual(repo["kind"], "repo")
+        self.assertIsNone(repo["tag"])
+        self.assertIsNone(repo["asset"])
+        self.assertEqual(repo["url"], "https://github.com/acme/tool")
+
+        listing = github_mod.parse_release_url("https://www.github.com/acme/tool/releases/")
+        self.assertEqual(listing["kind"], "releases")
+        self.assertEqual(listing["url"], "https://github.com/acme/tool/releases")
+
+        latest = github_mod.parse_release_url("https://github.com/acme/tool/releases/latest")
+        self.assertEqual(latest["kind"], "release")
+        self.assertIsNone(latest["tag"])
+        self.assertEqual(latest["url"], "https://github.com/acme/tool/releases/latest")
+
+        tagged = github_mod.parse_release_url("https://github.com/acme/tool/releases/tag/v1.2.3?x=1")
+        self.assertEqual(tagged["kind"], "release")
+        self.assertEqual(tagged["tag"], "v1.2.3")
+        self.assertEqual(tagged["url"], "https://github.com/acme/tool/releases/tag/v1.2.3")
+
+        nested = github_mod.parse_release_url(
+            "https://github.com/acme/tool/releases/tag/release%2F2026"
+        )
+        self.assertEqual(nested["tag"], "release/2026")
+        self.assertEqual(nested["url"], "https://github.com/acme/tool/releases/tag/release%2F2026")
+
+        asset = github_mod.parse_release_url(
+            "https://github.com/acme/tool/releases/download/v1.2.3/My%20Setup.exe"
+        )
+        self.assertEqual(asset["kind"], "asset")
+        self.assertEqual(asset["tag"], "v1.2.3")
+        self.assertEqual(asset["asset"], "My Setup.exe")
+        self.assertIn("My%20Setup.exe", asset["url"])
+
+    def test_parse_release_url_rejects_other_targets(self):
+        cases = [
+            "",
+            None,
+            "https://gitlab.com/acme/tool",
+            "https://github.com/acme",
+            "https://github.com/acme/tool/issues/1",
+            "https://github.com/acme/tool/releases/download/v1.2.3",
+            "https://github.com/acme/tool/actions",
+            "https://github.com/-bad/tool",
+        ]
+        for value in cases:
+            self.assertIsNone(github_mod.parse_release_url(value), value)
+
+    def test_parse_target_forms(self):
+        self.assertEqual(github_mod.parse_target("acme/tool")["url"], "https://github.com/acme/tool")
+        self.assertEqual(github_mod.parse_target("acme/tool.git")["repo"], "tool")
+        self.assertEqual(
+            github_mod.parse_target("github.com/acme/tool/releases/latest")["kind"],
+            "release",
+        )
+        self.assertEqual(
+            github_mod.parse_target("https://github.com/acme/tool/releases")["kind"],
+            "releases",
+        )
+        for value in ("", None, "acme", "acme/tool/extra", "bad repo/tool", "https://x/acme/tool"):
+            self.assertIsNone(github_mod.parse_target(value), value)
+
+    def test_resolve_token_precedence(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(github_mod.resolve_token())
+            self.assertEqual(github_mod.resolve_token(" explicit "), "explicit")
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "gh"}, clear=True):
+            self.assertEqual(github_mod.resolve_token(), "gh")
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "gh", "GITHUB_TOKEN": "github"}, clear=True):
+            self.assertEqual(github_mod.resolve_token(), "github")
+            self.assertEqual(github_mod.resolve_token("explicit"), "explicit")
+
+    def test_fetch_release_latest_and_headers(self):
+        payload = _gh_release(
+            assets=[
+                {
+                    "name": "",
+                    "size": "bad",
+                    "browser_download_url": "https://github.com/acme/tool/releases/download/v1.2.3/Fallback.exe",
+                    "url": "https://api.github.com/repos/acme/tool/releases/assets/9",
+                    "id": 9,
+                },
+                {
+                    "name": "Ignored.exe",
+                    "browser_download_url": "",
+                },
+            ]
+        )
+        session = _GitHubSession(payload)
+        release = github_mod.fetch_release(
+            "acme", "tool", token="secret", session=session, timeout=12
+        )
+        url, kwargs = session.calls[0]
+        self.assertEqual(url, "https://api.github.com/repos/acme/tool/releases/latest")
+        self.assertEqual(kwargs["timeout"], 12)
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer secret")
+        self.assertEqual(kwargs["headers"]["Accept"], "application/vnd.github+json")
+        self.assertEqual(kwargs["headers"]["X-GitHub-Api-Version"], "2022-11-28")
+        self.assertEqual(release["tag_name"], "v1.2.3")
+        self.assertEqual(release["name"], "Tool 1.2.3")
+        self.assertFalse(release["prerelease"])
+        self.assertEqual(len(release["assets"]), 1)
+        asset = release["assets"][0]
+        self.assertEqual(asset["name"], "Fallback.exe")
+        self.assertEqual(asset["size"], 0)
+        self.assertEqual(asset["id"], 9)
+        self.assertEqual(
+            asset["url"],
+            "https://api.github.com/repos/acme/tool/releases/assets/9",
+        )
+
+    def test_fetch_release_tag_encoding_and_prerelease_selection(self):
+        session = _GitHubSession(_gh_release(tag="v1.2.3"))
+        release = github_mod.fetch_release(
+            "acme", "tool", tag="release/2026", session=session
+        )
+        self.assertEqual(
+            session.calls[0][0],
+            "https://api.github.com/repos/acme/tool/releases/tags/release%2F2026",
+        )
+        self.assertEqual(release["tag_name"], "v1.2.3")
+        self.assertNotIn("Authorization", session.calls[0][1]["headers"])
+
+        draft = _gh_release(tag="v2.0-draft", draft=True)
+        pre = _gh_release(tag="v2.0-beta", prerelease=True)
+        stable = _gh_release(tag="v1.9.0")
+        session = _GitHubSession([draft, pre, stable])
+        release = github_mod.fetch_release(
+            "acme", "tool", include_prerelease=True, session=session
+        )
+        self.assertEqual(
+            session.calls[0][0],
+            "https://api.github.com/repos/acme/tool/releases?per_page=30",
+        )
+        self.assertEqual(release["tag_name"], "v2.0-beta")
+        self.assertTrue(release["prerelease"])
+
+        session = _GitHubSession([draft])
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_release(
+                "acme", "tool", include_prerelease=True, session=session
+            )
+        self.assertIn("没有可用的 Release", str(ctx.exception))
+
+    def test_fetch_release_rejects_invalid_payloads(self):
+        session = _GitHubSession(_gh_release(draft=True))
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_release("acme", "tool", session=session)
+        self.assertIn("草稿", str(ctx.exception))
+
+        session = _GitHubSession([_gh_release()])
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_release("acme", "tool", session=session)
+        self.assertIn("格式异常", str(ctx.exception))
+
+        session = _GitHubSession(_gh_release())
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_release(
+                "acme", "tool", include_prerelease=True, session=session
+            )
+        self.assertIn("格式异常", str(ctx.exception))
+
+        session = _GitHubSession(_GitHubResp(None, 500))
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_release("acme", "tool", session=session)
+        self.assertIn("HTTP 500", str(ctx.exception))
+
+    def test_fetch_release_http_errors(self):
+        cases = [
+            (404, {}, "acme/tool", "--pre"),
+            (403, {"message": "API rate limit exceeded"}, "速率限制", "GITHUB_TOKEN / GH_TOKEN"),
+            (429, {"message": "rate limit"}, "速率限制", "GITHUB_TOKEN"),
+            (403, {"message": "Forbidden"}, "拒绝访问", "Forbidden"),
+            (500, {"message": "boom"}, "HTTP 500", "boom"),
+        ]
+        for status, data, first, second in cases:
+            with self.subTest(status=status, first=first):
+                session = _GitHubSession(_GitHubResp(data, status))
+                with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+                    github_mod.fetch_release("acme", "tool", session=session)
+                self.assertIn(first, str(ctx.exception))
+                self.assertIn(second, str(ctx.exception))
+
+        session = _GitHubSession(_GitHubResp({"message": "Not Found"}, 404))
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_release("acme", "tool", tag="v9", session=session)
+        self.assertIn("tag", str(ctx.exception))
+
+        session = _GitHubSession(OSError("offline"))
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_release("acme", "tool", session=session)
+        self.assertIn("请求 GitHub API 失败", str(ctx.exception))
+
+    def test_asset_platform_detection(self):
+        cases = {
+            "Tool-Setup.exe": "windows",
+            "Tool.msi": "windows",
+            "Tool-x64.msix": "windows",
+            "Tool-win64.zip": "windows",
+            "Tool-windows-x64.tar.gz": "windows",
+            "Tool-win32.zip": "windows",
+            "Tool.dmg": "macos",
+            "Tool.pkg": "macos",
+            "Tool-mac.zip": "macos",
+            "Tool-macos-arm64.zip": "macos",
+            "Tool-darwin-amd64.tar.gz": "macos",
+            "Tool-osx.zip": "macos",
+            "Tool.AppImage": "linux",
+            "Tool.deb": "linux",
+            "Tool.rpm": "linux",
+            "Tool-linux-x64.tar.gz": "linux",
+            "Tool-musl.tar.gz": "linux",
+            "Tool.apk": "android",
+            "Tool.aab": "android",
+            "Tool-android.apk": "android",
+            "Tool.ipa": "ios",
+            "Tool-ios.zip": "ios",
+            "Tool.zip": None,
+            "Tool-source.tar.gz": None,
+        }
+        for name, expected in cases.items():
+            self.assertEqual(github_mod.asset_platform(name), expected, name)
+
+    def test_asset_arch_detection(self):
+        cases = {
+            "Tool-x64.exe": "x64",
+            "Tool-amd64.deb": "x64",
+            "Tool-x86_64.tar.gz": "x64",
+            "Tool-win64.zip": "x64",
+            "Tool-arm64.dmg": "arm64",
+            "Tool-aarch64.rpm": "arm64",
+            "Tool-apple-silicon.dmg": "arm64",
+            "Tool-universal2.dmg": "universal",
+            "Tool-x86.exe": "x86",
+            "Tool-i686.rpm": "x86",
+            "Tool-win32.zip": "x86",
+            "Tool-armhf.deb": "arm32",
+            "Tool.zip": None,
+            "Tool-linux.tar.gz": None,
+        }
+        for name, expected in cases.items():
+            self.assertEqual(github_mod.asset_arch(name), expected, name)
+
+    def test_select_release_assets_platform_and_arch(self):
+        assets = [
+            _gh_asset("Tool-Setup.exe", 1, 1),
+            _gh_asset("Tool-Setup-arm64.exe", 2, 2),
+            _gh_asset("Tool-1.0-mac.zip", 3, 3),
+            _gh_asset("Tool-1.0-linux.tar.gz", 4, 4),
+            _gh_asset("Tool-1.0.apk", 5, 5),
+            _gh_asset("SHA256SUMS.txt", 6, 6),
+            _gh_asset("Tool-Setup.exe.asc", 7, 7),
+            _gh_asset("source_code.zip", 8, 8),
+        ]
+        cases = [
+            ("windows", "x64", "Tool-Setup.exe"),
+            ("windows", "arm64", "Tool-Setup-arm64.exe"),
+            ("macos", "x64", "Tool-1.0-mac.zip"),
+            ("macos", "arm64", "Tool-1.0-mac.zip"),
+            ("linux", "x64", "Tool-1.0-linux.tar.gz"),
+            ("android", "x64", "Tool-1.0.apk"),
+            ("windows", "any", "Tool-Setup.exe"),
+        ]
+        for platform, arch, expected in cases:
+            chosen = github_mod.select_release_assets(
+                assets, platform=platform, arch=arch
+            )
+            self.assertEqual([item["name"] for item in chosen], [expected], (platform, arch))
+        with mock.patch.object(github_mod, "current_platform", return_value="windows"), \
+                mock.patch.object(github_mod, "current_arch", return_value="x64"):
+            chosen = github_mod.select_release_assets(assets)
+        self.assertEqual([item["name"] for item in chosen], ["Tool-Setup.exe"])
+
+    def test_select_release_assets_errors_and_fallback(self):
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.select_release_assets([])
+        self.assertIn("没有可下载的资产", str(ctx.exception))
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.select_release_assets(
+                [_gh_asset("SHA256SUMS.txt"), _gh_asset("source_code.zip")]
+            )
+        self.assertIn("未找到安装包", str(ctx.exception))
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.select_release_assets(
+                [_gh_asset("Tool-linux.tar.gz")], platform="windows", arch="x64"
+            )
+        self.assertIn("没有适用于 windows 的安装包", str(ctx.exception))
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.select_release_assets(
+                [_gh_asset("Tool-Setup-arm64.exe")], platform="windows", arch="x64"
+            )
+        self.assertIn("windows/x64", str(ctx.exception))
+
+        chosen = github_mod.select_release_assets(
+            [_gh_asset("Tool.zip")], platform="macos", arch="x64"
+        )
+        self.assertEqual(chosen[0]["name"], "Tool.zip")
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.select_release_assets([_gh_asset("Tool-Setup.exe")], pattern="[")
+        self.assertIn("正则无效", str(ctx.exception))
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.select_release_assets([_gh_asset("Tool-Setup.exe")], pattern="arm64")
+        self.assertIn("没有匹配", str(ctx.exception))
+
+    def test_select_release_assets_pattern_and_all_assets(self):
+        assets = [
+            _gh_asset("Tool-Setup.exe", 1, 1),
+            _gh_asset("Tool-Setup-portable.exe", 2, 2),
+            _gh_asset("Tool-Setup-arm64.exe", 3, 3),
+            _gh_asset("Tool-1.0-linux.tar.gz", 4, 4),
+        ]
+        self.assertEqual(
+            github_mod.select_release_assets(
+                assets, platform="windows", arch="x64", pattern="arm64"
+            )[0]["name"],
+            "Tool-Setup-arm64.exe",
+        )
+        self.assertEqual(
+            github_mod.select_release_assets(
+                assets, platform="linux", arch="x64", pattern="SETUP", all_assets=True
+            ),
+            assets[:3],
+        )
+        compatible = github_mod.select_release_assets(
+            assets,
+            platform="windows",
+            arch="x64",
+            all_assets=True,
+        )
+        self.assertEqual(
+            [item["name"] for item in compatible],
+            ["Tool-Setup.exe", "Tool-Setup-portable.exe"],
+        )
+
+    def test_download_release_assets_urls_headers_and_result(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name)
+        calls = []
+
+        def fake_download(kind, urls, opts, **kwargs):
+            calls.append((kind, urls, opts, kwargs))
+            return core_mod.DownloadResult(True, len(urls), 0)
+
+        asset1 = _gh_asset("Tool Setup.exe", 100, 1)
+        asset2 = _gh_asset("Tool Setup.arm64.exe", 200, 2)
+        opts = ct.DownloadOptions(out_dir=out, headers={"X-Test": "1"})
+        with mock.patch.object(github_mod, "download", fake_download), \
+                mock.patch.object(github_mod, "log", lambda msg: None):
+            result = github_mod.download_release_assets([asset1, asset2], opts)
+        self.assertTrue(result)
+        self.assertEqual((result.succeeded, result.failed), (2, 0))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "file")
+        self.assertEqual(calls[0][1], [asset1["browser_download_url"]])
+        self.assertEqual(calls[0][3]["target"], out / "Tool Setup.exe")
+        self.assertEqual(calls[0][2].headers, {"X-Test": "1"})
+
+        calls.clear()
+        opts = ct.DownloadOptions(
+            out_dir=out,
+            headers={"authorization": "Basic keep", "accept": "application/json"},
+        )
+        with mock.patch.object(github_mod, "download", fake_download), \
+                mock.patch.object(github_mod, "log", lambda msg: None):
+            result = github_mod.download_release_assets(
+                [asset1], opts, token="secret"
+            )
+        self.assertTrue(result)
+        kind, urls, used_opts, kwargs = calls[0]
+        self.assertEqual(urls, [asset1["url"]])
+        self.assertEqual(used_opts.headers["authorization"], "Basic keep")
+        self.assertEqual(used_opts.headers["accept"], "application/json")
+        self.assertNotIn("Authorization", used_opts.headers)
+        self.assertNotIn("Accept", used_opts.headers)
+        self.assertEqual(kwargs["target"], out / "Tool Setup.exe")
+
+        calls.clear()
+        opts = ct.DownloadOptions(out_dir=out)
+        with mock.patch.object(github_mod, "download", fake_download), \
+                mock.patch.object(github_mod, "log", lambda msg: None):
+            result = github_mod.download_release_assets([asset1], opts, token="secret")
+        self.assertTrue(result)
+        used_opts = calls[0][2]
+        self.assertEqual(used_opts.headers["Authorization"], "Bearer secret")
+        self.assertEqual(used_opts.headers["Accept"], "application/octet-stream")
+
+        calls.clear()
+
+        def fake_failed(kind, urls, opts, **kwargs):
+            calls.append(urls)
+            return core_mod.DownloadResult(False, 0, 1)
+
+        with mock.patch.object(github_mod, "download", fake_failed), \
+                mock.patch.object(github_mod, "log", lambda msg: None):
+            result = github_mod.download_release_assets(
+                [asset1, {"name": "Missing.exe", "browser_download_url": ""}], opts
+            )
+        self.assertFalse(result)
+        self.assertEqual((result.succeeded, result.failed), (0, 2))
+        self.assertEqual(len(calls), 1)
+
+    def test_parser_releases_defaults_and_flags(self):
+        parser = cli_mod.build_parser()
+        args = parser.parse_args(["releases", "acme/tool"])
+        self.assertIs(args.func, cli_mod.cmd_releases)
+        self.assertEqual(args.targets, ["acme/tool"])
+        self.assertIsNone(args.output)
+        self.assertEqual(args.parts, 8)
+        self.assertEqual(args.platform, "auto")
+        self.assertEqual(args.arch, "auto")
+        self.assertIsNone(args.tag)
+        self.assertFalse(args.pre)
+        self.assertFalse(args.list)
+        self.assertFalse(args.dry_run)
+        self.assertFalse(args.all_assets)
+        self.assertIsNone(args.asset)
+        self.assertIsNone(args.token)
+        self.assertFalse(args.keep_parts)
+
+        args = parser.parse_args([
+            "releases", "acme/tool", "other/repo",
+            "--tag", "v1.2.3", "--pre", "--platform", "windows",
+            "--arch", "arm64", "--asset", "^Tool", "--all-assets",
+            "--token", "tok", "--list", "--dry-run", "-o", "D:/out",
+            "-n", "4", "--keep-parts", "--speed-limit", "1M",
+        ])
+        self.assertEqual(args.targets, ["acme/tool", "other/repo"])
+        self.assertEqual(args.output, "D:/out")
+        self.assertEqual(args.parts, 4)
+        self.assertEqual(args.tag, "v1.2.3")
+        self.assertTrue(args.pre)
+        self.assertEqual(args.platform, "windows")
+        self.assertEqual(args.arch, "arm64")
+        self.assertEqual(args.asset, "^Tool")
+        self.assertTrue(args.all_assets)
+        self.assertEqual(args.token, "tok")
+        self.assertTrue(args.list)
+        self.assertTrue(args.dry_run)
+        self.assertTrue(args.keep_parts)
+        self.assertEqual(args.speed_limit, 1024 * 1024)
+
+        with mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["releases", "acme/tool", "--platform", "solaris"])
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["releases", "acme/tool", "--arch", "mips"])
+
+    def test_cmd_releases_download_success(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name)
+        release = _gh_release(
+            assets=[
+                _gh_asset("Tool-Setup.exe", 10, 1),
+                _gh_asset("Tool-Setup-arm64.exe", 20, 2),
+                _gh_asset("Tool-1.0-linux.tar.gz", 30, 3),
+            ]
+        )
+        args = cli_mod.build_parser().parse_args([
+            "releases", "acme/tool", "--platform", "windows", "--arch", "x64",
+            "--tag", "v9.0", "--pre", "--token", "tok", "-o", str(out),
+        ])
+        logs = []
+        with mock.patch.object(github_mod, "fetch_release", return_value=release) as fetch_mock, \
+                mock.patch.object(
+                    github_mod,
+                    "download_release_assets",
+                    return_value=core_mod.DownloadResult(True, 1, 0),
+                ) as download_mock, \
+                mock.patch.object(core_mod, "log", logs.append):
+            rc = cli_mod.cmd_releases(args)
+        self.assertEqual(rc, 0)
+        fetch_kwargs = fetch_mock.call_args.kwargs
+        self.assertEqual(fetch_mock.call_args.args[:2], ("acme", "tool"))
+        self.assertEqual(fetch_kwargs["tag"], "v9.0")
+        self.assertTrue(fetch_kwargs["include_prerelease"])
+        self.assertEqual(fetch_kwargs["token"], "tok")
+        self.assertEqual(fetch_kwargs["timeout"], 30.0)
+        self.assertIsNotNone(fetch_kwargs["session"])
+        self.assertEqual(download_mock.call_count, 1)
+        chosen, used_opts = download_mock.call_args.args[:2]
+        self.assertEqual([item["name"] for item in chosen], ["Tool-Setup.exe"])
+        self.assertEqual(used_opts.out_dir, out)
+        self.assertEqual(download_mock.call_args.kwargs["out_dir"], out)
+        self.assertEqual(download_mock.call_args.kwargs["token"], "tok")
+        self.assertTrue(any("下载完成" in line for line in logs))
+
+    def test_cmd_releases_list_and_dry_run(self):
+        release = _gh_release(
+            assets=[
+                _gh_asset("Tool-Setup.exe", 10, 1),
+                _gh_asset("Tool-1.0-linux.tar.gz", 20, 2),
+            ]
+        )
+        args = cli_mod.build_parser().parse_args([
+            "releases", "https://github.com/acme/tool/releases/tag/v1.2.3",
+            "--platform", "windows", "--arch", "x64", "--list",
+        ])
+        logs = []
+        with mock.patch.object(github_mod, "fetch_release", return_value=release) as fetch_mock, \
+                mock.patch.object(github_mod, "download_release_assets") as download_mock, \
+                mock.patch.object(core_mod, "log", logs.append):
+            rc = cli_mod.cmd_releases(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fetch_mock.call_args.kwargs["tag"], "v1.2.3")
+        download_mock.assert_not_called()
+        self.assertTrue(any("Tool-Setup.exe" in line for line in logs))
+        self.assertTrue(any(line.lstrip().startswith("* Tool-Setup.exe") for line in logs))
+        self.assertTrue(any("Tool-1.0-linux.tar.gz" in line for line in logs))
+
+        args = cli_mod.build_parser().parse_args([
+            "releases", "acme/tool", "--platform", "windows", "--arch", "x64",
+            "--dry-run",
+        ])
+        logs = []
+        with mock.patch.object(github_mod, "fetch_release", return_value=release), \
+                mock.patch.object(github_mod, "download_release_assets") as download_mock, \
+                mock.patch.object(core_mod, "log", logs.append):
+            rc = cli_mod.cmd_releases(args)
+        self.assertEqual(rc, 0)
+        download_mock.assert_not_called()
+        self.assertTrue(any("资产列表" in line for line in logs))
+
+        no_match = _gh_release(assets=[_gh_asset("Tool-1.0-linux.tar.gz", 20, 2)])
+        args = cli_mod.build_parser().parse_args([
+            "releases", "acme/tool", "--platform", "windows", "--arch", "x64",
+            "--dry-run",
+        ])
+        logs = []
+        with mock.patch.object(github_mod, "fetch_release", return_value=no_match), \
+                mock.patch.object(github_mod, "download_release_assets") as download_mock, \
+                mock.patch.object(core_mod, "log", logs.append):
+            rc = cli_mod.cmd_releases(args)
+        self.assertEqual(rc, 1)
+        download_mock.assert_not_called()
+        self.assertTrue(any("提示" in line for line in logs))
+
+        args = cli_mod.build_parser().parse_args([
+            "releases", "acme/tool", "--platform", "windows", "--arch", "x64",
+            "--list",
+        ])
+        with mock.patch.object(github_mod, "fetch_release", return_value=no_match), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            self.assertEqual(cli_mod.cmd_releases(args), 0)
+
+    def test_cmd_releases_failures(self):
+        logs = []
+        args = cli_mod.build_parser().parse_args(["releases", "not-a-target"])
+        with mock.patch.object(core_mod, "log", logs.append):
+            self.assertEqual(cli_mod.cmd_releases(args), 1)
+        self.assertTrue(any("无法识别目标" in line for line in logs))
+
+        args = cli_mod.build_parser().parse_args(["releases", "acme/tool"])
+        logs = []
+        with mock.patch.object(
+            github_mod,
+            "fetch_release",
+            side_effect=github_mod.GitHubReleaseError("rate limited"),
+        ), mock.patch.object(core_mod, "log", logs.append):
+            self.assertEqual(cli_mod.cmd_releases(args), 1)
+        self.assertTrue(any("获取失败" in line and "rate limited" in line for line in logs))
+
+        args = cli_mod.build_parser().parse_args(["releases", "acme/tool"])
+        logs = []
+        with mock.patch.object(
+            github_mod, "fetch_release", return_value=_gh_release(assets=[])
+        ), mock.patch.object(core_mod, "log", logs.append):
+            self.assertEqual(cli_mod.cmd_releases(args), 1)
+        self.assertTrue(any("没有可下载资产" in line for line in logs))
+
+        no_match = _gh_release(assets=[_gh_asset("Tool-1.0-linux.tar.gz", 20, 2)])
+        args = cli_mod.build_parser().parse_args([
+            "releases", "acme/tool", "--platform", "windows", "--arch", "x64",
+        ])
+        logs = []
+        with mock.patch.object(github_mod, "fetch_release", return_value=no_match), \
+                mock.patch.object(core_mod, "log", logs.append):
+            self.assertEqual(cli_mod.cmd_releases(args), 1)
+        self.assertTrue(any("无法选择安装包" in line for line in logs))
+
+        args = cli_mod.build_parser().parse_args(["releases", "acme/tool"])
+        logs = []
+        with mock.patch.object(
+            github_mod, "fetch_release", return_value=_gh_release()
+        ), mock.patch.object(
+            github_mod,
+            "download_release_assets",
+            return_value=core_mod.DownloadResult(False, 0, 1),
+        ), mock.patch.object(core_mod, "log", logs.append):
+            self.assertEqual(cli_mod.cmd_releases(args), 1)
+        self.assertTrue(any("下载失败" in line for line in logs))
+
+    def test_cmd_auto_github_release_and_direct_asset(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name)
+        release = _gh_release(
+            tag="v1.2.3",
+            assets=[
+                _gh_asset("Tool-Setup.exe", 10, 1),
+                _gh_asset("Tool-Setup.dmg", 20, 2),
+                _gh_asset("Tool-Setup.AppImage", 30, 3),
+            ],
+        )
+        args = cli_mod.build_parser().parse_args([
+            "auto", "https://github.com/acme/tool/releases/tag/v1.2.3",
+            "-o", str(out),
+        ])
+        logs = []
+        with mock.patch.object(cli_mod, "analyze_url") as analyze_mock, \
+                mock.patch.object(github_mod, "current_platform", return_value="windows"), \
+                mock.patch.object(github_mod, "current_arch", return_value="x64"), \
+                mock.patch.object(github_mod, "fetch_release", return_value=release) as fetch_mock, \
+                mock.patch.object(
+                    github_mod,
+                    "download_release_assets",
+                    return_value=core_mod.DownloadResult(True, 1, 0),
+                ) as download_mock, \
+                mock.patch.object(core_mod, "log", logs.append):
+            rc = cli_mod.cmd_auto(args)
+        self.assertEqual(rc, 0)
+        analyze_mock.assert_not_called()
+        self.assertEqual(fetch_mock.call_args.args[:2], ("acme", "tool"))
+        self.assertEqual(fetch_mock.call_args.kwargs["tag"], "v1.2.3")
+        chosen = download_mock.call_args.args[0]
+        self.assertEqual([item["name"] for item in chosen], ["Tool-Setup.exe"])
+
+        args = cli_mod.build_parser().parse_args([
+            "auto", "https://github.com/acme/tool/releases/download/v1.2.3/Tool-Setup.exe",
+            "-o", str(out),
+        ])
+        asset_url = "https://github.com/acme/tool/releases/download/v1.2.3/Tool-Setup.exe"
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "secret"}, clear=True), \
+                mock.patch.object(cli_mod, "analyze_url") as analyze_mock, \
+                mock.patch.object(cli_mod, "download", return_value=core_mod.DownloadResult(True, 1, 0)) as download_mock, \
+                mock.patch.object(github_mod, "fetch_release") as fetch_mock, \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            rc = cli_mod.cmd_auto(args)
+        self.assertEqual(rc, 0)
+        analyze_mock.assert_not_called()
+        fetch_mock.assert_not_called()
+        self.assertEqual(download_mock.call_args.args[0], "file")
+        self.assertEqual(download_mock.call_args.args[1], [asset_url])
+        self.assertEqual(
+            download_mock.call_args.args[2].headers["Authorization"],
+            "Bearer secret",
+        )
+
+        args = cli_mod.build_parser().parse_args([
+            "auto", "https://github.com/acme/tool/releases/latest",
+        ])
+        logs = []
+        with mock.patch.object(cli_mod, "analyze_url") as analyze_mock, \
+                mock.patch.object(
+                    github_mod,
+                    "fetch_release",
+                    side_effect=github_mod.GitHubReleaseError("boom"),
+                ), mock.patch.object(core_mod, "log", logs.append):
+            rc = cli_mod.cmd_auto(args)
+        self.assertEqual(rc, 1)
+        analyze_mock.assert_not_called()
+        self.assertTrue(any("获取失败" in line for line in logs))
+
+    def test_main_routes_github_url_to_auto_and_releases_command(self):
+        auto_calls = []
+        release_calls = []
+
+        def fake_auto(args):
+            auto_calls.append(args)
+            return 0
+
+        def fake_releases(args):
+            release_calls.append(args)
+            return 0
+
+        url = "https://github.com/acme/tool/releases/tag/v1.2.3"
+        with mock.patch.object(cli_mod, "cmd_auto", fake_auto), \
+                mock.patch.object(sys, "argv", ["CrawlerTool.py", url, "--dry-run"]):
+            self.assertEqual(cli_mod.main(), 0)
+        self.assertEqual(auto_calls[0].urls, [url])
+        self.assertTrue(auto_calls[0].dry_run)
+
+        with mock.patch.object(cli_mod, "cmd_releases", fake_releases), \
+                mock.patch.object(sys, "argv", ["CrawlerTool.py", "releases", "acme/tool", "--list"]):
+            self.assertEqual(cli_mod.main(), 0)
+        self.assertEqual(release_calls[0].targets, ["acme/tool"])
+        self.assertTrue(release_calls[0].list)
 
 
 class TestDouyinProfile(unittest.TestCase):

@@ -2,6 +2,11 @@
 
 ## 2026-12-24
 
+### 新增
+- 新增 GitHub Releases 安装包下载：新增 `crawler/github.py` 解析 `owner/repo`、仓库 / Release / tag / 安装包链接，调用 GitHub Releases API 并按系统与架构自动选择安装包（优先 `.exe` / `.msi` / `.dmg` / `.pkg` / `.deb` / `.rpm` / `.AppImage` / `.apk` 等，过滤校验和、签名与 SBOM 等元数据）。
+- CLI 新增 `releases` 子命令，支持 `--tag`、`--pre`、`--platform`、`--arch`、`--asset` 正则、`--all-assets`、`--token`（或 `GITHUB_TOKEN` / `GH_TOKEN`）、`--list` 与 `--dry-run`；`auto` 与直接粘贴的 GitHub 仓库 / Release / 安装包链接自动走 GitHub Releases 下载，图形界面爬取页同样支持粘贴 GitHub 链接下载当前系统安装包。
+- 补充 GitHub URL 解析、API 请求与错误处理、平台/架构识别与筛选、Token、下载流程、CLI 参数与 `auto` 分流等 20 个回归用例（299 → 319）。
+
 ### 修复
 - 音乐下载增强 QQ 音乐 Cookie 诊断：新增 Cookie 域名解析，识别 Cookie 文件仅含抖音等其他域名或缺少 `uin` / `fqm_pvqid` 登录字段的情况；Cookie 文件不含 QQ 音乐登录信息时自动尝试浏览器 Cookie 重试，并在失败时提示重新导出 `y.qq.com` Cookie 或检查 VIP / 付费权限；补充域名解析与 QQ 音乐失败提示回归用例。
 

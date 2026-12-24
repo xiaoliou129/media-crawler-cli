@@ -942,7 +942,7 @@ class CrawlerWindow(QMainWindow):
         layout.addWidget(_make_label("爬取", "pageTitle"))
         layout.addWidget(
             _make_label(
-                "粘贴网址或分享口令，按回车或点击确定开始分析并下载；输入抖音主页或 B 站合集链接可先选择要下载的视频。",
+                "粘贴网址或分享口令，按回车或点击确定开始分析并下载；输入抖音主页或 B 站合集链接可先选择要下载的视频，粘贴 GitHub 仓库或 Release 链接会自动下载当前系统安装包。",
                 "hint",
             )
         )

@@ -41,6 +41,7 @@ from . import bilibili
 from . import recipes as recipes_mod
 from . import scanner as scanner_mod
 from . import search as search_mod
+from . import github as github_mod
 from .media import (
     cmd_music,
     cmd_video,
@@ -84,6 +85,7 @@ __all__ = [
     "cmd_scan",
     "cmd_auto",
     "cmd_search",
+    "cmd_releases",
     "cmd_wasm_inspect",
     "cmd_wasm_run",
     "cmd_wasm_discover",
@@ -189,6 +191,147 @@ def cmd_scan(args: argparse.Namespace) -> None:
             log("       可加 --cookie / -H 传递登录态, 或增大 --max-scripts/--max-candidates 重试。")
 
 
+def _log_github_assets(assets, chosen_names=None):
+    chosen = set(chosen_names or ())
+    for item in assets:
+        name = str(item.get("name") or "")
+        size = human_size(item.get("size")) if item.get("size") else "大小未知"
+        target_platform = github_mod.asset_platform(name) or "通用"
+        target_arch = github_mod.asset_arch(name) or "通用"
+        mark = "*" if name in chosen else " "
+        log(f"       {mark} {name} ({size}, {target_platform}/{target_arch})")
+
+
+def _handle_github_target(
+    target: dict,
+    args: argparse.Namespace,
+    opts: DownloadOptions,
+    session,
+    *,
+    list_only: bool = False,
+) -> bool:
+    token = github_mod.resolve_token(getattr(args, "token", None))
+    if target.get("kind") == "asset":
+        url = str(target.get("url") or "")
+        asset_name = str(target.get("asset") or name_from_url(url))
+        log(f"[GitHub] 安装包直链: {asset_name}")
+        if list_only or getattr(args, "dry_run", False):
+            log(f"       {url}")
+            return True
+        download_opts = opts
+        if token:
+            headers = dict(opts.headers or {})
+            if not any(key.lower() == "authorization" for key in headers):
+                headers["Authorization"] = f"Bearer {token}"
+            download_opts = replace(opts, headers=headers)
+        result = download("file", [url], download_opts)
+        return not _result_failed(result)
+    owner = str(target.get("owner") or "")
+    repo = str(target.get("repo") or "")
+    tag = target.get("tag") or getattr(args, "tag", None)
+    suffix = f"@{tag}" if tag else ""
+    log(f"[GitHub] 获取 Release: {owner}/{repo}{suffix}")
+    try:
+        release = github_mod.fetch_release(
+            owner,
+            repo,
+            tag=tag,
+            include_prerelease=bool(getattr(args, "pre", False)),
+            token=token,
+            session=session,
+            timeout=opts.timeout,
+        )
+    except github_mod.GitHubReleaseError as exc:
+        log(f"[GitHub] 获取失败: {exc}")
+        return False
+    log(
+        f"       版本: {release.get('tag_name') or '-'} | "
+        f"名称: {release.get('name') or '-'} | "
+        f"预发布: {'是' if release.get('prerelease') else '否'}"
+    )
+    assets = list(release.get("assets") or [])
+    if not assets:
+        log("[GitHub] 该 Release 没有可下载资产。")
+        return False
+    chosen = []
+    selection_error = ""
+    try:
+        chosen = github_mod.select_release_assets(
+            assets,
+            platform=str(getattr(args, "platform", "auto") or "auto"),
+            arch=str(getattr(args, "arch", "auto") or "auto"),
+            pattern=getattr(args, "asset", None),
+            all_assets=bool(getattr(args, "all_assets", False)),
+        )
+    except github_mod.GitHubReleaseError as exc:
+        selection_error = str(exc)
+    listing = bool(
+        list_only
+        or getattr(args, "list", False)
+        or getattr(args, "dry_run", False)
+    )
+    if listing:
+        chosen_names = {str(item.get("name") or "") for item in chosen}
+        log(f"[GitHub] 资产列表 ({len(assets)} 个):")
+        _log_github_assets(assets, chosen_names)
+        if selection_error:
+            log(f"[GitHub] 提示: {selection_error}")
+            return bool(list_only or getattr(args, "list", False))
+        return True
+    if selection_error:
+        log(f"[GitHub] 无法选择安装包: {selection_error}")
+        return False
+    log(f"[GitHub] 已选择 {len(chosen)} 个安装包:")
+    for item in chosen:
+        size = human_size(item.get("size")) if item.get("size") else "大小未知"
+        log(f"       - {item.get('name')} ({size})")
+    log(f"[GitHub] 下载 -> {opts.out_dir}")
+    result = github_mod.download_release_assets(
+        chosen, opts, out_dir=opts.out_dir, token=token
+    )
+    if _result_failed(result):
+        log(
+            f"[GitHub] 下载失败: 成功 {getattr(result, 'succeeded', 0)}, "
+            f"失败 {getattr(result, 'failed', 1) or 1}"
+        )
+        return False
+    log(
+        f"[GitHub] 下载完成: 成功 {getattr(result, 'succeeded', 0)}, "
+        f"失败 {getattr(result, 'failed', 0)}"
+    )
+    return True
+
+
+def cmd_releases(args: argparse.Namespace) -> int:
+    opts = DownloadOptions.from_args(args)
+    session = opts.session()
+    failed = False
+    try:
+        for raw in args.targets:
+            log(f"\n[GitHub] {raw}")
+            target = github_mod.parse_target(raw)
+            if target is None:
+                log(
+                    "[GitHub] 无法识别目标: 请输入 owner/repo、"
+                    "GitHub 仓库 / Release 链接或安装包直链"
+                )
+                failed = True
+                continue
+            if not _handle_github_target(
+                target,
+                args,
+                opts,
+                session,
+                list_only=bool(getattr(args, "list", False)),
+            ):
+                failed = True
+    finally:
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
+    return 1 if failed else 0
+
+
 def cmd_auto(args: argparse.Namespace) -> int:
     opts = DownloadOptions.from_args(args)
     session = opts.session()
@@ -202,6 +345,11 @@ def cmd_auto(args: argparse.Namespace) -> int:
         # 支持直接粘贴抖音分享口令: 自动取出其中的短链
         url = first_url(raw) or raw.strip()
         log(f"\n[分析] {url}")
+        github_target = github_mod.parse_release_url(url)
+        if github_target is not None:
+            if not _handle_github_target(github_target, args, opts, session):
+                failed = True
+            continue
         try:
             info = analyze_url(url, session, args.timeout)
         except Exception as exc:  # noqa: BLE001
@@ -1008,6 +1156,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  python CrawlerTool.py music https://soundcloud.com/artist/track -o D:\\music\n"
             "  python CrawlerTool.py music \"https://music.youtube.com/playlist?list=xxx\" --playlist -o D:\\music\n"
             "  python CrawlerTool.py https://music.youtube.com/watch?v=xxx  # auto 自动按音乐下载\n"
+            "  python CrawlerTool.py releases owner/repo -o D:\\installers  # 下载最新 Release 的安装包\n"
+            "  python CrawlerTool.py https://github.com/owner/repo/releases/latest  # auto 自动识别 Release 链接\n"
             "  python CrawlerTool.py \"https://www.douyin.com/video/xxx\" -o D:\\v --cookies-file douyin.json\n"
             "  python CrawlerTool.py \"https://v.douyin.com/xxxx/\" --cookies-file douyin.json  # 抖音视频/图文(按标题建目录)\n"
             "  python CrawlerTool.py \"7.48 复制打开抖音... https://v.douyin.com/xxxx/ ...\" --cookies-file douyin.json\n"
@@ -1028,7 +1178,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd")
 
     # auto
-    p_auto = sub.add_parser("auto", parents=[common], help="自动分析网址: 文件/视频/图片/网页媒体")
+    p_auto = sub.add_parser("auto", parents=[common], help="自动分析网址: 文件/视频/图片/网页媒体/GitHub Release")
     p_auto.add_argument("urls", nargs="+", help="一个或多个网址 (也可直接 python CrawlerTool.py <网址>)")
     p_auto.add_argument("-o", "--output", help="输出目录 (默认当前目录)")
     p_auto.add_argument("-n", "--workers", type=int, default=12, help="图片并发数 (默认 12)")
@@ -1120,6 +1270,48 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_search.add_argument("--json", action="store_true", help="输出可解析的 JSON 标记行")
     p_search.set_defaults(func=cmd_search)
+
+    p_releases = sub.add_parser(
+        "releases", parents=[common],
+        help="通过 GitHub Releases 下载软件安装包 (自动筛选本机平台/架构)",
+    )
+    p_releases.add_argument(
+        "targets", nargs="+",
+        help="owner/repo、GitHub 仓库 / Release 链接或 Release 安装包直链",
+    )
+    p_releases.add_argument("-o", "--output", help="输出目录 (默认当前目录)")
+    p_releases.add_argument("--tag", help="指定 Release 标签 (默认最新正式版)")
+    p_releases.add_argument("--pre", action="store_true", help="允许选择预发布版 (pre-release)")
+    p_releases.add_argument(
+        "--platform",
+        choices=("auto", "windows", "macos", "linux", "android", "ios", "any"),
+        default="auto",
+        help="目标平台 (默认 auto 本机系统)",
+    )
+    p_releases.add_argument(
+        "--arch",
+        choices=("auto", "x64", "arm64", "x86", "any"),
+        default="auto",
+        help="目标架构 (默认 auto 本机架构)",
+    )
+    p_releases.add_argument(
+        "--asset", help="按正则筛选资产名 (如 '.*\\.exe$' 或 'sha256')",
+    )
+    p_releases.add_argument(
+        "--all-assets", action="store_true",
+        help="下载所有匹配的资产 (默认只选择最佳安装包)",
+    )
+    p_releases.add_argument(
+        "--token", help="GitHub Token (默认读取 GITHUB_TOKEN / GH_TOKEN)",
+    )
+    p_releases.add_argument("--list", action="store_true", help="只列出 Release 资产, 不下载")
+    p_releases.add_argument("--dry-run", action="store_true", help="只分析并列出资产, 不下载")
+    p_releases.add_argument("-n", "--parts", type=int, default=8, help="最大连接数 (默认 8)")
+    p_releases.add_argument(
+        "--keep-parts", action="store_true",
+        help="完成后保留 .crawler.json 状态文件 (调试用)",
+    )
+    p_releases.set_defaults(func=cmd_releases)
 
     # scan
     p_scan = sub.add_parser(
@@ -1306,7 +1498,7 @@ def main() -> None:
     wait = "--wait" in argv
     argv = [a for a in argv if a != "--wait"]
     # 直接传网址时自动走 auto 子命令
-    commands = {"auto", "search", "scan", "file", "images", "video", "music", "wasm", "config", "deps"}
+    commands = {"auto", "releases", "search", "scan", "file", "images", "video", "music", "wasm", "config", "deps"}
     if argv and argv[0].lower() not in commands and not argv[0].startswith("-"):
         if argv[0].lower().startswith(("http://", "https://")):
             argv = ["auto", *argv]

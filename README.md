@@ -23,6 +23,8 @@ CrawlerTool-full.exe scan "https://example.com/watch/12345"
 - **auto** 自动分析网址，判断是文件、图片、视频/音频还是网页媒体，自动选择下载策略
   - 抖音：直接粘贴分享口令或短链（`v.douyin.com/...`）即可；图片默认转为 JPG、视频默认转为 MP4，可用 `--image-format` / `--video-format` 指定其他格式
   - 抖音主页：加 `--douyin-limit N` 批量下载该用户作品（无头 Edge 注入 Cookie 并自动滚动加载，不弹窗、不占鼠标）
+  - GitHub Releases：粘贴仓库或 Release 链接即可自动选择并下载当前系统/架构的安装包
+- **releases** 通过 GitHub Releases 下载软件安装包：支持 `owner/repo`、仓库 / Release / 安装包链接，自动匹配 Windows / macOS / Linux / Android / iOS 与 x64 / arm64 / x86 安装包，支持 tag、预发布、资产名称正则、仅列出与私有仓库 Token
 - **file** 多线程分块下载，支持断点续传、状态校验、限速、进度条、自定义 Header / Cookie / 代理
 - **images** 解析网页中的图片链接并并发下载，支持扩展名和最小尺寸过滤
 - **video** 视频/音频下载与处理
@@ -35,7 +37,7 @@ CrawlerTool-full.exe scan "https://example.com/watch/12345"
 - **music** 通过 yt-dlp 下载音乐，自动提取音频并写入标签和封面
 - **config** 查看 / 设置 ffmpeg、ffprobe、ffplay 路径
 - **deps** 检查第三方依赖是否齐全（只检查，不自动安装）
-- **图形界面** 不传参数运行时自动启动 PyQt6 桌面界面：左侧导航切换「爬取 / 搜索 / 设置」，右侧详情区带自上而下切换动画；爬取页支持粘贴网址或分享口令、回车或点击确定开始，实时显示下载进度与日志，下载/分析在独立线程运行并可随时停止；输入抖音主页或 B 站合集 / 多 P 链接时先展示可下载作品列表，可全选、取消全选或自由勾选后仅下载所选视频；搜索页可按关键词在 B 站 / 抖音 / 爱奇艺 / 网易云音乐 / QQ 音乐 / 酷狗音乐搜索视频、图片与音乐，支持停止搜索、搜索中禁止清空；右侧内置封面 / 图片预览面板（异步加载并缓存，选择结果即显示，图片结果优先展示原图并支持 WebP 兜底解码与上一张/下一张切换），支持全选/取消全选、在浏览器打开、双击预览、结果列表右键菜单（打开 / 复制链接 / 单条下载）以及将勾选结果直接加入并发下载；设置页可管理 Cookie、下载线程数、分块连接数、输出目录、限速、超时、重试、视频/图片/音频格式、代理、UA、TLS 与设备指纹、自定义请求头及调试开关，配置自动保存；支持蓝白 / 纯白 / 深色主题即时切换与自定义无边框标题栏
+- **图形界面** 不传参数运行时自动启动 PyQt6 桌面界面：左侧导航切换「爬取 / 搜索 / 设置」，右侧详情区带自上而下切换动画；爬取页支持粘贴网址或分享口令、回车或点击确定开始，实时显示下载进度与日志，下载/分析在独立线程运行并可随时停止；输入抖音主页或 B 站合集 / 多 P 链接时先展示可下载作品列表，可全选、取消全选或自由勾选后仅下载所选视频，粘贴 GitHub 仓库或 Release 链接会自动下载当前系统安装包；搜索页可按关键词在 B 站 / 抖音 / 爱奇艺 / 网易云音乐 / QQ 音乐 / 酷狗音乐搜索视频、图片与音乐，支持停止搜索、搜索中禁止清空；右侧内置封面 / 图片预览面板（异步加载并缓存，选择结果即显示，图片结果优先展示原图并支持 WebP 兜底解码与上一张/下一张切换），支持全选/取消全选、在浏览器打开、双击预览、结果列表右键菜单（打开 / 复制链接 / 单条下载）以及将勾选结果直接加入并发下载；设置页可管理 Cookie、下载线程数、分块连接数、输出目录、限速、超时、重试、视频/图片/音频格式、代理、UA、TLS 与设备指纹、自定义请求头及调试开关，配置自动保存；支持蓝白 / 纯白 / 深色主题即时切换与自定义无边框标题栏
 
 ## 环境要求
 
@@ -81,13 +83,14 @@ crawler/
 ├── douyin.py      抖音解析、图文/视频下载、主页无头浏览器枚举
 ├── iqiyi.py       爱奇艺 / qy.net 分享页与视频页播放接口解析
 ├── search.py      B 站 / 抖音 / 爱奇艺 / 网易云 / QQ 音乐 / 酷狗音乐搜索接口与统一结果解析
+├── github.py      GitHub Releases 解析、安装包筛选与下载
 ├── scanner.py     通用网址扫描: 页面/JS 候选接口发现、媒体探测与类型识别
 ├── recipes.py     站点配方保存、URL 模板匹配与接口解析复用
 ├── web.py         网页类型探测与页面媒体提取
 ├── native.py      可选原生加速 (native/fastmedia.exe) 的调用与回退
 ├── wasm.py        通用 WASM 执行引擎 (发现/缓存/解析/调用 native/wasmrun.exe)
 ├── gui.py         PyQt6 图形界面（导航、爬取页、设置与 Cookie 管理、主题与独立工作线程）
-└── cli.py         config / deps / auto / scan 子命令、参数解析与 main()
+└── cli.py         config / deps / auto / releases / scan / search 子命令、参数解析与 main()
 ```
 
 `native/` 存放 C++ 加速模块（`fastmedia.cpp`、`build.bat`、生成的实体表）与可选的 WASM 运行时：
@@ -196,12 +199,52 @@ python CrawlerTool.py video download "URL" --audio-only --audio-format mp3
 # 下载音乐（YouTube Music / SoundCloud / Bandcamp 等）
 python CrawlerTool.py music "https://soundcloud.com/artist/track" -o D:\music
 
+# 从 GitHub Releases 下载当前系统安装包
+python CrawlerTool.py releases owner/repo -o D:\down
+
+# 直接粘贴 GitHub Release 链接，等价于 auto
+python CrawlerTool.py "https://github.com/owner/repo/releases/latest" -o D:\down
+
 # 合并视频
 python CrawlerTool.py video merge a.mp4 b.mp4 -o D:\v\out.mp4 --reencode
 
 # 查看媒体信息
 python CrawlerTool.py video info D:\v\movie.mp4
 ```
+
+## GitHub Releases 下载软件安装包
+
+`releases` 子命令会调用 GitHub Releases API，读取最新正式版或指定 tag 的资产列表，根据当前系统自动选择安装包并交给多线程断点续传下载器。`auto` 与直接粘贴链接也会识别 GitHub 仓库 / Release / 安装包地址：
+
+```bat
+# 直接给 owner/repo，自动选择当前系统与架构的安装包
+python CrawlerTool.py releases owner/repo -o D:\down
+
+# 仓库、Releases 页、指定 tag 或安装包直链都可识别
+python CrawlerTool.py releases "https://github.com/owner/repo/releases" -o D:\down
+python CrawlerTool.py auto "https://github.com/owner/repo/releases/tag/v1.2.3" -o D:\down
+python CrawlerTool.py "https://github.com/owner/repo/releases/download/v1.2.3/App-Setup.exe" -o D:\down
+
+# 列出资产而不下载，或只分析会选择哪个安装包
+python CrawlerTool.py releases owner/repo --list
+python CrawlerTool.py releases owner/repo --dry-run
+
+# 筛选平台、架构、tag 与安装包名称（正则）
+python CrawlerTool.py releases owner/repo --platform windows --arch x64 --tag v1.2.3
+python CrawlerTool.py releases owner/repo --platform any --asset "\.(msi|zip)$" --all-assets
+python CrawlerTool.py releases owner/repo --pre
+
+# 私有仓库或触发 API 速率限制时提供 Token（也可设置 GITHUB_TOKEN / GH_TOKEN）
+python CrawlerTool.py releases owner/repo --token ghp_xxx
+```
+
+说明：
+
+- 支持目标格式：`owner/repo`、`github.com/owner/repo`、仓库 / Releases / `releases/latest` / `releases/tag/<tag>` / `releases/download/<tag>/<asset>` 链接；一次可传多个目标。
+- 默认自动识别本机平台（windows / macos / linux / android / ios）与架构（x64 / arm64 / x86），优先选择 `.exe` / `.msi` / `.dmg` / `.pkg` / `.deb` / `.rpm` / `.AppImage` / `.apk` 等安装包，并跳过校验和、签名、SBOM 等元数据资产；找不到精确匹配时会回退到通用或当前平台未知的资产。可用 `--platform auto|windows|macos|linux|android|ios|any`、`--arch auto|x64|arm64|x86|any` 自定义。
+- `--asset` 使用不区分大小写的正则筛选资产名称；`--all-assets` 下载所有匹配 / 符合平台架构的资产，否则只选评分最高的一个。`--pre` 在未指定 tag 时允许选择预发布版本。
+- 下载复用现有文件下载器：支持 `-o`、`-n/--parts`、`--speed-limit`、`--proxy`、`--timeout`、`--retries`、`-H`、`--cookie`、`--keep-parts` 与断点续传。
+- 图形界面爬取页可直接粘贴 GitHub 仓库或 Release 链接，后台会调用 `auto` 自动选择并下载当前系统安装包。
 
 ## 抖音
 
