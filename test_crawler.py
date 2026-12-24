@@ -2182,7 +2182,7 @@ class TestMusicDownload(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run(self, urls=None, results=None, ffprobe=True, **kwargs):
+    def _run(self, urls=None, results=None, ffprobe=True, opts=None, **kwargs):
         urls = urls or ["https://music.163.com/song?id=1"]
         results = results if results is not None else [0]
 
@@ -2202,7 +2202,9 @@ class TestMusicDownload(unittest.TestCase):
                 mock.patch.object(dl_mod, "resolve_bin", fake_resolve), \
                 mock.patch.object(media_mod, "run_command", fake_run), \
                 mock.patch.object(core_mod, "log", self.log):
-            ok = ct.music_download(urls, ct.DownloadOptions(out_dir=self.out), **kwargs)
+            ok = ct.music_download(
+                urls, opts or ct.DownloadOptions(out_dir=self.out), **kwargs
+            )
         return ok
 
     def test_default_command(self):
@@ -2296,6 +2298,82 @@ class TestMusicDownload(unittest.TestCase):
             second,
             first[:-2] + ["--cookies-from-browser", "edge", "https://x/a", "https://x/b"],
         )
+
+    def test_qq_music_missing_cookie_domain_retries_browser(self):
+        cookie = self.out / "cookies.txt"
+        cookie.write_text(
+            "# Netscape HTTP Cookie File\n.douyin.com\tTRUE\t/\tFALSE\t0\tx\ty\n",
+            encoding="utf-8",
+        )
+        opts = ct.DownloadOptions(out_dir=self.out, cookie_file=str(cookie))
+        with mock.patch.object(media_mod, "_browser_available", lambda b: b == "edge"), \
+                mock.patch.object(media_mod, "_browser_running", lambda b: False):
+            ok = self._run(
+                urls=["https://y.qq.com/n/ryqq/songDetail/000IiOz230VY2Z"],
+                results=[1, 0],
+                ffprobe=False,
+                opts=opts,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(self.cmds), 2)
+        self.assertIn("--cookies", self.cmds[0])
+        self.assertEqual(
+            self.cmds[1][self.cmds[1].index("--cookies-from-browser") + 1],
+            "edge",
+        )
+        self.assertEqual(
+            self.cmds[1][-1],
+            "https://y.qq.com/n/ryqq/songDetail/000IiOz230VY2Z",
+        )
+
+    def test_qq_music_cookie_diagnostics(self):
+        url = ["https://y.qq.com/n/ryqq/songDetail/000IiOz230VY2Z"]
+        only_douyin = self.out / "douyin.json"
+        only_douyin.write_text(
+            json.dumps([
+                {"name": "sessionid", "value": "x", "domain": ".douyin.com", "path": "/"}
+            ]),
+            encoding="utf-8",
+        )
+        opts = ct.DownloadOptions(out_dir=self.out, cookie_file=str(only_douyin))
+        with mock.patch.object(media_mod, "_browser_available", lambda b: False):
+            self.assertFalse(
+                self._run(urls=url, results=[1], ffprobe=False, opts=opts)
+            )
+        self.assertIn("不包含 qq.com 域", self.log.text)
+        self.assertIn("douyin.com", self.log.text)
+        self.assertIn("登录 https://y.qq.com", self.log.text)
+        self.cmds.clear()
+        self.log.lines.clear()
+
+        incomplete = self.out / "qq.txt"
+        incomplete.write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".qq.com\tTRUE\t/\tFALSE\t0\tuin\t123\n",
+            encoding="utf-8",
+        )
+        opts = ct.DownloadOptions(out_dir=self.out, cookie_file=str(incomplete))
+        with mock.patch.object(media_mod, "_browser_available", lambda b: False):
+            self.assertFalse(
+                self._run(urls=url, results=[1], ffprobe=False, opts=opts)
+            )
+        self.assertIn("缺少 QQ 音乐登录字段: fqm_pvqid", self.log.text)
+        self.cmds.clear()
+        self.log.lines.clear()
+
+        complete = self.out / "qq_login.txt"
+        complete.write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".qq.com\tTRUE\t/\tFALSE\t0\tuin\t123\n"
+            ".qq.com\tTRUE\t/\tFALSE\t0\tfqm_pvqid\tpv\n",
+            encoding="utf-8",
+        )
+        opts = ct.DownloadOptions(out_dir=self.out, cookie_file=str(complete))
+        self.assertFalse(self._run(urls=url, results=[1], ffprobe=False, opts=opts))
+        self.assertEqual(len(self.cmds), 1)
+        self.assertIn("VIP/付费单曲", self.log.text)
+        self.assertIn("相应权限", self.log.text)
+        self.assertIn("Cookie 已过期", self.log.text)
 
     def test_success_count_uses_actual_printed_files(self):
         def fake_run(cmd, capture=False):
@@ -2426,6 +2504,34 @@ class TestCookieFile(unittest.TestCase):
             src = Path(tmp) / "cookies.txt"
             src.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
             self.assertEqual(ct.normalize_cookie_file(str(src)), str(src))
+
+    def test_cookie_domains_json_and_netscape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "cookies.json"
+            src.write_text(
+                json.dumps([
+                    {"name": "a", "value": "1", "domain": ".y.qq.com"},
+                    {"name": "b", "value": "2", "domain": ".douyin.com"},
+                    {"name": "", "domain": ".skip.com"},
+                ]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                ct.cookie_domains(str(src)), ["douyin.com", "y.qq.com"]
+            )
+            txt = Path(tmp) / "cookies.txt"
+            txt.write_text(
+                "# Netscape HTTP Cookie File\n"
+                "#HttpOnly_.y.qq.com\tTRUE\t/\tFALSE\t0\tuin\t1\n"
+                ".qq.com\tTRUE\t/\tFALSE\t0\tx\t2\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                ct.cookie_domains(str(txt)), ["qq.com", "y.qq.com"]
+            )
+            self.assertEqual(
+                ct.cookie_domains(str(Path(tmp) / "missing.txt")), []
+            )
 
     def test_missing_file(self):
         missing = str(Path(tempfile.gettempdir()) / "definitely-not-here-cookies.json")

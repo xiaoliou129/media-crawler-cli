@@ -15,6 +15,7 @@ def log(msg: str) -> None:
 
 __all__ = [
     "normalize_cookie_file",
+    "cookie_domains",
     "_parse_cookie_string",
     "load_cookie_dict",
 ]
@@ -103,6 +104,49 @@ def normalize_cookie_file(path: str) -> str:
     out = Path(tmp_name)
     log(f"[Cookie] 已将 JSON 转换为 Netscape 格式: {out} ({count} 条)")
     return str(out)
+
+
+def cookie_domains(path: str | None) -> list[str]:
+    if not path:
+        return []
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return []
+    try:
+        raw = p.read_text(encoding="utf-8-sig", errors="ignore")
+    except Exception:  # noqa: BLE001
+        return []
+    domains: set[str] = set()
+
+    def add(domain: object) -> None:
+        host = str(domain or "").strip().lower().lstrip(".")
+        if host:
+            domains.add(host)
+
+    if raw.lstrip()[:1] in ("[", "{"):
+        try:
+            data = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            return []
+        if isinstance(data, dict):
+            data = data.get("cookies", data)
+        if not isinstance(data, list):
+            return []
+        for item in data:
+            if isinstance(item, dict) and str(item.get("name", "")).strip():
+                add(item.get("domain", ""))
+        return sorted(domains)
+
+    for line in raw.splitlines():
+        line = line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7 and parts[5].strip():
+            add(parts[0])
+    return sorted(domains)
 
 
 def _parse_cookie_string(cookie: str | None) -> dict[str, str]:

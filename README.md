@@ -459,6 +459,7 @@ WASM 相关功能通过命令行 `wasm` 子命令使用（`inspect` / `run` / `d
 
 - 抖音等自研解析的站点：单个作品会先尝试匿名解析（分享页自动下发 `ttwid`）；失败时可用 `--cookies-file`（浏览器导出的 JSON 或 `cookies.txt`）或 `--cookie "name=value; ..."`；主页批量仍需 Cookie
 - yt-dlp 相关命令（视频站 / 音乐）：可用 `--cookies-from-browser edge`（需先完全退出浏览器），或同样用 `--cookies-file`
+- QQ 音乐歌曲页：登录后可下载的歌曲需要包含 `y.qq.com` / `qq.com` 的登录 Cookie（如 `uin`、`fqm_pvqid`）；仅含抖音等其他站点的 Cookie 文件无法用于 QQ 音乐。VIP / 付费单曲还需要账号具备对应会员权限或已购买；程序检测到 Cookie 文件缺少 QQ 音乐登录信息时会自动尝试浏览器 Cookie 并输出中文排查提示
 
 
 ## 注意事项

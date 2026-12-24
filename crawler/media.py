@@ -31,7 +31,7 @@ from .core import (
     run_command,
     safe_name,
 )
-from .cookies import load_cookie_dict, normalize_cookie_file
+from .cookies import cookie_domains, load_cookie_dict, normalize_cookie_file
 from .downloader import _rate_text, _warn_preview_clips
 from .web import _browser_available, _browser_running
 
@@ -87,6 +87,64 @@ def normalize_music_url(url: str) -> str:
             path = "/n/ryqq/" + path[len("/n/ryqq_v2/"):]
             return urlunparse(parsed._replace(path=path))
     return text
+
+
+def _is_qq_music_url(url: str) -> bool:
+    try:
+        host = (urlparse(normalize_music_url(str(url or ""))).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "y.qq.com" or host.endswith(".y.qq.com")
+
+
+def _qq_music_cookie_status(
+    opts: DownloadOptions,
+) -> tuple[str, list[str], list[str]]:
+    if not opts.cookie_file:
+        return "no_file", [], []
+    domains = cookie_domains(opts.cookie_file)
+    qq_domains = [
+        domain
+        for domain in domains
+        if domain == "qq.com" or domain.endswith(".qq.com")
+    ]
+    if not qq_domains:
+        return "no_qq_domain", domains, []
+    cookies = load_cookie_dict(opts.cookie_file, domains=("qq.com",))
+    missing = [name for name in ("uin", "fqm_pvqid") if not cookies.get(name)]
+    if missing:
+        return "missing_login", domains, missing
+    return "logged_in", domains, []
+
+
+def _log_qq_music_cookie_hint(opts: DownloadOptions, tried_browser: bool) -> None:
+    status, domains, missing = _qq_music_cookie_status(opts)
+    if status == "no_file":
+        if opts.cookies_from_browser or tried_browser:
+            log("[提示] 已尝试读取浏览器 Cookie，但 QQ 音乐仍拒绝下载。")
+            log("       该歌曲可能是 VIP/付费单曲，需浏览器已登录具备相应权限的账号，且 Cookie 未过期。")
+        else:
+            log("[提示] QQ 音乐歌曲需要登录 Cookie，VIP/付费歌曲还需要对应会员权限。")
+            log("       可用 --cookies-from-browser edge，或将登录 https://y.qq.com 后导出的 Cookie 文件传给 --cookies-file。")
+        return
+    if status == "no_qq_domain":
+        shown = "、".join(domains[:6]) if domains else "无有效 Cookie"
+        log("[提示] 当前 Cookie 文件不包含 qq.com 域的 Cookie，无法用于 QQ 音乐登录。")
+        log(f"       文件中的 Cookie 域名: {shown}。")
+        log("       请先在浏览器登录 https://y.qq.com，再重新导出包含 y.qq.com 的 cookies.txt 或 JSON。")
+        if tried_browser:
+            log("       已尝试用浏览器 Cookie 重试，仍未找到可用的 QQ 音乐登录 Cookie。")
+        return
+    if status == "missing_login":
+        log("[提示] Cookie 文件包含 qq.com，但缺少 QQ 音乐登录字段: " + ", ".join(missing) + "。")
+        log("       请确认已在浏览器登录 https://y.qq.com 后重新导出完整 Cookie。")
+        if tried_browser:
+            log("       已尝试用浏览器 Cookie 重试，仍未找到可用的 QQ 音乐登录 Cookie。")
+        return
+    log("[提示] 已检测到 QQ 音乐登录 Cookie，但下载仍失败。")
+    log("       该歌曲可能是 VIP/付费单曲，需使用已开通相应权限的账号 Cookie；也可能是 Cookie 已过期。")
+    if tried_browser:
+        log("       已尝试用浏览器 Cookie 重试，仍未能下载该歌曲。")
 
 
 def _ytdlp_header_args(opts: DownloadOptions) -> list[str]:
@@ -723,13 +781,28 @@ def music_download(
     )
     result = run_command(cmd)
 
-    if result.returncode != 0 and not opts.cookies_from_browser and not opts.cookie_file:
+    has_qq_urls = any(_is_qq_music_url(url) for url in urls)
+    retry_with_browser = (
+        result.returncode != 0
+        and not opts.cookies_from_browser
+        and (
+            not opts.cookie_file
+            or (
+                has_qq_urls
+                and _qq_music_cookie_status(opts)[0]
+                in ("no_qq_domain", "missing_login")
+            )
+        )
+    )
+    tried_browser = False
+    if retry_with_browser:
         for browser in ("edge", "chrome", "firefox"):
             if not _browser_available(browser):
                 continue
             if _browser_running(browser):
                 log(f"[提示] {browser} 正在运行, Cookie 数据库被占用, 已跳过。请完全退出后重试。")
                 continue
+            tried_browser = True
             log(f"[重试] 使用 {browser} 的 Cookie 重试 ...")
             result = run_command(
                 base_cmd + ["--cookies-from-browser", browser] + urls
@@ -739,10 +812,13 @@ def music_download(
 
     if result.returncode != 0:
         log(f"[错误] 音乐下载失败 (退出码 {result.returncode})。")
-        log("[提示] 该站点可能需要 Cookie 才能解析, 可任选其一:")
-        log("       1) 完全关闭浏览器后重试: --cookies-from-browser edge")
-        log("       2) 用浏览器扩展导出 cookies.txt 或 JSON: --cookies-file cookies.txt")
-        log("       注: Spotify/Apple Music/Tidal 等有 DRM, 不支持直接下载; 请用 YouTube Music/SoundCloud/Bandcamp 等。")
+        if has_qq_urls:
+            _log_qq_music_cookie_hint(opts, tried_browser)
+        else:
+            log("[提示] 该站点可能需要 Cookie 才能解析, 可任选其一:")
+            log("       1) 完全关闭浏览器后重试: --cookies-from-browser edge")
+            log("       2) 用浏览器扩展导出 cookies.txt 或 JSON: --cookies-file cookies.txt")
+            log("       注: Spotify/Apple Music/Tidal 等有 DRM, 不支持直接下载; 请用 YouTube Music/SoundCloud/Bandcamp 等。")
         info_path.unlink(missing_ok=True)
         return DownloadResult(False)
     log("[完成] 音乐下载成功。")
