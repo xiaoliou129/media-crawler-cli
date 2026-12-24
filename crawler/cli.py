@@ -1055,6 +1055,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             page=getattr(args, "page", 1),
             limit=getattr(args, "limit", 20),
             opts=opts,
+            token=getattr(args, "token", None),
         )
     except Exception as exc:
         log(f"[搜索] 失败: {exc}")
@@ -1080,7 +1081,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         return 1 if errors and not results else 0
     log(f"[搜索] 关键词: {keyword}")
     labels = outcome.get("label") or {}
-    kind_labels = {"video": "视频", "image": "图片", "music": "音乐"}
+    kind_labels = {"video": "视频", "image": "图片", "music": "音乐", "software": "软件"}
     for index, item in enumerate(results, 1):
         source = labels.get(item.get("source"), item.get("source") or "")
         kind = kind_labels.get(item.get("kind"), item.get("kind") or "")
@@ -1246,20 +1247,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_search = sub.add_parser(
         "search",
         parents=[common],
-        help="搜索 B 站 / 抖音 / 爱奇艺的视频与图片、网易云音乐 / QQ 音乐 / 酷狗音乐的音乐",
+        help="搜索 B 站 / 抖音 / 爱奇艺的视频与图片、网易云音乐 / QQ 音乐 / 酷狗音乐的音乐、GitHub Releases 软件版本",
     )
-    p_search.add_argument("keyword", nargs="+", help="搜索关键词")
+    p_search.add_argument("keyword", nargs="+", help="搜索关键词、owner/repo 或 GitHub 链接")
     p_search.add_argument(
         "--source",
-        choices=["all", "bilibili", "douyin", "iqiyi", "netease", "qq", "kugou"],
+        choices=["all", "bilibili", "douyin", "iqiyi", "netease", "qq", "kugou", "github"],
         default="all",
-        help="搜索来源 (默认 all 全部)",
+        help="搜索来源 (默认 all 全部; github 搜索 GitHub Releases 版本)",
     )
     p_search.add_argument(
         "--kind",
-        choices=["all", "video", "image", "music"],
+        choices=["all", "video", "image", "music", "software"],
         default="all",
-        help="结果类型 (默认 all 全部)",
+        help="结果类型 (默认 all 全部; software 搜索软件版本)",
     )
     p_search.add_argument("--page", type=int, default=1, help="结果页码 (默认 1)")
     p_search.add_argument("--limit", type=int, default=20, help="最多结果数 (默认 20)")
@@ -1268,6 +1269,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--cookies-file", dest="cookie_file",
         help="Cookie 文件: Netscape cookies.txt 或浏览器扩展导出的 JSON (自动转换)",
     )
+    p_search.add_argument("--token", help="GitHub Token (默认读取 GITHUB_TOKEN / GH_TOKEN)")
     p_search.add_argument("--json", action="store_true", help="输出可解析的 JSON 标记行")
     p_search.set_defaults(func=cmd_search)
 

@@ -3,6 +3,7 @@
 ## 2026-12-24
 
 ### 新增
+- 图形界面搜索页新增「GitHub Releases」来源与「软件」类型，可搜索 GitHub 仓库并列出各个 Release 版本（显示版本号、预发布标记和当前系统推荐安装包），勾选要下载的版本后直接下载；支持输入 `owner/repo` 或 GitHub Release 链接直接列出所有版本，命令行 `search` 同步支持 `--source github --kind software` 与 `--token`。
 - 新增 GitHub Releases 安装包下载：新增 `crawler/github.py` 解析 `owner/repo`、仓库 / Release / tag / 安装包链接，调用 GitHub Releases API 并按系统与架构自动选择安装包（优先 `.exe` / `.msi` / `.dmg` / `.pkg` / `.deb` / `.rpm` / `.AppImage` / `.apk` 等，过滤校验和、签名与 SBOM 等元数据）。
 - CLI 新增 `releases` 子命令，支持 `--tag`、`--pre`、`--platform`、`--arch`、`--asset` 正则、`--all-assets`、`--token`（或 `GITHUB_TOKEN` / `GH_TOKEN`）、`--list` 与 `--dry-run`；`auto` 与直接粘贴的 GitHub 仓库 / Release / 安装包链接自动走 GitHub Releases 下载，图形界面爬取页同样支持粘贴 GitHub 链接下载当前系统安装包。
 - 补充 GitHub URL 解析、API 请求与错误处理、平台/架构识别与筛选、Token、下载流程、CLI 参数与 `auto` 分流等 20 个回归用例（299 → 319）。

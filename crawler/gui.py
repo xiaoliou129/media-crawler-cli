@@ -276,8 +276,9 @@ SEARCH_SOURCE_LABELS = {
     "netease": "网易云音乐",
     "qq": "QQ音乐",
     "kugou": "酷狗音乐",
+    "github": "GitHub Releases",
 }
-SEARCH_KIND_LABELS = {"video": "视频", "image": "图片", "music": "音乐"}
+SEARCH_KIND_LABELS = {"video": "视频", "image": "图片", "music": "音乐", "software": "软件"}
 SEARCH_REFERERS = {
     "bilibili": "https://www.bilibili.com/",
     "douyin": "https://www.douyin.com/",
@@ -285,6 +286,7 @@ SEARCH_REFERERS = {
     "netease": "https://music.163.com/",
     "qq": "https://y.qq.com/",
     "kugou": "https://www.kugou.com/",
+    "github": "https://github.com/",
 }
 DEFAULT_PREVIEW_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1045,7 +1047,7 @@ class CrawlerWindow(QMainWindow):
         layout.addWidget(_make_label("搜索", "pageTitle"))
         layout.addWidget(
             _make_label(
-                "通过 B 站、抖音、爱奇艺、网易云音乐、QQ 音乐与酷狗音乐搜索视频、图片与音乐，可勾选结果直接下载或在线预览。",
+                "通过 B 站、抖音、爱奇艺、网易云音乐、QQ 音乐、酷狗音乐与 GitHub Releases 搜索视频、图片、音乐与软件版本，可勾选版本直接下载或在线预览。",
                 "hint",
             )
         )
@@ -1058,7 +1060,7 @@ class CrawlerWindow(QMainWindow):
         controls = QHBoxLayout()
         controls.setSpacing(8)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("输入关键词，按回车或点击搜索")
+        self.search_input.setPlaceholderText("输入关键词、owner/repo 或 GitHub Release 链接，按回车或点击搜索")
         self.search_input.returnPressed.connect(self._start_search)
         self.search_source_combo = _make_combo(
             [
@@ -1069,6 +1071,7 @@ class CrawlerWindow(QMainWindow):
                 ("网易云音乐", "netease"),
                 ("QQ 音乐", "qq"),
                 ("酷狗音乐", "kugou"),
+                ("GitHub Releases", "github"),
             ],
             "all",
         )
@@ -1078,6 +1081,7 @@ class CrawlerWindow(QMainWindow):
                 ("视频", "video"),
                 ("图片", "image"),
                 ("音乐", "music"),
+                ("软件", "software"),
             ],
             "all",
         )
@@ -1125,7 +1129,8 @@ class CrawlerWindow(QMainWindow):
         header.addWidget(self.search_clear_btn)
         results_layout.addLayout(header)
         self.search_status_label = _make_label(
-            "输入关键词开始搜索；抖音搜索需要在设置中填写 Cookie。", "statusLabel"
+            "输入关键词开始搜索；抖音搜索需要在设置中填写 Cookie；选择 GitHub Releases 或输入 owner/repo / Release 链接可列出并勾选软件版本。",
+            "statusLabel",
         )
         results_layout.addWidget(self.search_status_label)
         body = QHBoxLayout()

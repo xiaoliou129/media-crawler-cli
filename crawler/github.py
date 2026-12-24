@@ -23,6 +23,9 @@ __all__ = [
     "parse_target",
     "resolve_token",
     "fetch_release",
+    "fetch_releases",
+    "search_repositories",
+    "search_release_results",
     "asset_platform",
     "asset_arch",
     "select_release_assets",
@@ -357,31 +360,44 @@ def fetch_release(
         if data.get("draft"):
             raise GitHubReleaseError("目标是草稿 Release，尚未发布")
         release = data
+    return _normalize_release(owner, repo, release, tag or "")
+
+
+def _normalize_asset(item: dict) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    name = str(item.get("name") or "").strip()
+    url = str(item.get("browser_download_url") or "").strip()
+    if not name and url:
+        name = name_from_url(url, "")
+    if not name or not url:
+        return None
+    try:
+        size = int(item.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    return {
+        "name": name,
+        "size": size,
+        "browser_download_url": url,
+        "url": str(item.get("url") or ""),
+        "content_type": str(item.get("content_type") or ""),
+        "id": item.get("id"),
+    }
+
+
+def _normalize_release(
+    owner: str,
+    repo: str,
+    release: dict,
+    fallback_tag: str = "",
+) -> dict:
     assets = []
     for item in release.get("assets") or []:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("name") or "").strip()
-        url = str(item.get("browser_download_url") or "").strip()
-        if not name and url:
-            name = name_from_url(url, "")
-        if not name or not url:
-            continue
-        try:
-            size = int(item.get("size") or 0)
-        except (TypeError, ValueError):
-            size = 0
-        assets.append(
-            {
-                "name": name,
-                "size": size,
-                "browser_download_url": url,
-                "url": str(item.get("url") or ""),
-                "content_type": str(item.get("content_type") or ""),
-                "id": item.get("id"),
-            }
-        )
-    tag_name = str(release.get("tag_name") or tag or "")
+        asset = _normalize_asset(item)
+        if asset is not None:
+            assets.append(asset)
+    tag_name = str(release.get("tag_name") or fallback_tag or "")
     return {
         "owner": owner,
         "repo": repo,
@@ -391,8 +407,331 @@ def fetch_release(
         "published_at": str(release.get("published_at") or ""),
         "prerelease": bool(release.get("prerelease")),
         "draft": bool(release.get("draft")),
+        "body": str(release.get("body") or ""),
         "assets": assets,
     }
+
+
+def _request_json(
+    session,
+    url: str,
+    *,
+    token: str | None,
+    timeout: float,
+    params: dict | None = None,
+    not_found: str = "GitHub 资源不存在",
+) -> object:
+    headers = _api_headers(token)
+    kwargs = {"headers": headers, "timeout": timeout}
+    if params:
+        kwargs["params"] = params
+    try:
+        resp = session.get(url, **kwargs)
+    except Exception as exc:
+        raise GitHubReleaseError(f"请求 GitHub API 失败: {exc}") from exc
+    status = int(getattr(resp, "status_code", 0) or 0)
+    data = _json_data(resp)
+    if status == 404:
+        raise GitHubReleaseError(not_found)
+    if status in (403, 429):
+        message = _api_error_message(data)
+        if "rate limit" in message.lower() or status == 429:
+            raise GitHubReleaseError(
+                "GitHub API 速率限制，请传 --token 或设置 GITHUB_TOKEN / GH_TOKEN"
+            )
+        raise GitHubReleaseError(
+            f"GitHub API 拒绝访问: HTTP {status} {message}".strip()
+        )
+    if status >= 400:
+        message = _api_error_message(data)
+        raise GitHubReleaseError(
+            f"GitHub API 请求失败: HTTP {status} {message}".strip()
+        )
+    return data
+
+
+def fetch_releases(
+    owner: str,
+    repo: str,
+    *,
+    page: int = 1,
+    limit: int = 20,
+    token: str | None = None,
+    session=None,
+    timeout: float = 30.0,
+) -> list[dict]:
+    own_session = session is None
+    if own_session:
+        from .core import make_session
+
+        session = make_session()
+    try:
+        data = _request_json(
+            session,
+            f"https://api.github.com/repos/{owner}/{repo}/releases",
+            token=token,
+            timeout=timeout,
+            params={
+                "per_page": max(1, min(int(limit or 20), 100)),
+                "page": max(1, int(page or 1)),
+            },
+            not_found=f"仓库不存在或无法访问: {owner}/{repo}",
+        )
+    finally:
+        if own_session:
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
+    if not isinstance(data, list):
+        raise GitHubReleaseError("GitHub API 返回数据格式异常")
+    releases = []
+    for item in data:
+        if not isinstance(item, dict) or item.get("draft"):
+            continue
+        releases.append(_normalize_release(owner, repo, item))
+    return releases
+
+
+def search_repositories(
+    keyword: str,
+    *,
+    page: int = 1,
+    limit: int = 8,
+    token: str | None = None,
+    session=None,
+    timeout: float = 30.0,
+) -> list[dict]:
+    text = str(keyword or "").strip()
+    if not text:
+        raise GitHubReleaseError("请输入要搜索的关键词、owner/repo 或 GitHub 链接")
+    own_session = session is None
+    if own_session:
+        from .core import make_session
+
+        session = make_session()
+    try:
+        data = _request_json(
+            session,
+            "https://api.github.com/search/repositories",
+            token=token,
+            timeout=timeout,
+            params={
+                "q": text,
+                "per_page": max(1, min(int(limit or 8), 50)),
+                "page": max(1, int(page or 1)),
+            },
+            not_found="GitHub 仓库搜索接口不存在",
+        )
+    finally:
+        if own_session:
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
+    if not isinstance(data, dict):
+        raise GitHubReleaseError("GitHub API 返回数据格式异常")
+    items = data.get("items")
+    if not isinstance(items, list):
+        raise GitHubReleaseError("GitHub API 返回数据格式异常")
+    repositories = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        owner_info = item.get("owner") if isinstance(item.get("owner"), dict) else {}
+        full_name = str(item.get("full_name") or "").strip()
+        if not full_name:
+            owner_name = str(owner_info.get("login") or "").strip()
+            repo_name = str(item.get("name") or "").strip()
+            if owner_name and repo_name:
+                full_name = f"{owner_name}/{repo_name}"
+        parts = full_name.split("/")
+        if len(parts) != 2 or not _valid_repo(parts[0], parts[1]):
+            continue
+        owner, repo = parts
+        try:
+            stars = int(item.get("stargazers_count") or 0)
+        except (TypeError, ValueError):
+            stars = 0
+        repositories.append(
+            {
+                "owner": owner,
+                "repo": repo,
+                "full_name": full_name,
+                "html_url": str(item.get("html_url") or _canonical(owner, repo, "repo")),
+                "description": str(item.get("description") or ""),
+                "stars": stars,
+                "avatar_url": str(
+                    owner_info.get("avatar_url")
+                    or f"https://github.com/{owner}.png?size=128"
+                ),
+            }
+        )
+    return repositories
+
+
+def _short_text(value: object, limit: int = 120) -> str:
+    text = re.sub(r"<[^>]+>", " ", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        return text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _release_search_result(release: dict, *, asset_url: str = "") -> dict:
+    owner = str(release.get("owner") or "")
+    repo = str(release.get("repo") or "")
+    tag = str(release.get("tag_name") or "")
+    assets = list(release.get("assets") or [])
+    best = None
+    try:
+        chosen = select_release_assets(assets, platform="auto", arch="auto")
+        if chosen:
+            best = chosen[0]
+    except GitHubReleaseError:
+        best = None
+    full_name = f"{owner}/{repo}"
+    title = f"{full_name} {tag}".strip()
+    if release.get("prerelease"):
+        title = f"{title} (预发布)"
+    release_name = str(release.get("name") or "").strip()
+    author = release_name if release_name and release_name not in (tag, title) else full_name
+    release_url = (
+        str(release.get("html_url") or "").strip()
+        or _canonical(owner, repo, "release", tag=tag)
+    )
+    url = asset_url or release_url
+    published = str(release.get("published_at") or "").strip()
+    description_parts = []
+    if release.get("prerelease"):
+        description_parts.append("预发布版本")
+    if published:
+        description_parts.append(f"发布：{published[:10]}")
+    if best is not None:
+        size = human_size(best.get("size") or 0) if best.get("size") else "大小未知"
+        description_parts.append(f"当前系统推荐：{best.get('name')} ({size})")
+    if assets:
+        description_parts.append(f"资产 {len(assets)} 个：{_format_asset_list(assets, 4)}")
+    else:
+        description_parts.append("该版本没有可下载资产")
+    body = _short_text(release.get("body"))
+    if body:
+        description_parts.append(body)
+    return {
+        "source": "github",
+        "kind": "software",
+        "title": title,
+        "author": author,
+        "url": url,
+        "page_url": release_url,
+        "cover": f"https://github.com/{owner}.png?size=128",
+        "duration": "",
+        "description": "；".join(description_parts),
+        "owner": owner,
+        "repo": repo,
+        "tag": tag,
+        "release_name": release_name,
+        "prerelease": bool(release.get("prerelease")),
+        "published_at": published,
+        "assets": assets,
+        "asset_name": str(best.get("name") or "") if best is not None else "",
+        "recommended_asset": best,
+        "asset_url": asset_url,
+        "body": str(release.get("body") or ""),
+    }
+
+
+def search_release_results(
+    keyword: str,
+    *,
+    page: int = 1,
+    limit: int = 20,
+    token: str | None = None,
+    session=None,
+    timeout: float = 30.0,
+) -> list[dict]:
+    text = str(keyword or "").strip()
+    if not text:
+        raise GitHubReleaseError("请输入要搜索的关键词、owner/repo 或 GitHub 链接")
+    page = max(1, int(page or 1))
+    limit = max(1, min(int(limit or 20), 100))
+    own_session = session is None
+    if own_session:
+        from .core import make_session
+
+        session = make_session()
+    try:
+        target = parse_target(text)
+        if target is not None:
+            owner = str(target.get("owner") or "")
+            repo = str(target.get("repo") or "")
+            tag = target.get("tag")
+            if target.get("kind") in ("asset", "release") and tag:
+                release = fetch_release(
+                    owner,
+                    repo,
+                    tag=tag,
+                    token=token,
+                    session=session,
+                    timeout=timeout,
+                )
+                asset_url = str(target.get("url") or "") if target.get("kind") == "asset" else ""
+                return [_release_search_result(release, asset_url=asset_url)]
+            releases = fetch_releases(
+                owner,
+                repo,
+                page=page,
+                limit=limit,
+                token=token,
+                session=session,
+                timeout=timeout,
+            )
+            if not releases:
+                raise GitHubReleaseError(f"仓库暂无已发布的 Release: {owner}/{repo}")
+            return [_release_search_result(item) for item in releases]
+        repositories = search_repositories(
+            text,
+            page=page,
+            limit=min(8, max(3, limit)),
+            token=token,
+            session=session,
+            timeout=timeout,
+        )
+        results = []
+        first_error = None
+        for repo_item in repositories:
+            if len(results) >= limit:
+                break
+            owner = str(repo_item.get("owner") or "")
+            repo = str(repo_item.get("repo") or "")
+            remaining = limit - len(results)
+            try:
+                releases = fetch_releases(
+                    owner,
+                    repo,
+                    page=1,
+                    limit=min(5, remaining),
+                    token=token,
+                    session=session,
+                    timeout=timeout,
+                )
+            except GitHubReleaseError as exc:
+                message = str(exc)
+                if "速率限制" in message or "拒绝访问" in message:
+                    raise
+                if first_error is None:
+                    first_error = exc
+                continue
+            for release in releases:
+                results.append(_release_search_result(release))
+                if len(results) >= limit:
+                    break
+        if not results and first_error is not None:
+            raise first_error
+        return results
+    finally:
+        if own_session:
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
 
 
 def asset_platform(name: str) -> str | None:

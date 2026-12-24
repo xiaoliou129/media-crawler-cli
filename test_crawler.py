@@ -3807,6 +3807,200 @@ class TestGitHubReleases(unittest.TestCase):
         self.assertEqual(release_calls[0].targets, ["acme/tool"])
         self.assertTrue(release_calls[0].list)
 
+    def test_fetch_releases_filters_drafts_and_params(self):
+        session = _GitHubSession(
+            [
+                _gh_release(tag="v2.0.0-draft", draft=True),
+                _gh_release(
+                    tag="v2.0.0-beta",
+                    prerelease=True,
+                    assets=[_gh_asset("Tool-beta.exe", 20, 2, "v2.0.0-beta")],
+                ),
+                _gh_release(tag="v1.2.3"),
+            ]
+        )
+        releases = github_mod.fetch_releases(
+            "acme",
+            "tool",
+            page=2,
+            limit=15,
+            token="tok",
+            session=session,
+            timeout=9,
+        )
+        self.assertEqual([item["tag_name"] for item in releases], ["v2.0.0-beta", "v1.2.3"])
+        self.assertTrue(releases[0]["prerelease"])
+        self.assertEqual(releases[0]["assets"][0]["name"], "Tool-beta.exe")
+        self.assertEqual(releases[1]["owner"], "acme")
+        self.assertEqual(releases[1]["body"], "")
+        url, kwargs = session.calls[0]
+        self.assertEqual(url, "https://api.github.com/repos/acme/tool/releases")
+        self.assertEqual(kwargs["params"], {"per_page": 15, "page": 2})
+        self.assertEqual(kwargs["timeout"], 9)
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer tok")
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_releases(
+                "acme",
+                "tool",
+                session=_GitHubSession(_GitHubResp({"message": "Not Found"}, 404)),
+            )
+        self.assertIn("acme/tool", str(ctx.exception))
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_releases(
+                "acme",
+                "tool",
+                session=_GitHubSession(_GitHubResp({"message": "API rate limit exceeded"}, 403)),
+            )
+        self.assertIn("速率限制", str(ctx.exception))
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.fetch_releases(
+                "acme", "tool", session=_GitHubSession({"tag_name": "v1"})
+            )
+        self.assertIn("格式异常", str(ctx.exception))
+
+    def test_search_repositories_parses_items(self):
+        payload = {
+            "items": [
+                {
+                    "full_name": "acme/tool",
+                    "html_url": "https://github.com/acme/tool",
+                    "description": "Useful tool",
+                    "stargazers_count": 123,
+                    "owner": {
+                        "login": "acme",
+                        "avatar_url": "https://avatars.example/acme.png",
+                    },
+                },
+                {
+                    "name": "fallback",
+                    "owner": {"login": "acme"},
+                    "stargazers_count": "bad",
+                },
+                {"full_name": "bad name/repo"},
+                "ignored",
+            ]
+        }
+        session = _GitHubSession(payload)
+        repos = github_mod.search_repositories(
+            "tool", page=2, limit=7, token="tok", session=session, timeout=8
+        )
+        self.assertEqual([item["full_name"] for item in repos], ["acme/tool", "acme/fallback"])
+        self.assertEqual(repos[0]["stars"], 123)
+        self.assertEqual(repos[0]["avatar_url"], "https://avatars.example/acme.png")
+        self.assertEqual(repos[1]["stars"], 0)
+        self.assertEqual(repos[1]["html_url"], "https://github.com/acme/fallback")
+        url, kwargs = session.calls[0]
+        self.assertEqual(url, "https://api.github.com/search/repositories")
+        self.assertEqual(kwargs["params"], {"q": "tool", "per_page": 7, "page": 2})
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer tok")
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.search_repositories(" ")
+        self.assertIn("关键词", str(ctx.exception))
+
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.search_repositories(
+                "tool", session=_GitHubSession(_GitHubResp({"items": {}}, 200))
+            )
+        self.assertIn("格式异常", str(ctx.exception))
+
+    def test_search_release_results_direct_target_and_versions(self):
+        release = _gh_release(
+            tag="v1.2.3",
+            assets=[
+                _gh_asset("Tool-Setup.exe", 10, 1),
+                _gh_asset("Tool-Setup.dmg", 20, 2),
+            ],
+        )
+        pre = _gh_release(
+            tag="v2.0.0-beta",
+            name="Tool 2 beta",
+            prerelease=True,
+            assets=[_gh_asset("Tool-Setup.exe", 30, 3, "v2.0.0-beta")],
+        )
+        session = _GitHubSession([_gh_release(tag="v2-draft", draft=True), pre, release])
+        with mock.patch.object(github_mod, "current_platform", return_value="windows"), \
+                mock.patch.object(github_mod, "current_arch", return_value="x64"):
+            results = github_mod.search_release_results("acme/tool", session=session)
+        self.assertEqual(len(results), 2)
+        first = results[0]
+        self.assertEqual(first["source"], "github")
+        self.assertEqual(first["kind"], "software")
+        self.assertEqual(first["title"], "acme/tool v2.0.0-beta (预发布)")
+        self.assertEqual(first["tag"], "v2.0.0-beta")
+        self.assertTrue(first["prerelease"])
+        self.assertEqual(first["asset_name"], "Tool-Setup.exe")
+        self.assertEqual(first["url"], "https://github.com/acme/tool/releases/tag/v2.0.0-beta")
+        self.assertEqual(first["page_url"], first["url"])
+        self.assertIn("当前系统推荐：Tool-Setup.exe", first["description"])
+        self.assertEqual(first["assets"][0]["name"], "Tool-Setup.exe")
+        self.assertEqual(results[1]["tag"], "v1.2.3")
+        self.assertEqual(results[1]["asset_name"], "Tool-Setup.exe")
+        self.assertEqual(
+            session.calls[0][1]["params"],
+            {"per_page": 20, "page": 1},
+        )
+
+        asset_url = "https://github.com/acme/tool/releases/download/v1.2.3/Tool-Setup.exe"
+        session = _GitHubSession(release)
+        with mock.patch.object(github_mod, "current_platform", return_value="windows"), \
+                mock.patch.object(github_mod, "current_arch", return_value="x64"):
+            results = github_mod.search_release_results(asset_url, session=session)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["url"], asset_url)
+        self.assertEqual(results[0]["asset_url"], asset_url)
+        self.assertEqual(results[0]["page_url"], "https://github.com/acme/tool/releases/tag/v1.2.3")
+        self.assertEqual(
+            session.calls[0][0],
+            "https://api.github.com/repos/acme/tool/releases/tags/v1.2.3",
+        )
+
+        session = _GitHubSession([])
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.search_release_results("acme/tool", session=session)
+        self.assertIn("暂无", str(ctx.exception))
+
+    def test_search_release_results_keyword_repositories_and_errors(self):
+        repo_payload = {
+            "items": [
+                {"full_name": "acme/empty", "owner": {"login": "acme"}},
+                {
+                    "full_name": "acme/tool",
+                    "owner": {
+                        "login": "acme",
+                        "avatar_url": "https://avatars.example/acme.png",
+                    },
+                },
+            ]
+        }
+        release1 = _gh_release(tag="v1.2.3")
+        release2 = _gh_release(tag="v1.1.0", assets=[_gh_asset("Tool-Setup.exe", 5, 2, "v1.1.0")])
+        session = _GitHubSession(repo_payload, [], [release1, release2])
+        with mock.patch.object(github_mod, "current_platform", return_value="windows"), \
+                mock.patch.object(github_mod, "current_arch", return_value="x64"):
+            results = github_mod.search_release_results(
+                "tool", limit=5, token="tok", session=session
+            )
+        self.assertEqual([item["tag"] for item in results], ["v1.2.3", "v1.1.0"])
+        self.assertEqual(results[0]["cover"], "https://github.com/acme.png?size=128")
+        self.assertEqual(len(session.calls), 3)
+        self.assertEqual(session.calls[0][0], "https://api.github.com/search/repositories")
+        self.assertEqual(session.calls[0][1]["params"]["q"], "tool")
+        self.assertEqual(session.calls[1][0], "https://api.github.com/repos/acme/empty/releases")
+        self.assertEqual(session.calls[2][0], "https://api.github.com/repos/acme/tool/releases")
+        self.assertEqual(session.calls[2][1]["params"], {"per_page": 5, "page": 1})
+
+        session = _GitHubSession(
+            {"items": [{"full_name": "acme/tool", "owner": {"login": "acme"}}]},
+            _GitHubResp({"message": "API rate limit exceeded"}, 403),
+        )
+        with self.assertRaises(github_mod.GitHubReleaseError) as ctx:
+            github_mod.search_release_results("tool", session=session)
+        self.assertIn("速率限制", str(ctx.exception))
+
 
 class TestDouyinProfile(unittest.TestCase):
     SEC = "MS4wLjABAAAAW_test-sec_uid"
@@ -7930,6 +8124,139 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("需要登录 Cookie", out.getvalue())
 
+    def test_search_github_and_software_routing(self):
+        opts = core_mod.DownloadOptions(stealth="off", timeout=12)
+        result = {
+            "source": "github",
+            "kind": "software",
+            "title": "acme/tool v1.2.3",
+            "url": "https://github.com/acme/tool/releases/tag/v1.2.3",
+        }
+        fake_session = mock.MagicMock()
+        with mock.patch.object(opts, "session", return_value=fake_session), \
+                mock.patch.object(
+                    github_mod,
+                    "search_release_results",
+                    return_value=[result],
+                ) as search_mock:
+            out = search_mod.search_github(
+                "acme/tool", page=2, limit=5, kind="software", opts=opts, token="tok"
+            )
+        self.assertEqual(out, [result])
+        self.assertEqual(search_mock.call_args.args, ("acme/tool",))
+        self.assertEqual(search_mock.call_args.kwargs["page"], 2)
+        self.assertEqual(search_mock.call_args.kwargs["limit"], 5)
+        self.assertEqual(search_mock.call_args.kwargs["token"], "tok")
+        self.assertEqual(search_mock.call_args.kwargs["session"], fake_session)
+        self.assertEqual(search_mock.call_args.kwargs["timeout"], 12)
+        fake_session.close.assert_called_once_with()
+
+        with mock.patch.object(opts, "session", return_value=fake_session) as session_mock:
+            self.assertEqual(
+                search_mod.search_github("acme/tool", kind="video", opts=opts),
+                [],
+            )
+        session_mock.assert_not_called()
+
+        with mock.patch.object(opts, "session", return_value=fake_session), \
+                mock.patch.object(
+                    github_mod,
+                    "search_release_results",
+                    side_effect=github_mod.GitHubReleaseError("limited"),
+                ):
+            with self.assertRaises(search_mod.SearchError) as ctx:
+                search_mod.search_github("acme/tool", opts=opts)
+        self.assertIn("limited", str(ctx.exception))
+
+        with mock.patch.object(search_mod, "search_github", return_value=[result]) as github_mock, \
+                mock.patch.object(search_mod, "search_bilibili") as bili_mock:
+            outcome = search_mod.search_all(
+                "acme/tool",
+                sources="github",
+                kind="all",
+                opts=opts,
+                token="tok",
+            )
+        self.assertEqual(outcome["sources"], ["github"])
+        self.assertEqual(outcome["results"][0]["source"], "github")
+        self.assertEqual(outcome["label"]["github"], "GitHub Releases")
+        github_mock.assert_called_once()
+        self.assertEqual(github_mock.call_args.kwargs["token"], "tok")
+        bili_mock.assert_not_called()
+
+        with mock.patch.object(search_mod, "search_github", return_value=[result]) as github_mock:
+            outcome = search_mod.search_all(
+                "acme/tool", sources="all", kind="software", opts=opts
+            )
+        self.assertEqual(outcome["sources"], ["github"])
+        self.assertEqual(len(outcome["results"]), 1)
+        github_mock.assert_called_once()
+
+        with mock.patch.object(search_mod, "search_github") as github_mock, \
+                mock.patch.object(search_mod, "search_bilibili", return_value=[]), \
+                mock.patch.object(search_mod, "search_douyin", return_value=[]), \
+                mock.patch.object(search_mod, "search_iqiyi", return_value=[]), \
+                mock.patch.object(search_mod, "search_netease", return_value=[]), \
+                mock.patch.object(search_mod, "search_qq", return_value=[]), \
+                mock.patch.object(search_mod, "search_kugou", return_value=[]):
+            outcome = search_mod.search_all(
+                "猫", sources="all", kind="all", opts=opts
+            )
+        github_mock.assert_not_called()
+        self.assertEqual(
+            outcome["sources"],
+            ["bilibili", "douyin", "iqiyi", "netease", "qq", "kugou"],
+        )
+        with mock.patch.object(search_mod, "search_github", return_value=[]) as github_mock:
+            outcome_music = search_mod.search_all(
+                "歌", sources="github", kind="music", opts=opts
+            )
+        github_mock.assert_called_once()
+        self.assertEqual(github_mock.call_args.kwargs["kind"], "music")
+        self.assertEqual(outcome_music["sources"], ["github"])
+        self.assertEqual(outcome_music["results"], [])
+
+    def test_cli_search_github_options_and_token(self):
+        parser = cli_mod.build_parser()
+        args = parser.parse_args([
+            "search", "acme/tool", "--source", "github", "--kind", "software",
+            "--token", "tok", "--json",
+        ])
+        self.assertEqual(args.source, "github")
+        self.assertEqual(args.kind, "software")
+        self.assertEqual(args.token, "tok")
+        outcome = {
+            "keyword": "acme/tool",
+            "results": [
+                {
+                    "source": "github",
+                    "kind": "software",
+                    "title": "acme/tool v1.2.3",
+                    "url": "https://github.com/acme/tool/releases/tag/v1.2.3",
+                }
+            ],
+            "errors": [],
+            "label": search_mod._SOURCE_LABELS,
+        }
+        out = io.StringIO()
+        with mock.patch.object(search_mod, "search_all", return_value=outcome) as all_mock, \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            with mock.patch("sys.stdout", out):
+                rc = cli_mod.cmd_search(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(all_mock.call_args.kwargs["token"], "tok")
+        self.assertEqual(all_mock.call_args.kwargs["sources"], "github")
+        self.assertEqual(all_mock.call_args.kwargs["kind"], "software")
+        logs = []
+        args_plain = parser.parse_args([
+            "search", "acme/tool", "--source", "github", "--kind", "software"
+        ])
+        with mock.patch.object(search_mod, "search_all", return_value=outcome), \
+                mock.patch.object(core_mod, "log", logs.append):
+            self.assertEqual(cli_mod.cmd_search(args_plain), 0)
+        self.assertTrue(any("[GitHub Releases·软件]" in line for line in logs), logs)
+        self.assertTrue(any("acme/tool v1.2.3" in line for line in logs), logs)
+
 
 class TestGuiMetadata(unittest.TestCase):
     @classmethod
@@ -9334,6 +9661,75 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertIn("netease", argv)
                     self.assertIn("--kind", argv)
                     self.assertIn("music", argv)
+                finally:
+                    win.close()
+                    app.processEvents()
+
+    def test_search_page_github_versions_selection_and_preview(self):
+        gui = self.gui
+        app = self.app
+        result = {
+            "source": "github",
+            "kind": "software",
+            "title": "acme/tool v1.2.3",
+            "author": "Tool 1.2.3",
+            "url": "https://github.com/acme/tool/releases/tag/v1.2.3",
+            "page_url": "https://github.com/acme/tool/releases/tag/v1.2.3",
+            "cover": "https://github.com/acme.png?size=128",
+            "description": "发布：2026-12-24；当前系统推荐：Tool-Setup.exe (10 B)；资产 2 个",
+            "tag": "v1.2.3",
+            "owner": "acme",
+            "repo": "tool",
+            "assets": [{"name": "Tool-Setup.exe"}],
+            "asset_name": "Tool-Setup.exe",
+        }
+        pre = dict(
+            result,
+            title="acme/tool v2.0.0-beta (预发布)",
+            url="https://github.com/acme/tool/releases/tag/v2.0.0-beta",
+            tag="v2.0.0-beta",
+            prerelease=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    win.nav.setCurrentRow(1)
+                    app.processEvents()
+                    self.assertEqual(win.search_source_combo.findData("github"), 7)
+                    self.assertEqual(win.search_kind_combo.findData("software"), 4)
+                    self.assertEqual(gui._search_source_name("github"), "GitHub Releases")
+                    self.assertEqual(gui._search_kind_name("software"), "软件")
+                    self.assertEqual(gui.SEARCH_REFERERS["github"], "https://github.com/")
+                    with mock.patch.object(win, "_load_preview_image") as load:
+                        win._populate_search_results([result, pre])
+                    app.processEvents()
+                    load.assert_called_once_with(result["cover"], "github")
+                    self.assertEqual(win.search_result_list.count(), 2)
+                    row = win.search_result_list.item(0)
+                    self.assertIn("[GitHub Releases/软件]", row.text())
+                    self.assertIn("acme/tool v1.2.3", row.text())
+                    self.assertIn("v1.2.3", row.text())
+                    self.assertIn("v2.0.0-beta", win.search_result_list.item(1).text())
+                    self.assertIn("GitHub Releases · 软件", win.search_preview_meta.text())
+                    self.assertIn("当前系统推荐", win.search_preview_meta.text())
+                    self.assertEqual(win._search_preview_url(result), result["cover"])
+                    self.assertEqual(
+                        win._search_download_entries(row), [result["url"]]
+                    )
+                    self.assertEqual(
+                        win._collect_search_download_entries([row, win.search_result_list.item(1)]),
+                        [result["url"], pre["url"]],
+                    )
+                    argv = win.build_search_cli_args("acme/tool", "github", "software")
+                    self.assertIn("--source", argv)
+                    self.assertIn("github", argv)
+                    self.assertIn("software", argv)
+                    self.assertIn("acme/tool", argv)
                 finally:
                     win.close()
                     app.processEvents()

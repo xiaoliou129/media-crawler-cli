@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 from . import bilibili as bili_mod
+from . import github as github_mod
 from .cookies import _parse_cookie_string, load_cookie_dict
 from .core import DownloadOptions
 from .headers import DEFAULT_UA
@@ -24,6 +25,7 @@ __all__ = [
     "search_netease",
     "search_qq",
     "search_kugou",
+    "search_github",
     "search_all",
 ]
 
@@ -57,6 +59,11 @@ _SOURCE_ALIASES = {
     "酷狗": "kugou",
     "酷狗音乐": "kugou",
     "kg": "kugou",
+    "github": "github",
+    "gh": "github",
+    "github releases": "github",
+    "github release": "github",
+    "githubreleases": "github",
 }
 _SOURCE_LABELS = {
     "bilibili": "B站",
@@ -65,6 +72,7 @@ _SOURCE_LABELS = {
     "netease": "网易云音乐",
     "qq": "QQ音乐",
     "kugou": "酷狗音乐",
+    "github": "GitHub Releases",
 }
 
 
@@ -175,6 +183,14 @@ def _source_list(sources) -> list[str]:
         if source not in selected:
             selected.append(source)
     return selected
+
+
+def _all_requested(sources) -> bool:
+    if isinstance(sources, str):
+        raw = re.split(r"[,，\s]+", sources.strip())
+    else:
+        raw = list(sources or [])
+    return any(_normalize_source(token) == "all" for token in raw)
 
 
 def search_bilibili(
@@ -1116,6 +1132,41 @@ def search_kugou(
     return _dedupe(results)[:limit]
 
 
+def search_github(
+    keyword: str,
+    page: int = 1,
+    limit: int = 20,
+    *,
+    kind: str = "all",
+    opts: DownloadOptions | None = None,
+    session=None,
+    token: str | None = None,
+) -> list[dict]:
+    if (kind or "all").lower() not in ("all", "software"):
+        return []
+    opts = opts or DownloadOptions()
+    own_session = session is None
+    if own_session:
+        session = opts.session()
+    try:
+        results = github_mod.search_release_results(
+            keyword,
+            page=page,
+            limit=limit,
+            token=github_mod.resolve_token(token),
+            session=session,
+            timeout=opts.timeout,
+        )
+    except github_mod.GitHubReleaseError as exc:
+        raise SearchError(str(exc)) from exc
+    finally:
+        if own_session:
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
+    return results
+
+
 def search_all(
     keyword: str,
     sources="all",
@@ -1124,6 +1175,7 @@ def search_all(
     limit: int = 20,
     *,
     opts: DownloadOptions | None = None,
+    token: str | None = None,
 ) -> dict:
     keyword = str(keyword or "").strip()
     if not keyword:
@@ -1133,8 +1185,15 @@ def search_all(
     if not selected:
         raise SearchError("不支持的搜索来源")
     kind = (kind or "all").lower()
-    if kind not in ("all", "video", "image", "music"):
+    if kind not in ("all", "video", "image", "music", "software"):
         raise SearchError("不支持的搜索类型")
+    if kind == "software":
+        if _all_requested(sources) or "github" in selected:
+            selected = ["github"]
+        else:
+            selected = [source for source in selected if source == "github"]
+    elif _all_requested(sources):
+        selected = [source for source in selected if source != "github"]
     handlers = {
         "bilibili": search_bilibili,
         "douyin": search_douyin,
@@ -1147,9 +1206,19 @@ def search_all(
     errors = []
     for source in selected:
         try:
-            found = handlers[source](
-                keyword, page=page, limit=limit, kind=kind, opts=opts
-            )
+            if source == "github":
+                found = search_github(
+                    keyword,
+                    page=page,
+                    limit=limit,
+                    kind=kind,
+                    opts=opts,
+                    token=token,
+                )
+            else:
+                found = handlers[source](
+                    keyword, page=page, limit=limit, kind=kind, opts=opts
+                )
             results.extend(found)
         except Exception as exc:
             errors.append(
