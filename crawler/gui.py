@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import threading
@@ -749,6 +750,45 @@ class PreviewLabel(QLabel):
         )
 
 
+_PREVIEW_SSL_CONTEXT = None
+_PREVIEW_SSL_CONTEXT_READY = False
+
+
+def _preview_ssl_context():
+    global _PREVIEW_SSL_CONTEXT, _PREVIEW_SSL_CONTEXT_READY
+    if not _PREVIEW_SSL_CONTEXT_READY:
+        _PREVIEW_SSL_CONTEXT_READY = True
+        try:
+            context = ssl.create_default_context()
+        except Exception:
+            context = None
+        if context is not None:
+            try:
+                import certifi
+
+                context.load_verify_locations(cafile=certifi.where())
+            except Exception:
+                pass
+        _PREVIEW_SSL_CONTEXT = context
+    return _PREVIEW_SSL_CONTEXT
+
+
+class _PreviewCAAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, *args, ssl_context=None, **kwargs):
+        self._ssl_context = ssl_context
+        super().__init__(*args, **kwargs)
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(
+            request, verify, cert
+        )
+        if self._ssl_context is not None and verify is True:
+            pool_kwargs["ssl_context"] = self._ssl_context
+            pool_kwargs.pop("ca_certs", None)
+            pool_kwargs.pop("ca_cert_dir", None)
+        return host_params, pool_kwargs
+
+
 class ImageLoader(QThread):
     imageLoaded = pyqtSignal(str, bytes)
     imageFailed = pyqtSignal(str, str)
@@ -761,11 +801,26 @@ class ImageLoader(QThread):
         self.timeout = timeout
 
     def run(self):
+        session = None
         try:
             kwargs = {"headers": self.headers, "timeout": self.timeout}
             if self.proxy:
                 kwargs["proxies"] = {"http": self.proxy, "https": self.proxy}
-            response = requests.get(self.url, **kwargs)
+            context = _preview_ssl_context()
+            if context is not None and hasattr(
+                requests.adapters.HTTPAdapter,
+                "build_connection_pool_key_attributes",
+            ):
+                session = requests.Session()
+                adapter = _PreviewCAAdapter(
+                    ssl_context=context,
+                    max_retries=requests.adapters.Retry(total=0),
+                )
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
+                response = session.get(self.url, **kwargs)
+            else:
+                response = requests.get(self.url, **kwargs)
             status = int(getattr(response, "status_code", 200) or 200)
             if status >= 400:
                 raise RuntimeError(f"HTTP {status}")
@@ -775,6 +830,9 @@ class ImageLoader(QThread):
             self.imageLoaded.emit(self.url, bytes(data))
         except Exception as exc:
             self.imageFailed.emit(self.url, str(exc))
+        finally:
+            if session is not None:
+                session.close()
 
 
 class UrlInput(QPlainTextEdit):

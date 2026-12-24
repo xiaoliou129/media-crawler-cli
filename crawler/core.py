@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import time
@@ -149,6 +150,45 @@ def parse_headers(header_list: list[str]) -> dict[str, str]:
     return result
 
 
+_SYSTEM_SSL_CONTEXT = None
+_SYSTEM_SSL_CONTEXT_READY = False
+
+
+def _system_ssl_context():
+    global _SYSTEM_SSL_CONTEXT, _SYSTEM_SSL_CONTEXT_READY
+    if not _SYSTEM_SSL_CONTEXT_READY:
+        _SYSTEM_SSL_CONTEXT_READY = True
+        try:
+            context = ssl.create_default_context()
+        except Exception:
+            context = None
+        if context is not None:
+            try:
+                import certifi
+
+                context.load_verify_locations(cafile=certifi.where())
+            except Exception:
+                pass
+        _SYSTEM_SSL_CONTEXT = context
+    return _SYSTEM_SSL_CONTEXT
+
+
+class _SystemCAAdapter(HTTPAdapter):
+    def __init__(self, *args, ssl_context=None, **kwargs):
+        self._ssl_context = ssl_context
+        super().__init__(*args, **kwargs)
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(
+            request, verify, cert
+        )
+        if self._ssl_context is not None and verify is True:
+            pool_kwargs["ssl_context"] = self._ssl_context
+            pool_kwargs.pop("ca_certs", None)
+            pool_kwargs.pop("ca_cert_dir", None)
+        return host_params, pool_kwargs
+
+
 def make_session(
     headers: dict[str, str] | None = None,
     cookie: str | None = None,
@@ -179,7 +219,13 @@ def make_session(
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=None,
     )
-    adapter = HTTPAdapter(max_retries=retry)
+    ssl_context = _system_ssl_context()
+    if ssl_context is not None and hasattr(
+        HTTPAdapter, "build_connection_pool_key_attributes"
+    ):
+        adapter = _SystemCAAdapter(ssl_context=ssl_context, max_retries=retry)
+    else:
+        adapter = HTTPAdapter(max_retries=retry)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     return session

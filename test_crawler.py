@@ -6485,6 +6485,22 @@ class TestHeaders(unittest.TestCase):
         self.assertEqual(session.headers["Referer"], "https://x/")
         self.assertIn("sec-ch-ua", session.headers)
 
+    def test_make_session_uses_system_ca_context(self):
+        session = core_mod.make_session()
+        adapter = session.get_adapter("https://api.github.com/")
+        self.assertIsInstance(adapter, core_mod._SystemCAAdapter)
+        request = core_mod.requests.Request("GET", "https://api.github.com/")
+        prepared = session.prepare_request(request)
+        _, pool_kwargs = adapter.build_connection_pool_key_attributes(prepared, True)
+        self.assertIs(pool_kwargs["ssl_context"], core_mod._system_ssl_context())
+        self.assertNotIn("ca_certs", pool_kwargs)
+        self.assertNotIn("ca_cert_dir", pool_kwargs)
+        _, disabled = adapter.build_connection_pool_key_attributes(prepared, False)
+        self.assertNotIn("ssl_context", disabled)
+        _, custom = adapter.build_connection_pool_key_attributes(prepared, "ca.pem")
+        self.assertNotIn("ssl_context", custom)
+        self.assertEqual(custom["ca_certs"], "ca.pem")
+
     def test_stealth_identity_in_sync(self):
         from stealth import fingerprint, profiles
 
@@ -9733,6 +9749,47 @@ class TestGuiMetadata(unittest.TestCase):
                 finally:
                     win.close()
                     app.processEvents()
+
+    def test_preview_image_loader_uses_system_ca_and_closes_session(self):
+        gui = self.gui
+
+        class Response:
+            status_code = 200
+            content = b"img"
+
+        class FakeSession:
+            def __init__(self):
+                self.mounted = []
+                self.calls = []
+                self.closed = False
+
+            def mount(self, prefix, adapter):
+                self.mounted.append((prefix, adapter))
+
+            def get(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return Response()
+
+            def close(self):
+                self.closed = True
+
+        fake = FakeSession()
+        loaded = []
+        loader = gui.ImageLoader(
+            "https://github.com/acme.png",
+            headers={"X-Test": "1"},
+            proxy="http://127.0.0.1:1",
+            timeout=5,
+        )
+        loader.imageLoaded.connect(lambda url, data: loaded.append((url, data)))
+        with mock.patch.object(gui.requests, "Session", return_value=fake):
+            loader.run()
+        self.assertEqual(loaded, [("https://github.com/acme.png", b"img")])
+        self.assertEqual([item[0] for item in fake.mounted], ["http://", "https://"])
+        self.assertIsInstance(fake.mounted[1][1], gui._PreviewCAAdapter)
+        self.assertIsNotNone(gui._preview_ssl_context())
+        self.assertEqual(fake.calls[0][1]["proxies"]["https"], "http://127.0.0.1:1")
+        self.assertTrue(fake.closed)
 
     def test_crawl_worker_runs_in_thread_and_stops(self):
         gui = self.gui
