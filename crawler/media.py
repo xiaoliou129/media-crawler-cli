@@ -857,9 +857,32 @@ def cmd_music(args: argparse.Namespace) -> None:
     )
 
 
+def _same_media_path(first, second) -> bool:
+    try:
+        return os.path.normcase(os.path.abspath(str(first))) == os.path.normcase(
+            os.path.abspath(str(second))
+        )
+    except OSError:
+        return str(first) == str(second)
+
+
+def _remove_failed_output(output: Path, sources) -> None:
+    try:
+        for src in sources:
+            if _same_media_path(output, src):
+                return
+        if output.exists():
+            output.unlink()
+    except OSError:
+        pass
+
+
 def video_merge(args: argparse.Namespace) -> None:
     ffmpeg = require_bin("ffmpeg")
     output = Path(args.output).expanduser()
+    if any(_same_media_path(src, output) for src in args.files):
+        log(f"[错误] 输出文件不能覆盖输入视频: {output}")
+        return
     output.parent.mkdir(parents=True, exist_ok=True)
     preset = getattr(args, "preset", "veryfast") or "veryfast"
     if videoproc_mod.available():
@@ -890,7 +913,8 @@ def video_merge(args: argparse.Namespace) -> None:
                 ts = tmp_dir / f"seg_{i}.ts"
                 log(f"[转码] {src} -> ts")
                 cmd = [
-                    ffmpeg, "-y", "-i", src,
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+                    "-i", src,
                     "-c:v", "libx264", "-preset", preset, "-crf", str(args.crf),
                     "-c:a", "aac", "-b:a", "128k",
                     "-f", "mpegts", str(ts),
@@ -905,13 +929,21 @@ def video_merge(args: argparse.Namespace) -> None:
             "".join(f"file '{str(Path(p).resolve()).replace(chr(92), '/')}'\n" for p in inputs),
             encoding="utf-8",
         )
-        cmd = [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy"]
+        cmd = [
+            ffmpeg, "-y", "-f", "concat", "-safe", "0",
+            "-hide_banner", "-loglevel", "error", "-nostats",
+            "-i", str(list_file), "-c", "copy",
+        ]
         if output.suffix.lower() in (".mp4", ".mov", ".m4a"):
             cmd += ["-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"]
         cmd += [str(output)]
         log(f"[合并] {len(inputs)} 个文件 -> {output}")
         result = run_command(cmd)
-        log("[完成] 合并成功。" if result.returncode == 0 else "[错误] 合并失败。")
+        if result.returncode == 0:
+            log("[完成] 合并成功。")
+        else:
+            _remove_failed_output(output, args.files)
+            log("[错误] 合并失败。")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -919,6 +951,9 @@ def video_merge(args: argparse.Namespace) -> None:
 def video_convert(args: argparse.Namespace) -> None:
     ffmpeg = require_bin("ffmpeg")
     output = Path(args.output).expanduser()
+    if _same_media_path(args.input, output):
+        log(f"[错误] 输出文件不能覆盖输入视频: {output}")
+        return
     output.parent.mkdir(parents=True, exist_ok=True)
     preset = getattr(args, "preset", "veryfast") or "veryfast"
     audio_bitrate = getattr(args, "audio_bitrate", "128k") or "128k"
@@ -945,7 +980,10 @@ def video_convert(args: argparse.Namespace) -> None:
             return
         if result is not None:
             log("[回退] C++ 转码失败，改用 ffmpeg 重试。")
-    cmd = [ffmpeg, "-y", "-i", args.input, "-c:v", args.codec]
+    cmd = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+        "-i", args.input, "-c:v", args.codec,
+    ]
     if str(args.codec).lower() != "copy":
         cmd += ["-crf", str(args.crf), "-preset", preset]
     if args.width and args.height:
@@ -960,7 +998,11 @@ def video_convert(args: argparse.Namespace) -> None:
     cmd += [str(output)]
     log(f"[转码] {args.input} -> {output}")
     result = run_command(cmd)
-    log("[完成] 转码成功。" if result.returncode == 0 else "[错误] 转码失败。")
+    if result.returncode == 0:
+        log("[完成] 转码成功。")
+    else:
+        _remove_failed_output(output, [args.input])
+        log("[错误] 转码失败。")
 
 
 def video_audio(args: argparse.Namespace) -> None:

@@ -7037,7 +7037,45 @@ class TestVideoProcessing(unittest.TestCase):
             self.assertIn("medium", cmd)
             self.assertIn("scale=320:-2", cmd)
             self.assertIn("192k", cmd)
+            self.assertIn("-loglevel", cmd)
+            self.assertIn("-nostats", cmd)
             self.assertIn("[完成] 转码成功。", logs)
+
+    def test_media_video_rejects_output_over_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "same.mp4"
+            convert_args = argparse.Namespace(
+                input=str(path),
+                output=str(path),
+                codec="libx264",
+                crf=23,
+                preset="veryfast",
+                width=0,
+                height=0,
+                fps=0,
+                no_audio=False,
+                audio_bitrate="128k",
+            )
+            merge_args = argparse.Namespace(
+                files=[str(path)],
+                output=str(path),
+                reencode=False,
+                crf=23,
+                preset="veryfast",
+            )
+            logs = []
+            with mock.patch.object(media_mod, "require_bin", return_value="ffmpeg.exe"), \
+                    mock.patch.object(media_mod.videoproc_mod, "available", return_value=True), \
+                    mock.patch.object(media_mod.videoproc_mod, "run_convert") as convert_mock, \
+                    mock.patch.object(media_mod.videoproc_mod, "run_merge") as merge_mock, \
+                    mock.patch.object(media_mod, "run_command") as run_mock, \
+                    mock.patch.object(media_mod, "log", logs.append):
+                media_mod.video_convert(convert_args)
+                media_mod.video_merge(merge_args)
+            convert_mock.assert_not_called()
+            merge_mock.assert_not_called()
+            run_mock.assert_not_called()
+            self.assertTrue(any("不能覆盖输入视频" in line for line in logs))
 
     def test_cli_video_convert_transcode_and_merge_options(self):
         parser = cli_mod.build_parser()
@@ -7112,6 +7150,10 @@ class TestVideoProcessing(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0)
             self.assertTrue(merged.is_file() and merged.stat().st_size > 0)
+            original_size = first.stat().st_size
+            conflict = videoproc_mod.run_convert(first, first, ffmpeg=ffmpeg)
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertEqual(first.stat().st_size, original_size)
 
 
 class TestWasm(unittest.TestCase):
@@ -10244,6 +10286,145 @@ class TestGuiMetadata(unittest.TestCase):
                             str(Path(tmp) / "a_processed_processed.mp4"),
                         ],
                     )
+                finally:
+                    win.close()
+                    app.processEvents()
+
+    def test_video_output_naming_log_filter_and_cleanup(self):
+        gui = self.gui
+        app = self.app
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = str(root / "a.mp4")
+            second = str(root / "b.mp4")
+            named = gui.build_video_cli_args(
+                "convert", [first], str(root / "out.mp4"), name="我的视频"
+            )
+            self.assertEqual(named[4], str(root / "我的视频.mp4"))
+            named_ext = gui.build_video_cli_args(
+                "convert", [first], str(root / "out.mp4"), name="片段.webm"
+            )
+            self.assertEqual(named_ext[4], str(root / "片段.webm"))
+            index_plan = gui.build_video_cli_plan(
+                "convert",
+                [first, second],
+                str(root / "out.mp4"),
+                name="成片_{index}",
+            )
+            self.assertEqual(
+                [task[4] for task in index_plan],
+                [str(root / "成片_1.mp4"), str(root / "成片_2.mp4")],
+            )
+            plain_plan = gui.build_video_cli_plan(
+                "convert", [first, second], str(root / "out.mp4"), name="合集"
+            )
+            self.assertEqual(
+                [task[4] for task in plain_plan],
+                [str(root / "合集_1.mp4"), str(root / "合集_2.mp4")],
+            )
+            template_plan = gui.build_video_cli_plan(
+                "convert", [first, second], str(root / "out.mp4"), name="{name}_新"
+            )
+            self.assertEqual(
+                [task[4] for task in template_plan],
+                [str(root / "a_新.mp4"), str(root / "b_新.mp4")],
+            )
+            merge_plan = gui.build_video_cli_plan(
+                "merge", [first, second], str(root / "out.mp4"), name="合并结果"
+            )
+            merge_args = merge_plan[0]
+            self.assertEqual(
+                merge_args[merge_args.index("-o") + 1], str(root / "合并结果.mp4")
+            )
+            with self.assertRaises(ValueError):
+                gui.build_video_cli_args(
+                    "convert", [first], str(root / "out.mp4"), name="a/b"
+                )
+            with self.assertRaises(ValueError):
+                gui.build_video_cli_args("convert", [first], first)
+            with self.assertRaises(ValueError):
+                gui.build_video_cli_args("merge", [first, second], second)
+            noise = (
+                "ffmpeg version 6.0\n"
+                "  libavcodec 60\n"
+                "frame=  10 fps=5 q=20 size=100kB time=00:00:01.00 "
+                "bitrate=10kbits/s speed=1x\r"
+                "frame=  20 fps=10 q=20 size=200kB time=00:00:02.00 "
+                "bitrate=10kbits/s speed=1x\r"
+                "[转码] a -> b\n"
+                "[完成] 转码成功。\n"
+            )
+            cleaned = gui.filter_video_log(noise)
+            self.assertIn("[转码]", cleaned)
+            self.assertIn("[完成]", cleaned)
+            self.assertNotIn("frame=", cleaned)
+            self.assertNotIn("ffmpeg version", cleaned)
+            state = root / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win._video_add_path(first)
+                    win.video_name_edit.setText("自定义")
+                    self.assertEqual(win.video_cli_args()[4], str(root / "自定义.mp4"))
+                    win.video_name_edit.setText("")
+                    workers = []
+
+                    def make_worker(argv, cwd=None):
+                        worker = mock.Mock()
+                        worker.isRunning.return_value = False
+                        worker.argv = argv
+                        workers.append(worker)
+                        return worker
+
+                    with mock.patch.object(
+                        gui, "CrawlWorker", side_effect=make_worker
+                    ), mock.patch.object(
+                        gui,
+                        "worker_command",
+                        side_effect=lambda token, cli: [token, *cli],
+                    ):
+                        win._start_video_process()
+                        output = Path(win.video_cli_args()[4])
+                        output.write_bytes(b"partial")
+                        win._on_video_output(
+                            "frame= 1 fps=1 size=1kB time=00:00:00.10 "
+                            "bitrate=1kbits/s speed=1x\r[转码] a -> b\n"
+                        )
+                        win._stop_video_process()
+                        win._on_video_finished(1, True)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(win.video_status_label.text(), "视频处理已停止")
+                    log_text = win.video_log_view.toPlainText()
+                    self.assertIn("[转码]", log_text)
+                    self.assertNotIn("frame=", log_text)
+                    self.assertIn("已删除未完成的输出", log_text)
+                    with mock.patch.object(
+                        gui, "CrawlWorker", side_effect=make_worker
+                    ), mock.patch.object(
+                        gui,
+                        "worker_command",
+                        side_effect=lambda token, cli: [token, *cli],
+                    ):
+                        win._start_video_process()
+                        output.write_bytes(b"partial")
+                        win._on_video_finished(1, False)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(
+                        win.video_status_label.text(), "视频处理失败 (退出码 1)"
+                    )
+                    with mock.patch.object(
+                        gui, "CrawlWorker", side_effect=make_worker
+                    ), mock.patch.object(
+                        gui,
+                        "worker_command",
+                        side_effect=lambda token, cli: [token, *cli],
+                    ):
+                        win._start_video_process()
+                        output.write_bytes(b"done")
+                        win._on_video_finished(0, False)
+                    self.assertTrue(output.exists())
+                    self.assertEqual(win.video_status_label.text(), "视频处理完成")
                 finally:
                     win.close()
                     app.processEvents()

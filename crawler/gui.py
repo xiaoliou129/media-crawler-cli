@@ -217,6 +217,28 @@ def extract_progress(text: str):
     return max(0, min(100, max(values)))
 
 
+def _is_ffmpeg_noise_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if re.match(r"^(?:frame|size)\s*=", stripped) and re.search(
+        r"\b(?:fps|time|bitrate|speed)=", stripped
+    ):
+        return True
+    if re.search(r"\bframe=\s*\d+", stripped) and re.search(
+        r"\b(?:fps|time|speed)=", stripped
+    ):
+        return True
+    if re.match(
+        r"^(?:ffmpeg version|built with|configuration:|lib(?:av|sw|postproc)|"
+        r"Input #\d+|Output #\d+|Duration:|Stream #\d+|Metadata:|"
+        r"encoder\s*:|Press \[q\] to stop)",
+        stripped,
+    ):
+        return True
+    return False
+
+
 def filter_worker_log(text: str) -> str:
     raw = str(text or "")
     if not raw:
@@ -226,11 +248,33 @@ def filter_worker_log(text: str) -> str:
     for line in normalized.split("\n"):
         if not line.strip():
             continue
+        if _is_ffmpeg_noise_line(line):
+            continue
         if re.fullmatch(r"\s*\[进度\]\s*\d{1,3}\s*%\s*", line):
             continue
         if re.search(r"\d{1,3}%\|", line):
             continue
         if re.match(r"\s*\[download\]\s+\d+(?:\.\d+)?%", line):
+            continue
+        kept.append(line.rstrip())
+    if not kept:
+        return ""
+    cleaned = "\n".join(kept)
+    if normalized.endswith("\n"):
+        cleaned += "\n"
+    return cleaned
+
+
+def filter_video_log(text: str) -> str:
+    raw = str(text or "")
+    if not raw:
+        return ""
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    kept = []
+    for line in normalized.split("\n"):
+        if not line.strip():
+            continue
+        if _is_ffmpeg_noise_line(line):
             continue
         kept.append(line.rstrip())
     if not kept:
@@ -443,6 +487,115 @@ def format_cmd_for_log(args) -> str:
     return " ".join(quote(str(arg)) for arg in args)
 
 
+_VIDEO_EXTENSIONS = {
+    ".mp4",
+    ".mkv",
+    ".mov",
+    ".avi",
+    ".webm",
+    ".flv",
+    ".ts",
+    ".m4v",
+    ".wmv",
+    ".m4a",
+    ".mp3",
+    ".wav",
+    ".flac",
+    ".ogg",
+    ".aac",
+}
+
+
+def _video_path_key(path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _video_task_output(cli_args):
+    args = [str(item) for item in cli_args or []]
+    for flag in ("-o", "--output"):
+        if flag in args:
+            index = args.index(flag)
+            if index + 1 < len(args):
+                return args[index + 1]
+    return ""
+
+
+def _video_task_inputs(cli_args):
+    args = [str(item) for item in cli_args or []]
+    if len(args) >= 2 and args[0] == "video" and args[1] == "merge":
+        inputs = []
+        for item in args[2:]:
+            if item in ("-o", "--output"):
+                break
+            inputs.append(item)
+        return inputs
+    if len(args) >= 3 and args[0] == "video" and args[1] in ("convert", "transcode"):
+        return [args[2]]
+    return []
+
+
+def _video_ensure_not_source(output_path, files):
+    target_key = _video_path_key(output_path)
+    for item in files:
+        if target_key == _video_path_key(item):
+            raise ValueError("输出文件不能与输入视频相同，请修改输出名称或路径")
+
+
+def _video_output_location(output):
+    raw = str(output or "").strip()
+    target = Path(raw)
+    try:
+        is_dir = target.is_dir()
+    except OSError:
+        is_dir = False
+    if not is_dir and target.suffix and not raw.endswith(("/", "\\")):
+        return target.parent, target.suffix
+    return target, ".mp4"
+
+
+def _video_name_parts(name, default_suffix):
+    raw = str(name or "").strip()
+    suffix = default_suffix or ".mp4"
+    if not suffix.startswith("."):
+        suffix = "." + suffix
+    if not raw:
+        return "", suffix
+    if "/" in raw or "\\" in raw:
+        raise ValueError("输出名称不能包含路径分隔符")
+    stem = raw
+    candidate = Path(raw)
+    if candidate.suffix and candidate.suffix.lower() in _VIDEO_EXTENSIONS:
+        suffix = candidate.suffix
+        stem = raw[: -len(candidate.suffix)]
+    if not stem.strip():
+        raise ValueError("输出名称无效")
+    if any(ch in stem for ch in '<>:"|?*'):
+        raise ValueError("输出名称包含非法字符")
+    return stem, suffix
+
+
+def _video_render_name(stem_template, source_stem, index):
+    rendered = (
+        stem_template.replace("{name}", source_stem)
+        .replace("{index}", str(index))
+        .strip()
+    )
+    if not rendered:
+        raise ValueError("输出名称无效")
+    if any(ch in rendered for ch in '<>:"|?*'):
+        raise ValueError("输出名称包含非法字符")
+    return rendered
+
+
+def _video_named_target(output, name, source, index=1):
+    if not str(name or "").strip():
+        return str(output)
+    out_dir, suffix = _video_output_location(output)
+    stem_template, suffix = _video_name_parts(name, suffix)
+    rendered = _video_render_name(stem_template, Path(source).stem, index)
+    return str(out_dir / (rendered + suffix))
+
+
 def build_video_cli_args(
     mode,
     inputs,
@@ -457,6 +610,7 @@ def build_video_cli_args(
     no_audio=False,
     reencode=False,
     audio_bitrate="128k",
+    name="",
 ):
     files = [str(item).strip() for item in inputs or [] if str(item).strip()]
     target = str(output or "").strip()
@@ -466,6 +620,9 @@ def build_video_cli_args(
         raise ValueError("请设置输出文件")
     normalized = str(mode or "convert").strip().lower()
     if normalized == "merge":
+        if str(name or "").strip():
+            target = _video_named_target(target, name, files[0], 1)
+        _video_ensure_not_source(target, files)
         args = ["video", "merge", *files, "-o", target]
         if reencode:
             args.append("--reencode")
@@ -473,6 +630,9 @@ def build_video_cli_args(
         return args
     if len(files) != 1:
         raise ValueError("转码一次只能选择一个视频")
+    if str(name or "").strip():
+        target = _video_named_target(target, name, files[0], 1)
+    _video_ensure_not_source(target, files)
     args = [
         "video",
         "convert",
@@ -499,31 +659,29 @@ def build_video_cli_args(
     return args
 
 
-def _video_batch_outputs(files, output):
-    raw = str(output or "").strip()
-    target = Path(raw)
-    try:
-        is_dir = target.is_dir()
-    except OSError:
-        is_dir = False
-    if not is_dir and target.suffix and not raw.endswith(("/", "\\")):
-        out_dir = target.parent
-        suffix = target.suffix
-    else:
-        out_dir = target
-        suffix = ".mp4"
+def _video_batch_outputs(files, output, name=""):
+    out_dir, suffix = _video_output_location(output)
+    stem_template, suffix = _video_name_parts(name, suffix)
+    has_template = "{name}" in stem_template or "{index}" in stem_template
+    plain_multi = bool(stem_template) and not has_template and len(files) > 1
     used = set()
-    source_keys = {
-        os.path.normcase(os.path.abspath(str(Path(item)))) for item in files
-    }
+    source_keys = {_video_path_key(Path(item)) for item in files}
     outputs = []
-    for item in files:
+    for index, item in enumerate(files, 1):
         source = Path(item)
-        base = source.stem + "_processed"
+        if stem_template:
+            if has_template:
+                base = _video_render_name(stem_template, source.stem, index)
+            elif plain_multi:
+                base = f"{stem_template}_{index}"
+            else:
+                base = stem_template
+        else:
+            base = source.stem + "_processed"
         candidate = out_dir / (base + suffix)
         counter = 2
         while True:
-            key = os.path.normcase(os.path.abspath(str(candidate)))
+            key = _video_path_key(candidate)
             if key not in used and key not in source_keys:
                 break
             candidate = out_dir / f"{base}_{counter}{suffix}"
@@ -547,6 +705,7 @@ def build_video_cli_plan(
     no_audio=False,
     reencode=False,
     audio_bitrate="128k",
+    name="",
 ):
     files = [str(item).strip() for item in inputs or [] if str(item).strip()]
     target = str(output or "").strip()
@@ -567,8 +726,10 @@ def build_video_cli_plan(
         audio_bitrate=audio_bitrate,
     )
     if normalized == "merge" or len(files) == 1:
-        return [build_video_cli_args(normalized, files, target, **options)]
-    outputs = _video_batch_outputs(files, target)
+        return [
+            build_video_cli_args(normalized, files, target, name=name, **options)
+        ]
+    outputs = _video_batch_outputs(files, target, name)
     return [
         build_video_cli_args("convert", [source], dest, **options)
         for source, dest in zip(files, outputs)
@@ -1051,6 +1212,7 @@ class CrawlerWindow(QMainWindow):
         self._video_success = 0
         self._video_failed = 0
         self._video_stopping = False
+        self._video_output_buffer = ""
         self._search_output_chunks = []
         self._search_results = []
         self._preview_cache = {}
@@ -1470,6 +1632,11 @@ class CrawlerWindow(QMainWindow):
             "输出文件",
             self._row_widget(self.video_output_edit, "保存到…", self._video_pick_output),
         )
+        self.video_name_edit = QLineEdit()
+        self.video_name_edit.setPlaceholderText(
+            "可选：自定义输出名称（不含扩展名）；支持 {name} 原名与 {index} 序号，批量时自动追加序号"
+        )
+        form.addRow("输出名称", self.video_name_edit)
         input_layout.addLayout(form)
         layout.addWidget(input_card)
 
@@ -1640,6 +1807,7 @@ class CrawlerWindow(QMainWindow):
             no_audio=self.video_no_audio_check.isChecked(),
             reencode=self.video_reencode_check.isChecked(),
             audio_bitrate=self.video_audio_bitrate_combo.currentData(),
+            name=self.video_name_edit.text(),
         )
 
     def video_cli_args(self):
@@ -1655,6 +1823,7 @@ class CrawlerWindow(QMainWindow):
             self.video_remove_btn,
             self.video_clear_btn,
             self.video_output_edit,
+            self.video_name_edit,
             self.video_codec_combo,
             self.video_preset_combo,
             self.video_crf_spin,
@@ -1682,6 +1851,7 @@ class CrawlerWindow(QMainWindow):
         self._video_success = 0
         self._video_failed = 0
         self._video_stopping = False
+        self._video_output_buffer = ""
         self.video_status_label.setText("视频处理中…")
         self._set_video_busy(True)
         if len(self._video_tasks) > 1:
@@ -1692,6 +1862,7 @@ class CrawlerWindow(QMainWindow):
         if self._video_task_index >= len(self._video_tasks):
             self._finish_video_batch()
             return
+        self._video_output_buffer = ""
         cli_args = self._video_tasks[self._video_task_index]
         argv = worker_command(DEFAULT_TOOL, cli_args)
         if len(self._video_tasks) > 1:
@@ -1711,6 +1882,45 @@ class CrawlerWindow(QMainWindow):
             self.video_log_view.appendPlainText("")
         self.video_log_view.appendPlainText(message)
 
+    def _video_remove_output(self, cli_args):
+        output = _video_task_output(cli_args)
+        if not output:
+            return ""
+        output_key = _video_path_key(output)
+        for item in _video_task_inputs(cli_args):
+            if output_key == _video_path_key(item):
+                return ""
+        path = Path(output)
+        try:
+            if path.exists():
+                path.unlink()
+                return output
+        except OSError:
+            return ""
+        return ""
+
+    def _emit_video_output(self, text: str, final: bool = False):
+        buffer = getattr(self, "_video_output_buffer", "") + str(text or "")
+        buffer = buffer.replace("\r\n", "\n").replace("\r", "\n")
+        if final:
+            chunk = buffer
+            self._video_output_buffer = ""
+        else:
+            index = buffer.rfind("\n")
+            if index < 0:
+                self._video_output_buffer = buffer
+                return
+            chunk = buffer[: index + 1]
+            self._video_output_buffer = buffer[index + 1 :]
+        cleaned = filter_video_log(chunk)
+        if not cleaned:
+            return
+        cursor = self.video_log_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(cleaned)
+        self.video_log_view.setTextCursor(cursor)
+        self.video_log_view.ensureCursorVisible()
+
     def _on_video_output(self, text: str):
         worker = self.video_worker
         if worker is None:
@@ -1718,15 +1928,12 @@ class CrawlerWindow(QMainWindow):
         sender = self.sender()
         if sender is not None and sender is not worker:
             return
-        cursor = self.video_log_view.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(text)
-        self.video_log_view.setTextCursor(cursor)
-        self.video_log_view.ensureCursorVisible()
+        self._emit_video_output(text)
 
     def _finish_video_batch(self):
         total = len(self._video_tasks)
         last_code = getattr(self, "_video_last_code", 0)
+        self._video_output_buffer = ""
         if total <= 1:
             if self._video_failed:
                 message = f"视频处理失败 (退出码 {last_code})"
@@ -1754,19 +1961,31 @@ class CrawlerWindow(QMainWindow):
             return
         self.video_worker = None
         self._video_last_code = code
+        self._emit_video_output("", final=True)
+        current_args = (
+            self._video_tasks[self._video_task_index]
+            if self._video_task_index < len(self._video_tasks)
+            else []
+        )
         if stopped or (self._video_stopping and code != 0):
+            removed = self._video_remove_output(current_args)
             self._video_tasks = []
             self._video_stopping = False
             message = "视频处理已停止"
             self._append_video_log(message)
+            if removed:
+                self._append_video_log(f"已删除未完成的输出: {removed}")
             self.video_status_label.setText(message)
             self._set_video_busy(False)
             return
         if code == 0:
             self._video_success += 1
         else:
+            removed = self._video_remove_output(current_args)
             self._video_failed += 1
             self._append_video_log(f"任务失败 (退出码 {code})")
+            if removed:
+                self._append_video_log(f"已删除未完成的输出: {removed}")
         self._video_task_index += 1
         if self._video_task_index < len(self._video_tasks):
             self._start_next_video_task()
@@ -3483,6 +3702,9 @@ class CrawlerWindow(QMainWindow):
         if self.video_worker is not None and self.video_worker not in seen:
             workers.append(self.video_worker)
         running = [worker for worker in workers if worker.isRunning()]
+        video_was_running = (
+            self.video_worker is not None and self.video_worker in running
+        )
         if running:
             answer = QMessageBox.question(
                 self,
@@ -3499,6 +3721,14 @@ class CrawlerWindow(QMainWindow):
                     worker.wait(2500)
                 except Exception:
                     pass
+        if video_was_running:
+            current_args = (
+                self._video_tasks[self._video_task_index]
+                if self._video_task_index < len(self._video_tasks)
+                else []
+            )
+            self._video_remove_output(current_args)
+            self.video_worker = None
         for loader in list(self._preview_workers):
             try:
                 if loader.isRunning():

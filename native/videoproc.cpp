@@ -58,6 +58,27 @@ std::string lower_ascii(std::string text) {
     return text;
 }
 
+bool same_path(const fs::path& first, const fs::path& second) {
+    std::error_code ec;
+    if (fs::exists(first, ec) && fs::exists(second, ec)) {
+        if (fs::equivalent(first, second, ec)) return true;
+    }
+    std::string left = to_utf8(fs::absolute(first, ec).lexically_normal());
+    std::string right = to_utf8(fs::absolute(second, ec).lexically_normal());
+#ifdef _WIN32
+    left = lower_ascii(left);
+    right = lower_ascii(right);
+#endif
+    return left == right;
+}
+
+void append_quiet_flags(std::vector<fs::path>& cmd) {
+    cmd.push_back(from_utf8("-hide_banner"));
+    cmd.push_back(from_utf8("-loglevel"));
+    cmd.push_back(from_utf8("error"));
+    cmd.push_back(from_utf8("-nostats"));
+}
+
 std::string env_text(const char* name) {
     const char* value = std::getenv(name);
     return value == nullptr ? std::string() : std::string(value);
@@ -339,11 +360,17 @@ int run_convert(const ConvertOptions& opt) {
         std::cout << "[错误] 输入文件不存在: " << to_utf8(opt.input) << std::endl;
         return 1;
     }
+    if (same_path(opt.input, opt.output)) {
+        std::cout << "[错误] 输出文件不能覆盖输入视频: " << to_utf8(opt.output)
+                  << std::endl;
+        return 1;
+    }
     prepare_output(opt.output);
     const fs::path ffmpeg = locate_ffmpeg(opt.ffmpeg);
     std::vector<fs::path> cmd;
     cmd.push_back(ffmpeg);
     cmd.push_back("-y");
+    append_quiet_flags(cmd);
     cmd.push_back("-i");
     cmd.push_back(opt.input);
     cmd.push_back("-c:v");
@@ -381,6 +408,10 @@ int run_convert(const ConvertOptions& opt) {
     std::cout << "[转码] " << to_utf8(opt.input) << " -> " << to_utf8(opt.output)
               << std::endl;
     const int code = run_process(cmd);
+    if (code != 0) {
+        std::error_code remove_ec;
+        fs::remove(opt.output, remove_ec);
+    }
     std::cout << (code == 0 ? "[完成] 转码成功。" : "[错误] 转码失败。") << std::endl;
     return code == 0 ? 0 : 1;
 }
@@ -415,6 +446,11 @@ int run_merge(const MergeOptions& opt) {
             std::cout << "[错误] 输入文件不存在: " << to_utf8(input) << std::endl;
             return 1;
         }
+        if (same_path(input, opt.output)) {
+            std::cout << "[错误] 输出文件不能覆盖输入视频: " << to_utf8(opt.output)
+                      << std::endl;
+            return 1;
+        }
     }
     prepare_output(opt.output);
     const fs::path ffmpeg = locate_ffmpeg(opt.ffmpeg);
@@ -440,6 +476,7 @@ int run_merge(const MergeOptions& opt) {
         std::vector<fs::path> cmd;
         cmd.push_back(ffmpeg);
         cmd.push_back("-y");
+        append_quiet_flags(cmd);
         cmd.push_back("-i");
         cmd.push_back(src);
         cmd.push_back("-c:v");
@@ -480,6 +517,7 @@ int run_merge(const MergeOptions& opt) {
     cmd.push_back(from_utf8("concat"));
     cmd.push_back("-safe");
     cmd.push_back(from_utf8("0"));
+    append_quiet_flags(cmd);
     cmd.push_back("-i");
     cmd.push_back(list_file);
     cmd.push_back("-c");
@@ -495,6 +533,10 @@ int run_merge(const MergeOptions& opt) {
     std::cout << "[合并] " << inputs.size() << " 个文件 -> " << to_utf8(opt.output)
               << std::endl;
     const int code = run_process(cmd);
+    if (code != 0) {
+        std::error_code remove_ec;
+        fs::remove(opt.output, remove_ec);
+    }
     std::cout << (code == 0 ? "[完成] 合并成功。" : "[错误] 合并失败。") << std::endl;
     return code == 0 ? 0 : 1;
 }

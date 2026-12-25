@@ -14,6 +14,8 @@
 - `convert` / `transcode`：指定编码、CRF、预设、缩放宽高、帧率、音频码率或去除音轨，输出扩展名决定目标格式；
 - `merge`：按顺序合并多个视频，支持 `--reencode`（先逐个转为临时 `.ts` 再 concat）与 `--preset`，输出 `.mp4` / `.mov` / `.m4a` 时自动处理 AAC 与 faststart。
 
+引擎会以 `-hide_banner -loglevel error -nostats` 调用 ffmpeg 避免进度刷屏，拒绝输出路径与输入视频相同，并在转码 / 合并失败时删除未完成的输出文件。
+
 `crawler/videoproc.py` 负责定位 exe 与构造命令，`crawler/media.py` 优先调用它；exe 缺失或启动失败时自动回退纯 Python 的 ffmpeg 流程。`ffmpeg.exe` 需通过 `--ffmpeg`、`FFMPEG_PATH`、PATH 或程序配置提供。
 
 ## 构建
