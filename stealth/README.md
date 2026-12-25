@@ -219,9 +219,9 @@ SSR 才会返回 `_ROUTER_DATA.videoInfoRes.item_list`。主程序入口是
 
 `stealth.js` 只做低风险的三件事（避免过度伪造反而暴露）：
 
-- 删除 `navigator.webdriver`（并让属性读取返回 `undefined`）
+- 删除 `navigator.webdriver` 原型属性（`'webdriver' in navigator` 为 `false`，读取返回 `undefined`）
 - 补齐 `window.chrome`：`runtime`（含 `connect/sendMessage/getManifest` 与 `onMessage` 等事件对象）、
-  `app`（`InstallState`/`RunningState`/`getDetails`）、`csi`、`loadTimes`；伪造函数带 `[native code]` 的 `toString`
+  `app`（`InstallState`/`RunningState`/`getDetails`）；不伪造现代 Chrome 已移除的 `csi` / `loadTimes`；伪造函数带 `[native code]` 的 `toString`
 - `navigator.languages` 缺失时补 `zh-CN,zh,en`
 
 接入方式：主程序 `CrawlerTool.py auto <抖音主页> --stealth-js` 时，

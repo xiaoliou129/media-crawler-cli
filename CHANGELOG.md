@@ -1,5 +1,11 @@
 # 更新日志
 
+## 2026-12-25
+
+### 修复
+- `stealth/stealth.js`：删除 `navigator.webdriver` 的自有 getter 伪造，仅删除原型属性，确保 `'webdriver' in navigator` 为 `false`；移除现代 Chrome 140 已不存在的 `chrome.csi` / `chrome.loadTimes` 补丁。
+- `stealth/tls_client.cpp`：移除 `Profile` 中未使用的 `accept` / `language` 字段，`Accept-Language` 等浏览器头继续只由调用方显式传入。
+
 ## 2026-12-24
 
 ### 新增

@@ -77,8 +77,6 @@ struct Profile {
     const char* tls12;
     const char* curves;
     const char* ua;
-    const char* accept;
-    const char* language;
     bool chromium;  // 只有 Chromium 系才发 sec-ch-ua*
 };
 
@@ -93,9 +91,6 @@ const Profile kChrome = {
     "X25519MLKEM768:X25519:P-256:P-384",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
-    "text/html,application/xhtml+xml,application/xml;q=0.9,"
-    "image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-    "zh-CN,zh;q=0.9,en;q=0.8",
     true,
 };
 
@@ -110,9 +105,6 @@ const Profile kFirefox = {
     "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
     "X25519:P-256:P-384:P-521",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
-    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
-    "image/webp,image/png,image/svg+xml,*/*;q=0.8",
-    "zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2",
     false,
 };
 
@@ -128,8 +120,6 @@ const Profile kSafari = {
     "X25519:P-256:P-384:P-521",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
     "(KHTML, like Gecko) Version/18.5 Safari/605.1.15",
-    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "zh-CN,zh;q=0.9",
     false,
 };
 

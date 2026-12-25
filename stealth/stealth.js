@@ -29,7 +29,6 @@
   try {
     delete Object.getPrototypeOf(navigator).webdriver;
   } catch (e) { /* ignore */ }
-  defineGetter(navigator, "webdriver", undefined);
 
   // 2. window.chrome (无头 Chromium 没有, 普通 Chrome 有)
   if (!window.chrome) {
@@ -73,7 +72,7 @@
       } catch (e) { /* ignore */ }
     }
 
-    // 2.2 chrome.app / csi / loadTimes: 桌面 Chrome 常规页面都有
+    // 2.2 chrome.app: 桌面 Chrome 常规页面都有
     if (!chrome.app) {
       try {
         chrome.app = {
@@ -93,42 +92,6 @@
             return "cannot_run";
           }, "runningState"),
         };
-      } catch (e) { /* ignore */ }
-    }
-    if (!chrome.csi) {
-      try {
-        chrome.csi = asNative(function csi() {
-          const now = Date.now();
-          return {
-            onloadT: now,
-            startE: now - performance.now(),
-            pageT: performance.now(),
-            tran: 15,
-          };
-        }, "csi");
-      } catch (e) { /* ignore */ }
-    }
-    if (!chrome.loadTimes) {
-      try {
-        chrome.loadTimes = asNative(function loadTimes() {
-          const now = Date.now() / 1000;
-          const start = now - performance.now() / 1000;
-          return {
-            requestTime: start,
-            startLoadTime: start,
-            commitLoadTime: start,
-            finishDocumentLoadTime: now,
-            finishLoadTime: now,
-            firstPaintTime: now,
-            firstPaintAfterLoadTime: 0,
-            navigationType: "Other",
-            wasFetchedViaSpdy: true,
-            wasNpnNegotiated: true,
-            npnNegotiatedProtocol: "h2",
-            wasAlternateProtocolAvailable: false,
-            connectionInfo: "h2",
-          };
-        }, "loadTimes");
       } catch (e) { /* ignore */ }
     }
   }
