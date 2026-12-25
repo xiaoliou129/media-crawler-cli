@@ -25,6 +25,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import QPixmap, QTextCursor
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -440,6 +441,62 @@ def format_cmd_for_log(args) -> str:
         return value
 
     return " ".join(quote(str(arg)) for arg in args)
+
+
+def build_video_cli_args(
+    mode,
+    inputs,
+    output,
+    *,
+    codec="libx264",
+    crf=23,
+    preset="veryfast",
+    width=0,
+    height=0,
+    fps=0,
+    no_audio=False,
+    reencode=False,
+    audio_bitrate="128k",
+):
+    files = [str(item).strip() for item in inputs or [] if str(item).strip()]
+    target = str(output or "").strip()
+    if not files:
+        raise ValueError("请先选择输入视频")
+    if not target:
+        raise ValueError("请设置输出文件")
+    normalized = str(mode or "convert").strip().lower()
+    if normalized == "merge":
+        args = ["video", "merge", *files, "-o", target]
+        if reencode:
+            args.append("--reencode")
+        args += ["--crf", str(int(crf)), "--preset", str(preset or "veryfast")]
+        return args
+    if len(files) != 1:
+        raise ValueError("转码一次只能选择一个视频")
+    args = [
+        "video",
+        "convert",
+        files[0],
+        "-o",
+        target,
+        "--codec",
+        str(codec or "libx264"),
+        "--crf",
+        str(int(crf)),
+        "--preset",
+        str(preset or "veryfast"),
+        "--audio-bitrate",
+        str(audio_bitrate or "128k"),
+    ]
+    if int(width or 0) > 0:
+        args += ["--width", str(int(width))]
+    if int(height or 0) > 0:
+        args += ["--height", str(int(height))]
+    if int(fps or 0) > 0:
+        args += ["--fps", str(int(fps))]
+    if no_audio:
+        args.append("--no-audio")
+    return args
 
 
 def worker_command(token: str, cli_args):
@@ -912,6 +969,7 @@ class CrawlerWindow(QMainWindow):
         self._hidden_log_chunks = []
         self._hidden_log_size = 0
         self.search_worker = None
+        self.video_worker = None
         self._search_output_chunks = []
         self._search_results = []
         self._preview_cache = {}
@@ -948,7 +1006,7 @@ class CrawlerWindow(QMainWindow):
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
         self.nav.setFrameShape(QFrame.Shape.NoFrame)
-        for text in ("爬取", "搜索", "设置"):
+        for text in ("爬取", "搜索", "视频", "设置"):
             self.nav.addItem(text)
         self.nav.currentRowChanged.connect(self._on_nav_changed)
         side_layout.addWidget(self.nav)
@@ -988,6 +1046,7 @@ class CrawlerWindow(QMainWindow):
         self.detail_stack = QStackedWidget()
         self.detail_stack.addWidget(self._build_crawl_page())
         self.detail_stack.addWidget(self._build_search_page())
+        self.detail_stack.addWidget(self._build_video_page())
         self.detail_stack.addWidget(self._build_settings_page())
         right.addWidget(self.detail_stack)
 
@@ -1276,6 +1335,298 @@ class CrawlerWindow(QMainWindow):
         button.clicked.connect(callback)
         row.addWidget(button)
         return holder
+
+    def _build_video_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        layout.addWidget(_make_label("视频处理", "pageTitle"))
+        layout.addWidget(
+            _make_label(
+                "使用 C++ 原生处理器转码、转换格式或合并视频：可指定任意视频文件，设置编码、分辨率、帧率与输出格式。",
+                "hint",
+            )
+        )
+        input_card, input_layout = self._card("输入与输出")
+        form = self._form()
+        self.video_mode_combo = _make_combo(
+            [
+                ("转码 / 转格式", "convert"),
+                ("合并视频", "merge"),
+            ],
+            "convert",
+        )
+        form.addRow("处理方式", self.video_mode_combo)
+        self.video_source_list = QListWidget()
+        self.video_source_list.setObjectName("videoList")
+        self.video_source_list.setMinimumHeight(112)
+        self.video_source_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        form.addRow("输入视频", self.video_source_list)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.video_add_btn = QPushButton("添加视频")
+        self.video_add_btn.clicked.connect(self._video_add_files)
+        self.video_remove_btn = QPushButton("移除选中")
+        self.video_remove_btn.clicked.connect(self._video_remove_selected)
+        self.video_clear_btn = QPushButton("清空")
+        self.video_clear_btn.clicked.connect(self._video_clear_sources)
+        buttons.addWidget(self.video_add_btn)
+        buttons.addWidget(self.video_remove_btn)
+        buttons.addWidget(self.video_clear_btn)
+        buttons.addStretch()
+        form.addRow("", self._layout_widget(buttons))
+        self.video_output_edit = QLineEdit()
+        self.video_output_edit.setPlaceholderText(
+            "输出文件路径（扩展名决定格式，如 .mp4 / .webm / .mkv）"
+        )
+        form.addRow(
+            "输出文件",
+            self._row_widget(self.video_output_edit, "保存到…", self._video_pick_output),
+        )
+        input_layout.addLayout(form)
+        layout.addWidget(input_card)
+
+        option_card, option_layout = self._card("处理参数")
+        option_form = self._form()
+        self.video_codec_combo = _make_combo(
+            [
+                ("H.264 (libx264)", "libx264"),
+                ("H.265 (libx265)", "libx265"),
+                ("VP9 (libvpx-vp9)", "libvpx-vp9"),
+                ("MPEG-4", "mpeg4"),
+                ("不重编码 (copy)", "copy"),
+            ],
+            "libx264",
+        )
+        option_form.addRow("视频编码", self.video_codec_combo)
+        self.video_preset_combo = _make_combo(
+            [
+                ("veryfast", "veryfast"),
+                ("fast", "fast"),
+                ("medium", "medium"),
+                ("slow", "slow"),
+            ],
+            "veryfast",
+        )
+        option_form.addRow("编码预设", self.video_preset_combo)
+        self.video_crf_spin = QSpinBox()
+        self.video_crf_spin.setRange(0, 51)
+        self.video_crf_spin.setValue(23)
+        option_form.addRow("质量 (CRF)", self.video_crf_spin)
+        self.video_width_spin = QSpinBox()
+        self.video_width_spin.setRange(0, 7680)
+        self.video_width_spin.setSpecialValueText("原始")
+        self.video_width_spin.setValue(0)
+        option_form.addRow("缩放宽度", self.video_width_spin)
+        self.video_height_spin = QSpinBox()
+        self.video_height_spin.setRange(0, 4320)
+        self.video_height_spin.setSpecialValueText("原始")
+        self.video_height_spin.setValue(0)
+        option_form.addRow("缩放高度", self.video_height_spin)
+        self.video_fps_spin = QSpinBox()
+        self.video_fps_spin.setRange(0, 240)
+        self.video_fps_spin.setSpecialValueText("原始")
+        self.video_fps_spin.setValue(0)
+        option_form.addRow("帧率", self.video_fps_spin)
+        self.video_audio_bitrate_combo = _make_combo(
+            [
+                ("128k", "128k"),
+                ("192k", "192k"),
+                ("256k", "256k"),
+                ("320k", "320k"),
+            ],
+            "128k",
+        )
+        option_form.addRow("音频码率", self.video_audio_bitrate_combo)
+        self.video_no_audio_check = QCheckBox("去除音轨")
+        option_form.addRow("音频", self.video_no_audio_check)
+        self.video_reencode_check = QCheckBox("合并前统一重新编码（编码不一致时勾选）")
+        option_form.addRow("合并选项", self.video_reencode_check)
+        option_layout.addLayout(option_form)
+        layout.addWidget(option_card)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+        self.video_start_btn = QPushButton("开始处理")
+        self.video_start_btn.setObjectName("primaryBtn")
+        self.video_start_btn.clicked.connect(self._start_video_process)
+        self.video_stop_btn = QPushButton("停止")
+        self.video_stop_btn.setEnabled(False)
+        self.video_stop_btn.clicked.connect(self._stop_video_process)
+        self.video_status_label = _make_label("选择视频后开始处理", "statusLabel")
+        action_row.addWidget(self.video_start_btn)
+        action_row.addWidget(self.video_stop_btn)
+        action_row.addSpacing(8)
+        action_row.addWidget(self.video_status_label)
+        action_row.addStretch()
+        layout.addLayout(action_row)
+
+        log_card, log_layout = self._card("处理日志")
+        self.video_log_view = QPlainTextEdit()
+        self.video_log_view.setReadOnly(True)
+        self.video_log_view.setMinimumHeight(150)
+        self.video_log_view.setPlaceholderText("视频处理日志会显示在这里")
+        log_layout.addWidget(self.video_log_view)
+        layout.addWidget(log_card, 1)
+        return page
+
+    def _layout_widget(self, layout):
+        holder = QWidget()
+        holder.setLayout(layout)
+        return holder
+
+    def _video_add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择视频文件",
+            "",
+            "视频文件(*.mp4 *.mkv *.mov *.avi *.webm *.flv *.ts *.m4v *.wmv);;全部文件(*)",
+        )
+        for path in paths:
+            self._video_add_path(path)
+
+    def _video_add_path(self, path):
+        text = str(path or "").strip()
+        if not text:
+            return
+        existing = {
+            self.video_source_list.item(index).text()
+            for index in range(self.video_source_list.count())
+        }
+        if text in existing:
+            return
+        self.video_source_list.addItem(text)
+        if not self.video_output_edit.text().strip():
+            source = Path(text)
+            mode = self.video_mode_combo.currentData()
+            if mode == "merge":
+                target = source.with_name(source.stem + "_merged.mp4")
+            else:
+                target = source.with_name(source.stem + "_processed" + (source.suffix or ".mp4"))
+            self.video_output_edit.setText(str(target))
+
+    def _video_remove_selected(self):
+        rows = sorted(
+            self.video_source_list.row(item)
+            for item in self.video_source_list.selectedItems()
+        )
+        for row in reversed(rows):
+            self.video_source_list.takeItem(row)
+
+    def _video_clear_sources(self):
+        self.video_source_list.clear()
+
+    def _video_pick_output(self):
+        current = self.video_output_edit.text().strip()
+        start = current or (
+            self.video_source_list.item(0).text()
+            if self.video_source_list.count()
+            else ""
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "选择输出文件",
+            start,
+            "MP4 视频(*.mp4);;WebM 视频(*.webm);;MKV 视频(*.mkv);;所有文件(*)",
+        )
+        if path:
+            self.video_output_edit.setText(path)
+
+    def _video_collect_inputs(self):
+        return [
+            self.video_source_list.item(index).text()
+            for index in range(self.video_source_list.count())
+        ]
+
+    def video_cli_args(self):
+        return build_video_cli_args(
+            self.video_mode_combo.currentData(),
+            self._video_collect_inputs(),
+            self.video_output_edit.text(),
+            codec=self.video_codec_combo.currentData(),
+            crf=self.video_crf_spin.value(),
+            preset=self.video_preset_combo.currentData(),
+            width=self.video_width_spin.value(),
+            height=self.video_height_spin.value(),
+            fps=self.video_fps_spin.value(),
+            no_audio=self.video_no_audio_check.isChecked(),
+            reencode=self.video_reencode_check.isChecked(),
+            audio_bitrate=self.video_audio_bitrate_combo.currentData(),
+        )
+
+    def _set_video_busy(self, busy: bool):
+        self.video_start_btn.setEnabled(not busy)
+        self.video_stop_btn.setEnabled(busy)
+        for widget in (
+            self.video_mode_combo,
+            self.video_source_list,
+            self.video_add_btn,
+            self.video_remove_btn,
+            self.video_clear_btn,
+            self.video_output_edit,
+            self.video_codec_combo,
+            self.video_preset_combo,
+            self.video_crf_spin,
+            self.video_width_spin,
+            self.video_height_spin,
+            self.video_fps_spin,
+            self.video_audio_bitrate_combo,
+            self.video_no_audio_check,
+            self.video_reencode_check,
+        ):
+            widget.setEnabled(not busy)
+
+    def _start_video_process(self):
+        if self.video_worker is not None and self.video_worker.isRunning():
+            self.video_status_label.setText("视频处理正在进行中…")
+            return
+        try:
+            cli_args = self.video_cli_args()
+        except ValueError as exc:
+            self.video_status_label.setText(f"无法开始: {exc}")
+            return
+        argv = worker_command(DEFAULT_TOOL, cli_args)
+        self.video_log_view.clear()
+        self.video_log_view.appendPlainText("$ " + format_cmd_for_log(argv))
+        self.video_status_label.setText("视频处理中…")
+        self._set_video_busy(True)
+        worker = CrawlWorker(argv, cwd=HERE)
+        worker.outputText.connect(self._on_video_output)
+        worker.taskFinished.connect(self._on_video_finished)
+        self.video_worker = worker
+        worker.start()
+
+    def _on_video_output(self, text: str):
+        cursor = self.video_log_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
+        self.video_log_view.setTextCursor(cursor)
+        self.video_log_view.ensureCursorVisible()
+
+    def _on_video_finished(self, code: int, stopped: bool):
+        if stopped:
+            message = "视频处理已停止"
+        elif code == 0:
+            message = "视频处理完成"
+        else:
+            message = f"视频处理失败 (退出码 {code})"
+        if self.video_log_view.toPlainText() and not self.video_log_view.toPlainText().endswith("\n"):
+            self.video_log_view.appendPlainText("")
+        self.video_log_view.appendPlainText(message)
+        self.video_status_label.setText(message)
+        self.video_worker = None
+        self._set_video_busy(False)
+
+    def _stop_video_process(self):
+        worker = self.video_worker
+        if worker is None:
+            return
+        self.video_stop_btn.setEnabled(False)
+        self.video_status_label.setText("正在停止…")
+        worker.stop()
 
     def _build_settings_page(self):
         scroll = QScrollArea()
@@ -2974,6 +3325,8 @@ class CrawlerWindow(QMainWindow):
             workers.append(self.worker)
         if self.search_worker is not None and self.search_worker not in seen:
             workers.append(self.search_worker)
+        if self.video_worker is not None and self.video_worker not in seen:
+            workers.append(self.video_worker)
         running = [worker for worker in workers if worker.isRunning()]
         if running:
             answer = QMessageBox.question(

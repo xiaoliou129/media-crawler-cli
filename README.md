@@ -27,17 +27,17 @@ CrawlerTool-full.exe scan "https://example.com/watch/12345"
 - **releases** 通过 GitHub Releases 下载软件安装包：支持 `owner/repo`、仓库 / Release / 安装包链接，自动匹配 Windows / macOS / Linux / Android / iOS 与 x64 / arm64 / x86 安装包，支持 tag、预发布、资产名称正则、仅列出与私有仓库 Token
 - **file** 多线程分块下载，支持断点续传、状态校验、限速、进度条、自定义 Header / Cookie / 代理
 - **images** 解析网页中的图片链接并并发下载，支持扩展名和最小尺寸过滤
-- **video** 视频/音频下载与处理
+- **video** 视频/音频下载与处理（转码、转格式、合并由 C++ 引擎 `native/videoproc.exe` 调度 ffmpeg 完成）
   - `download` 下载（ffmpeg 直链 / m3u8，或 yt-dlp）
-  - `merge` 合并多个视频
-  - `convert` 转码 / 缩放 / 去音频
+  - `merge` 合并多个视频（支持 `--reencode` 与 `--preset`）
+  - `convert` / `transcode` 转码 / 转格式 / 缩放 / 调整帧率 / 去音频 / 设置音频码率
   - `audio` 提取音频（mp3 / m4a / wav / flac）
   - `info` 用 ffprobe 查看媒体信息
 - **search** 通过 B 站、抖音、爱奇艺、网易云音乐、QQ 音乐、酷狗音乐搜索接口搜索视频、图片和音乐，通过 GitHub Releases 搜索仓库并列出可下载版本（`--source` 选择来源，`--kind` 选择视频/图片/音乐/软件，`--token` 提供 GitHub Token，`--json` 输出可解析结果）；抖音搜索需在设置中提供 Cookie，音乐结果可直接交给 `auto` / 音乐下载（QQ 音乐与酷狗音乐自动解析免费歌曲直链，VIP 或版权受限歌曲会回退到歌曲页）
 - **music** 通过 yt-dlp 下载音乐，自动提取音频并写入标签和封面
 - **config** 查看 / 设置 ffmpeg、ffprobe、ffplay 路径
 - **deps** 检查第三方依赖是否齐全（只检查，不自动安装）
-- **图形界面** 不传参数运行时自动启动 PyQt6 桌面界面：左侧导航切换「爬取 / 搜索 / 设置」，右侧详情区带自上而下切换动画；爬取页支持粘贴网址或分享口令、回车或点击确定开始，实时显示下载进度与日志，下载/分析在独立线程运行并可随时停止；输入抖音主页或 B 站合集 / 多 P 链接时先展示可下载作品列表，可全选、取消全选或自由勾选后仅下载所选视频，粘贴 GitHub 仓库或 Release 链接会自动下载当前系统安装包；搜索页可按关键词在 B 站 / 抖音 / 爱奇艺 / 网易云音乐 / QQ 音乐 / 酷狗音乐搜索视频、图片与音乐，也可选择 GitHub Releases / 软件搜索仓库并列出各个 Release 版本（显示版本号、预发布标记与当前系统推荐安装包，可勾选要下载的版本后直接下载）；支持停止搜索、搜索中禁止清空；右侧内置封面 / 图片预览面板（异步加载并缓存，选择结果即显示，图片结果优先展示原图并支持 WebP 兜底解码与上一张/下一张切换），支持全选/取消全选、在浏览器打开、双击预览、结果列表右键菜单（打开 / 复制链接 / 单条下载）以及将勾选结果直接加入并发下载；设置页可管理 Cookie、下载线程数、分块连接数、输出目录、限速、超时、重试、视频/图片/音频格式、代理、UA、TLS 与设备指纹、自定义请求头及调试开关，配置自动保存；支持蓝白 / 纯白 / 深色主题即时切换与自定义无边框标题栏
+- **图形界面** 不传参数运行时自动启动 PyQt6 桌面界面：左侧导航切换「爬取 / 搜索 / 视频 / 设置」，右侧详情区带自上而下切换动画；爬取页支持粘贴网址或分享口令、回车或点击确定开始，实时显示下载进度与日志，下载/分析在独立线程运行并可随时停止；输入抖音主页或 B 站合集 / 多 P 链接时先展示可下载作品列表，可全选、取消全选或自由勾选后仅下载所选视频，粘贴 GitHub 仓库或 Release 链接会自动下载当前系统安装包；搜索页可按关键词在 B 站 / 抖音 / 爱奇艺 / 网易云音乐 / QQ 音乐 / 酷狗音乐搜索视频、图片与音乐，也可选择 GitHub Releases / 软件搜索仓库并列出各个 Release 版本（显示版本号、预发布标记与当前系统推荐安装包，可勾选要下载的版本后直接下载）；支持停止搜索、搜索中禁止清空；右侧内置封面 / 图片预览面板（异步加载并缓存，选择结果即显示，图片结果优先展示原图并支持 WebP 兜底解码与上一张/下一张切换），支持全选/取消全选、在浏览器打开、双击预览、结果列表右键菜单（打开 / 复制链接 / 单条下载）以及将勾选结果直接加入并发下载；视频页可添加多个视频进行转码 / 转格式或合并，支持编码、CRF、预设、缩放宽高、帧率、去音轨、音频码率与合并前重新编码等选项，实时显示处理日志并可随时停止；设置页可管理 Cookie、下载线程数、分块连接数、输出目录、限速、超时、重试、视频/图片/音频格式、代理、UA、TLS 与设备指纹、自定义请求头及调试开关，配置自动保存；支持蓝白 / 纯白 / 深色主题即时切换与自定义无边框标题栏
 
 ## 环境要求
 
@@ -78,6 +78,7 @@ crawler/
 ├── downloader.py  文件下载引擎（分块、续传、限速）与 file 子命令
 ├── images.py      网页图片提取、并发下载与 images 子命令
 ├── media.py       视频/音频（ffmpeg、yt-dlp）与 video / music 子命令
+├── videoproc.py   C++ 视频处理引擎 (native/videoproc.exe) 的调用与命令构造
 ├── cookies.py     Cookie 文件转换与解析
 ├── headers.py     统一浏览器身份与请求头 (UA / Referer / sec-ch-ua)
 ├── douyin.py      抖音解析、图文/视频下载、主页无头浏览器枚举
@@ -89,18 +90,19 @@ crawler/
 ├── web.py         网页类型探测与页面媒体提取
 ├── native.py      可选原生加速 (native/fastmedia.exe) 的调用与回退
 ├── wasm.py        通用 WASM 执行引擎 (发现/缓存/解析/调用 native/wasmrun.exe)
-├── gui.py         PyQt6 图形界面（导航、爬取页、设置与 Cookie 管理、主题与独立工作线程）
+├── gui.py         PyQt6 图形界面（导航、爬取/搜索/视频/设置页、主题与独立工作线程）
 └── cli.py         config / deps / auto / releases / scan / search 子命令、参数解析与 main()
 ```
 
-`native/` 存放 C++ 加速模块（`fastmedia.cpp`、`build.bat`、生成的实体表）与可选的 WASM 运行时：
+`native/` 存放 C++ 加速与原生处理模块（`fastmedia.cpp`、`videoproc.cpp`、`build.bat`、生成的实体表）与可选的 WASM 运行时：
 
 ```
 native/
 ├── fastmedia.cpp  单次扫描的 HTML 媒体提取、URL 去重、文件名清洗
+├── videoproc.cpp  C++ 视频转码 / 转格式 / 合并引擎（调度 ffmpeg）
 ├── entities.h     由 gen_entities.py 从 Python 实体表生成
 ├── gen_entities.py
-├── build.bat      msys2 g++ 静态编译 (产物 fastmedia.exe 不进 git)
+├── build.bat      msys2 g++ 静态编译 (产物 fastmedia.exe / videoproc.exe 不进 git)
 ├── wasmrun.cpp    WASM 模块加载/调用器 (wasm3 + 参数化 ABI)
 ├── build_wasm.bat 编译 wasm3 与 wasmrun.exe (产物不进 git)
 └── third_party/
@@ -133,6 +135,7 @@ python -m PyInstaller --noconfirm --clean --distpath dist --workpath build\full 
 - **基础版**不内置 `yt-dlp`、`ffmpeg`：需要时把 `yt-dlp.exe`、`ffmpeg.exe`（及 `ffprobe.exe`）放到 exe 同目录，或放在 PATH；
 - **全依赖版**会把 `build_assets\` 下的 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 一起打进 exe，下载后可直接使用；
 - `native/fastmedia.exe` 若已编译会一起打包（提速 HTML 解析）；没有也不影响使用；
+- `native/videoproc.exe` 若已编译会一起打包（C++ 视频转码 / 转格式 / 合并）；没有时自动回退纯 Python ffmpeg 流程；
 - `native/wasmrun.exe` 若已编译也会一起打包（通用 WASM 执行）；没有时相关功能自动跳过；
 - 配置文件 `crawler_tool_config.json` 生成在 exe 同目录，换电脑拷贝整个 `dist` 目录即可；
 - 双击运行时加 `--wait` 可避免窗口一闪而过，例如 `CrawlerTool-full.exe --help --wait`。
@@ -208,8 +211,14 @@ python CrawlerTool.py "https://github.com/owner/repo/releases/latest" -o D:\down
 # 搜索 GitHub 仓库并列出所有可下载版本
 python CrawlerTool.py search owner/repo --source github --kind software
 
+# 转码 / 转换格式（输出扩展名决定目标格式）
+python CrawlerTool.py video convert D:\v\a.mp4 -o D:\v\a.webm --codec libvpx-vp9 --crf 30 --preset fast --width 1280 --fps 30 --no-audio
+
+# transcode 是 convert 的别名
+python CrawlerTool.py video transcode D:\v\a.mkv -o D:\v\a.mp4 --codec libx264 --crf 23 --audio-bitrate 192k
+
 # 合并视频
-python CrawlerTool.py video merge a.mp4 b.mp4 -o D:\v\out.mp4 --reencode
+python CrawlerTool.py video merge a.mp4 b.mp4 -o D:\v\out.mp4 --reencode --preset fast
 
 # 查看媒体信息
 python CrawlerTool.py video info D:\v\movie.mp4

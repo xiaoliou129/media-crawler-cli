@@ -54,6 +54,9 @@ if native_exe.is_file():
 wasm_exe = ROOT / "native" / "wasmrun.exe"
 if wasm_exe.is_file():
     binaries.append((str(wasm_exe), "native"))
+videoproc_exe = ROOT / "native" / "videoproc.exe"
+if videoproc_exe.is_file():
+    binaries.append((str(videoproc_exe), "native"))
 
 # 外部可执行依赖 (静态 ffmpeg / yt-dlp), 打进 _MEIPASS 根目录。
 # 基础版通过 CRAWLERTOOL_BUNDLE_ASSETS=0 跳过, 由用户自行放到 exe 同目录或 PATH。

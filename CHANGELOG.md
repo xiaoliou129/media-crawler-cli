@@ -2,6 +2,12 @@
 
 ## 2026-12-25
 
+### 新增
+- 新增 C++ 视频处理引擎 `native/videoproc.cpp`（编译为 `native/videoproc.exe`），调度 ffmpeg 完成视频转码、转换格式与合并：`convert` / `transcode` 支持指定编码、CRF、预设、缩放宽高、帧率、音频码率与去除音轨，`merge` 支持按顺序合并多个视频、`--reencode` 与 `--preset`，并在输出 `.mp4` / `.mov` / `.m4a` 时自动附加 AAC 与 faststart 参数；合并时自动解析绝对路径与 UTF-8 concat 列表，临时目录通过 RAII 清理。
+- 新增 `crawler/videoproc.py` 负责定位 `native/videoproc.exe` 与构造命令；`crawler/media.py` 的 `video convert` / `transcode` / `merge` 优先调用 C++ 引擎，exe 缺失或启动失败时自动回退原有纯 Python ffmpeg 流程。
+- CLI `video` 扩展 `transcode` 子命令，并为 `convert` / `merge` 增加 `--preset` 与 `--audio-bitrate` 选项；图形界面新增「视频」页（导航顺序「爬取 / 搜索 / 视频 / 设置」），支持添加 / 移除视频、选择输出路径、设置处理参数、开始 / 停止与实时日志。
+- `native/build.bat` 同步编译 `videoproc.exe`，`CrawlerTool.spec` 自动打包已编译的 `videoproc.exe`；补充 C++ 命令构造、媒体层原生优先与回退、CLI 参数、GUI 视频页及真实转码合并回归用例。
+
 ### 修复
 - `stealth/stealth.js`：删除 `navigator.webdriver` 的自有 getter 伪造，仅删除原型属性，确保 `'webdriver' in navigator` 为 `false`；移除现代 Chrome 140 已不存在的 `chrome.csi` / `chrome.loadTimes` 补丁。
 - `stealth/tls_client.cpp`：移除 `Profile` 中未使用的 `accept` / `language` / `chromium` 字段；`Profile` 新增 `sec_ch_ua` / `sec_ch_ua_platform` / `sec_ch_ua_mobile`，`profile` 非空时自动注入并允许 `-H` 覆盖（仅 `chrome` 设置值）；新增 `kChromeHeaderOrder` 按 Chrome 顺序输出请求头，HTTP/1.1 `Host` 由 curl 自动置于首位，HTTP/2 `:authority` 位于第三个伪头。

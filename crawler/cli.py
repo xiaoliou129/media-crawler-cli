@@ -1352,7 +1352,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_img.set_defaults(func=cmd_images)
 
     # video
-    p_video = sub.add_parser("video", help="视频/音频下载与处理 (使用桌面 ffmpeg)")
+    p_video = sub.add_parser("video", help="视频/音频下载与处理 (C++ 转码/转格式/合并 + ffmpeg)")
     p_video.set_defaults(func=cmd_video)
     vsub = p_video.add_subparsers(dest="vcmd")
 
@@ -1376,21 +1376,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_vd.add_argument("--height", type=int, help="缩放高度")
     p_vd.add_argument("--aac-adtstoasc", action="store_true", help="m3u8 转 mp4 出现音轨问题时启用")
 
-    p_vm = vsub.add_parser("merge", help="合并多个视频")
+    p_vm = vsub.add_parser("merge", help="合并多个视频 (C++ 原生处理)")
     p_vm.add_argument("files", nargs="+", help="待合并的视频文件 (按顺序)")
     p_vm.add_argument("-o", "--output", required=True, help="输出文件")
     p_vm.add_argument("--reencode", action="store_true", help="先统一转码为 ts 再合并 (编码不一致时用)")
     p_vm.add_argument("--crf", type=int, default=23, help="--reencode 的质量 (默认 23)")
+    p_vm.add_argument("--preset", default="veryfast", help="--reencode 的编码预设 (默认 veryfast)")
 
-    p_vc = vsub.add_parser("convert", help="转码 / 缩放")
-    p_vc.add_argument("input", help="输入视频")
-    p_vc.add_argument("-o", "--output", required=True, help="输出视频")
-    p_vc.add_argument("--codec", default="libx264", help="视频编码 (默认 libx264)")
-    p_vc.add_argument("--crf", type=int, default=23, help="质量 (默认 23)")
-    p_vc.add_argument("--width", type=int, help="缩放宽度")
-    p_vc.add_argument("--height", type=int, help="缩放高度")
-    p_vc.add_argument("--fps", type=int, help="帧率")
-    p_vc.add_argument("--no-audio", action="store_true", help="去除音轨")
+    def _add_convert_args(parser):
+        parser.add_argument("input", help="输入视频")
+        parser.add_argument("-o", "--output", required=True, help="输出视频 (扩展名决定格式)")
+        parser.add_argument("--codec", default="libx264", help="视频编码 (默认 libx264, copy 为不重编码)")
+        parser.add_argument("--crf", type=int, default=23, help="质量 (默认 23)")
+        parser.add_argument("--preset", default="veryfast", help="编码预设 (默认 veryfast)")
+        parser.add_argument("--width", type=int, help="缩放宽度")
+        parser.add_argument("--height", type=int, help="缩放高度")
+        parser.add_argument("--fps", type=int, help="帧率")
+        parser.add_argument("--no-audio", action="store_true", help="去除音轨")
+        parser.add_argument("--audio-bitrate", default="128k", help="音频码率 (默认 128k)")
+
+    p_vc = vsub.add_parser("convert", help="转码 / 转格式 / 缩放 (C++ 原生处理)")
+    _add_convert_args(p_vc)
+
+    p_vt = vsub.add_parser("transcode", help="转码 / 转格式 / 缩放 (convert 别名, C++ 原生处理)")
+    _add_convert_args(p_vt)
 
     p_va = vsub.add_parser("audio", help="从视频中提取音频")
     p_va.add_argument("input", help="输入视频")

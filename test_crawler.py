@@ -46,6 +46,7 @@ import crawler.search as search_mod  # noqa: E402
 import crawler.stealth as stealth_mod  # noqa: E402
 import crawler.wasm as wasm_mod  # noqa: E402
 import crawler.web as web_mod  # noqa: E402
+import crawler.videoproc as videoproc_mod  # noqa: E402
 from stealth import browser as browser_mod  # noqa: E402
 
 # 测试默认不启用 stealth, 避免意外联网; 相关用例会显式 patch。
@@ -6853,6 +6854,223 @@ def _wasm_fixture() -> bytes:
     )
 
 
+class TestVideoProcessing(unittest.TestCase):
+    def test_videoproc_command_builders(self):
+        with mock.patch.object(videoproc_mod, "exe_path", return_value=Path("C:/x/videoproc.exe")):
+            convert = videoproc_mod.build_convert_command(
+                "in.mp4",
+                "out.webm",
+                codec="libvpx-vp9",
+                crf=30,
+                preset="fast",
+                width=640,
+                height=360,
+                fps=24,
+                no_audio=True,
+                audio_bitrate="192k",
+                ffmpeg="ffmpeg.exe",
+            )
+            merge = videoproc_mod.build_merge_command(
+                ["a.mp4", "b.mp4"],
+                "merged.mp4",
+                reencode=True,
+                crf=20,
+                preset="slow",
+                ffmpeg="ffmpeg.exe",
+            )
+        expected_exe = str(Path("C:/x/videoproc.exe"))
+        self.assertEqual(convert[:4], [expected_exe, "convert", "in.mp4", "-o"])
+        self.assertIn("--codec", convert)
+        self.assertIn("libvpx-vp9", convert)
+        self.assertIn("--width", convert)
+        self.assertIn("640", convert)
+        self.assertIn("--fps", convert)
+        self.assertIn("24", convert)
+        self.assertIn("--no-audio", convert)
+        self.assertIn("--audio-bitrate", convert)
+        self.assertIn("192k", convert)
+        self.assertIn("--ffmpeg", convert)
+        self.assertEqual(
+            merge[:5],
+            [expected_exe, "merge", "a.mp4", "b.mp4", "-o"],
+        )
+        self.assertIn("--reencode", merge)
+        self.assertIn("--preset", merge)
+        self.assertIn("slow", merge)
+        self.assertIn("--crf", merge)
+        self.assertIn("20", merge)
+
+    def test_videoproc_availability_and_run(self):
+        with mock.patch.object(videoproc_mod, "_exe_cache", videoproc_mod._MISSING), \
+                mock.patch.object(videoproc_mod, "_candidates", return_value=[Path("missing.exe")]):
+            self.assertIsNone(videoproc_mod.exe_path())
+            self.assertFalse(videoproc_mod.available())
+        with mock.patch.object(videoproc_mod, "_exe_cache", videoproc_mod._MISSING), \
+                mock.patch.object(videoproc_mod, "_candidates", return_value=[Path("native/videoproc.exe")]), \
+                mock.patch.object(Path, "is_file", return_value=True):
+            self.assertTrue(videoproc_mod.available())
+        with mock.patch.object(videoproc_mod, "exe_path", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                videoproc_mod.build_convert_command("a.mp4", "b.mp4")
+        self.assertIn("videoproc.exe", str(ctx.exception))
+        fake = mock.Mock(returncode=0)
+        with mock.patch.object(videoproc_mod, "exe_path", return_value=Path("vp.exe")), \
+                mock.patch.object(videoproc_mod.core, "run_command", return_value=fake) as run_mock:
+            result = videoproc_mod.run_convert("a.mp4", "b.mp4", ffmpeg="ffmpeg.exe")
+            merge_result = videoproc_mod.run_merge(["a.mp4", "b.mp4"], "out.mp4")
+        self.assertIs(result, fake)
+        self.assertIs(merge_result, fake)
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(run_mock.call_args_list[0].args[0][0], "vp.exe")
+        self.assertEqual(run_mock.call_args_list[1].args[0][1], "merge")
+
+    def test_media_video_convert_merge_prefers_native(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out.mp4"
+            convert_args = argparse.Namespace(
+                input="in.mp4",
+                output=str(output),
+                codec="libx264",
+                crf=25,
+                preset="fast",
+                width=640,
+                height=0,
+                fps=30,
+                no_audio=True,
+                audio_bitrate="192k",
+            )
+            merge_args = argparse.Namespace(
+                files=["a.mp4", "b.mp4"],
+                output=str(output),
+                reencode=True,
+                crf=21,
+                preset="slow",
+            )
+            with mock.patch.object(media_mod, "require_bin", return_value="ffmpeg.exe"), \
+                    mock.patch.object(media_mod.videoproc_mod, "available", return_value=True), \
+                    mock.patch.object(media_mod.videoproc_mod, "run_convert", return_value=mock.Mock(returncode=0)) as convert_mock, \
+                    mock.patch.object(media_mod.videoproc_mod, "run_merge", return_value=mock.Mock(returncode=0)) as merge_mock, \
+                    mock.patch.object(media_mod, "run_command") as fallback_mock:
+                media_mod.video_convert(convert_args)
+                media_mod.video_merge(merge_args)
+            self.assertEqual(convert_mock.call_args.args, ("in.mp4", output))
+            self.assertEqual(convert_mock.call_args.kwargs["codec"], "libx264")
+            self.assertEqual(convert_mock.call_args.kwargs["preset"], "fast")
+            self.assertEqual(convert_mock.call_args.kwargs["width"], 640)
+            self.assertEqual(convert_mock.call_args.kwargs["fps"], 30)
+            self.assertTrue(convert_mock.call_args.kwargs["no_audio"])
+            self.assertEqual(convert_mock.call_args.kwargs["audio_bitrate"], "192k")
+            self.assertEqual(merge_mock.call_args.args, (["a.mp4", "b.mp4"], output))
+            self.assertEqual(merge_mock.call_args.kwargs["crf"], 21)
+            self.assertEqual(merge_mock.call_args.kwargs["preset"], "slow")
+            self.assertTrue(merge_mock.call_args.kwargs["reencode"])
+            fallback_mock.assert_not_called()
+
+    def test_media_video_convert_fallback_when_native_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out.webm"
+            args = argparse.Namespace(
+                input="in.mp4",
+                output=str(output),
+                codec="libvpx-vp9",
+                crf=33,
+                preset="medium",
+                width=320,
+                height=0,
+                fps=0,
+                no_audio=False,
+                audio_bitrate="192k",
+            )
+            fake = mock.Mock(returncode=0)
+            logs = []
+            with mock.patch.object(media_mod, "require_bin", return_value="ffmpeg.exe"), \
+                    mock.patch.object(media_mod.videoproc_mod, "available", return_value=False), \
+                    mock.patch.object(media_mod, "run_command", return_value=fake) as run_mock, \
+                    mock.patch.object(media_mod, "log", logs.append):
+                media_mod.video_convert(args)
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual(cmd[:2], ["ffmpeg.exe", "-y"])
+            self.assertIn("libvpx-vp9", cmd)
+            self.assertIn("medium", cmd)
+            self.assertIn("scale=320:-2", cmd)
+            self.assertIn("192k", cmd)
+            self.assertIn("[完成] 转码成功。", logs)
+
+    def test_cli_video_convert_transcode_and_merge_options(self):
+        parser = cli_mod.build_parser()
+        convert = parser.parse_args([
+            "video", "convert", "in.mp4", "-o", "out.webm",
+            "--codec", "libvpx-vp9", "--crf", "30", "--preset", "fast",
+            "--width", "640", "--height", "360", "--fps", "24",
+            "--no-audio", "--audio-bitrate", "192k",
+        ])
+        self.assertEqual(convert.vcmd, "convert")
+        self.assertEqual(convert.codec, "libvpx-vp9")
+        self.assertEqual(convert.preset, "fast")
+        self.assertEqual(convert.audio_bitrate, "192k")
+        transcode = parser.parse_args(["video", "transcode", "in.mp4", "-o", "out.mp4"])
+        self.assertEqual(transcode.vcmd, "transcode")
+        merge = parser.parse_args([
+            "video", "merge", "a.mp4", "b.mp4", "-o", "out.mp4",
+            "--reencode", "--crf", "20", "--preset", "slow",
+        ])
+        self.assertEqual(merge.vcmd, "merge")
+        self.assertEqual(merge.preset, "slow")
+        with mock.patch.object(media_mod, "video_convert") as convert_mock:
+            cli_mod.cmd_video(transcode)
+        convert_mock.assert_called_once_with(transcode)
+
+    def test_videoproc_executable_convert_and_merge(self):
+        if not videoproc_mod.available():
+            self.skipTest("videoproc.exe 未构建")
+        ffmpeg = media_mod.resolve_bin("ffmpeg")
+        if not ffmpeg:
+            for candidate in (
+                r"C:\msys64\ucrt64\bin\ffmpeg.exe",
+                r"C:\msys64\mingw64\bin\ffmpeg.exe",
+            ):
+                if Path(candidate).is_file():
+                    ffmpeg = candidate
+                    break
+        if not ffmpeg:
+            self.skipTest("ffmpeg 不可用")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "one.mp4"
+            second = root / "two.mp4"
+            for path, color in ((first, "red"), (second, "blue")):
+                proc = subprocess.run(
+                    [
+                        ffmpeg, "-y", "-f", "lavfi", "-i",
+                        f"color=c={color}:size=96x64:rate=10:duration=0.4",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-shortest", str(path),
+                    ],
+                    capture_output=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            converted = root / "converted.webm"
+            result = videoproc_mod.run_convert(
+                first,
+                converted,
+                codec="libvpx-vp9",
+                crf=40,
+                width=48,
+                fps=8,
+                no_audio=True,
+                ffmpeg=ffmpeg,
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(converted.is_file() and converted.stat().st_size > 0)
+            merged = root / "merged.mp4"
+            result = videoproc_mod.run_merge(
+                [first, second], merged, reencode=True, ffmpeg=ffmpeg
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(merged.is_file() and merged.stat().st_size > 0)
+
+
 class TestWasm(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -8369,11 +8587,12 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertTrue(win.min_btn.isVisible())
                     self.assertTrue(win.max_btn.isVisible())
                     self.assertTrue(win.close_btn.isVisible())
-                    self.assertEqual(win.nav.count(), 3)
-                    self.assertEqual(win.detail_stack.count(), 3)
+                    self.assertEqual(win.nav.count(), 4)
+                    self.assertEqual(win.detail_stack.count(), 4)
                     self.assertIn("爬取", win.nav.item(0).text())
                     self.assertIn("搜索", win.nav.item(1).text())
-                    self.assertIn("设置", win.nav.item(2).text())
+                    self.assertIn("视频", win.nav.item(2).text())
+                    self.assertIn("设置", win.nav.item(3).text())
                     win.url_input.setPlainText(
                         "https://example.com/a\nhttps://example.com/b"
                     )
@@ -8427,9 +8646,9 @@ class TestGuiMetadata(unittest.TestCase):
                     )
                     self.assertEqual(win.progress_bar.value(), 100)
                     self.assertIn("done", win.log_view.toPlainText())
-                    win.nav.setCurrentRow(2)
+                    win.nav.setCurrentRow(3)
                     app.processEvents()
-                    self.assertEqual(win.detail_stack.currentIndex(), 2)
+                    self.assertEqual(win.detail_stack.currentIndex(), 3)
                     self.assertIsNotNone(win._page_animation)
                     win._save_settings()
                     self.assertTrue(state.is_file())
@@ -9790,6 +10009,85 @@ class TestGuiMetadata(unittest.TestCase):
         self.assertIsNotNone(gui._preview_ssl_context())
         self.assertEqual(fake.calls[0][1]["proxies"]["https"], "http://127.0.0.1:1")
         self.assertTrue(fake.closed)
+
+    def test_video_page_cli_and_worker_flow(self):
+        gui = self.gui
+        app = self.app
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    win.show()
+                    app.processEvents()
+                    win.nav.setCurrentRow(2)
+                    app.processEvents()
+                    self.assertEqual(win.detail_stack.currentIndex(), 2)
+                    self.assertEqual(win.video_mode_combo.currentData(), "convert")
+                    self.assertEqual(win.video_codec_combo.currentData(), "libx264")
+                    first = str(Path(tmp) / "a.mp4")
+                    second = str(Path(tmp) / "b.mp4")
+                    win._video_add_path(first)
+                    self.assertEqual(win._video_collect_inputs(), [first])
+                    self.assertEqual(
+                        win.video_output_edit.text(), str(Path(tmp) / "a_processed.mp4")
+                    )
+                    win.video_width_spin.setValue(640)
+                    win.video_fps_spin.setValue(24)
+                    win.video_no_audio_check.setChecked(True)
+                    args = win.video_cli_args()
+                    self.assertEqual(args[:3], ["video", "convert", first])
+                    self.assertIn("640", args)
+                    self.assertIn("24", args)
+                    self.assertIn("--no-audio", args)
+                    win._video_add_path(second)
+                    self.assertEqual(win.video_source_list.count(), 2)
+                    win.video_mode_combo.setCurrentIndex(
+                        win.video_mode_combo.findData("merge")
+                    )
+                    win.video_reencode_check.setChecked(True)
+                    merge_args = win.video_cli_args()
+                    self.assertEqual(merge_args[:4], ["video", "merge", first, second])
+                    self.assertIn("--reencode", merge_args)
+                    win.video_mode_combo.setCurrentIndex(
+                        win.video_mode_combo.findData("convert")
+                    )
+                    win.video_source_list.takeItem(1)
+                    worker = mock.Mock()
+                    worker.isRunning.return_value = False
+                    with mock.patch.object(gui, "CrawlWorker", return_value=worker) as worker_cls, \
+                            mock.patch.object(
+                                gui,
+                                "worker_command",
+                                side_effect=lambda token, cli: [token, *cli],
+                            ):
+                        win._start_video_process()
+                    worker_cls.assert_called_once()
+                    self.assertIn("convert", worker_cls.call_args.args[0])
+                    worker.outputText.connect.assert_called_once_with(win._on_video_output)
+                    worker.taskFinished.connect.assert_called_once_with(win._on_video_finished)
+                    worker.start.assert_called_once_with()
+                    self.assertIs(win.video_worker, worker)
+                    self.assertFalse(win.video_start_btn.isEnabled())
+                    self.assertTrue(win.video_stop_btn.isEnabled())
+                    win._stop_video_process()
+                    worker.stop.assert_called_once_with()
+                    win._on_video_output("line1\n")
+                    win._on_video_finished(0, False)
+                    self.assertEqual(win.video_status_label.text(), "视频处理完成")
+                    self.assertTrue(win.video_start_btn.isEnabled())
+                    self.assertIsNone(win.video_worker)
+                    log_text = win.video_log_view.toPlainText()
+                    self.assertIn("line1", log_text)
+                    self.assertIn("视频处理完成", log_text)
+                    with self.assertRaises(ValueError):
+                        gui.build_video_cli_args(
+                            "convert", ["a.mp4", "b.mp4"], "out.mp4"
+                        )
+                finally:
+                    win.close()
+                    app.processEvents()
 
     def test_crawl_worker_runs_in_thread_and_stops(self):
         gui = self.gui

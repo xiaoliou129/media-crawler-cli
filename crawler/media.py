@@ -16,6 +16,7 @@ from . import core
 from . import iqiyi as iqiyi_mod
 from . import recipes as recipes_mod
 from . import stealth as stealth_bridge
+from . import videoproc as videoproc_mod
 from .core import (
     APP_DIR,
     BUNDLE_DIR,
@@ -307,7 +308,7 @@ def cmd_video(args: argparse.Namespace) -> None:
         video_download(args)
     elif sub == "merge":
         video_merge(args)
-    elif sub == "convert":
+    elif sub in ("convert", "transcode"):
         video_convert(args)
     elif sub == "audio":
         video_audio(args)
@@ -860,6 +861,23 @@ def video_merge(args: argparse.Namespace) -> None:
     ffmpeg = require_bin("ffmpeg")
     output = Path(args.output).expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
+    preset = getattr(args, "preset", "veryfast") or "veryfast"
+    if videoproc_mod.available():
+        try:
+            result = videoproc_mod.run_merge(
+                args.files,
+                output,
+                reencode=bool(args.reencode),
+                crf=getattr(args, "crf", 23),
+                preset=preset,
+                ffmpeg=ffmpeg,
+            )
+        except (OSError, RuntimeError):
+            result = None
+        if result is not None:
+            log(f"[合并] {len(args.files)} 个文件 -> {output}")
+            log("[完成] 合并成功。" if result.returncode == 0 else "[错误] 合并失败。")
+            return
     # mkdtemp 保证并发合并时临时目录不会因秒级时间戳相同而碰撞
     tmp_dir = Path(tempfile.mkdtemp(prefix=".crawlertool_merge_", dir=str(output.parent)))
     try:
@@ -871,7 +889,7 @@ def video_merge(args: argparse.Namespace) -> None:
                 log(f"[转码] {src} -> ts")
                 cmd = [
                     ffmpeg, "-y", "-i", src,
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", str(args.crf),
+                    "-c:v", "libx264", "-preset", preset, "-crf", str(args.crf),
                     "-c:a", "aac", "-b:a", "128k",
                     "-f", "mpegts", str(ts),
                 ]
@@ -900,7 +918,30 @@ def video_convert(args: argparse.Namespace) -> None:
     ffmpeg = require_bin("ffmpeg")
     output = Path(args.output).expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [ffmpeg, "-y", "-i", args.input, "-c:v", args.codec, "-crf", str(args.crf), "-preset", "veryfast"]
+    preset = getattr(args, "preset", "veryfast") or "veryfast"
+    audio_bitrate = getattr(args, "audio_bitrate", "128k") or "128k"
+    if videoproc_mod.available():
+        try:
+            result = videoproc_mod.run_convert(
+                args.input,
+                output,
+                codec=getattr(args, "codec", "libx264"),
+                crf=getattr(args, "crf", 23),
+                preset=preset,
+                width=getattr(args, "width", 0) or 0,
+                height=getattr(args, "height", 0) or 0,
+                fps=getattr(args, "fps", 0) or 0,
+                no_audio=bool(getattr(args, "no_audio", False)),
+                audio_bitrate=audio_bitrate,
+                ffmpeg=ffmpeg,
+            )
+        except (OSError, RuntimeError):
+            result = None
+        if result is not None:
+            log(f"[转码] {args.input} -> {output}")
+            log("[完成] 转码成功。" if result.returncode == 0 else "[错误] 转码失败。")
+            return
+    cmd = [ffmpeg, "-y", "-i", args.input, "-c:v", args.codec, "-crf", str(args.crf), "-preset", preset]
     if args.width and args.height:
         cmd += ["-vf", f"scale={args.width}:{args.height}"]
     elif args.width:
@@ -909,7 +950,7 @@ def video_convert(args: argparse.Namespace) -> None:
         cmd += ["-vf", f"scale=-2:{args.height}"]
     if args.fps:
         cmd += ["-r", str(args.fps)]
-    cmd += ["-an"] if args.no_audio else ["-c:a", "aac", "-b:a", "128k"]
+    cmd += ["-an"] if args.no_audio else ["-c:a", "aac", "-b:a", audio_bitrate]
     cmd += [str(output)]
     log(f"[转码] {args.input} -> {output}")
     result = run_command(cmd)

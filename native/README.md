@@ -9,6 +9,13 @@
 语义一致时一律返回 `None`，调用方自动回退纯 Python 实现。因此这个目录不参与
 运行也没关系，只是大页面会慢一些。
 
+`videoproc.exe` 是 C++ 编写的视频处理引擎，负责调度外部 `ffmpeg` 完成转码、转格式与合并：
+
+- `convert` / `transcode`：指定编码、CRF、预设、缩放宽高、帧率、音频码率或去除音轨，输出扩展名决定目标格式；
+- `merge`：按顺序合并多个视频，支持 `--reencode`（先逐个转为临时 `.ts` 再 concat）与 `--preset`，输出 `.mp4` / `.mov` / `.m4a` 时自动处理 AAC 与 faststart。
+
+`crawler/videoproc.py` 负责定位 exe 与构造命令，`crawler/media.py` 优先调用它；exe 缺失或启动失败时自动回退纯 Python 的 ffmpeg 流程。`ffmpeg.exe` 需通过 `--ffmpeg`、`FFMPEG_PATH`、PATH 或程序配置提供。
+
 ## 构建
 
 需要 msys2 的 ucrt64 g++（与 `stealth/build.bat` 相同）：
@@ -17,8 +24,8 @@
 native\build.bat
 ```
 
-产物 `fastmedia.exe` 是静态链接的单文件（无 DLL 依赖），不进 git；
-`CrawlerTool.spec` 检测到它时会一起打进 `CrawlerTool.exe`。
+产物 `fastmedia.exe`、`videoproc.exe` 都是静态链接的单文件（无 DLL 依赖），不进 git；
+`CrawlerTool.spec` 检测到它们时会一起打进 `CrawlerTool.exe`。
 
 ## 修改语义时
 
