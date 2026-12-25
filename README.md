@@ -395,6 +395,7 @@ python CrawlerTool.py auto "https://example.com/watch/67890"
 - `Referer` 按 Chromium 150 `ComputeReferrerForPolicy` / `ReferrerPolicyFromHeader` 裁剪：去除凭据与 fragment、超过 4096 字节裁剪为 origin-only、支持 8 种策略（默认 `strict-origin-when-cross-origin`），各请求头构造函数支持 `referrer_policy=` 覆盖；`recompute_redirect_headers()` 按 `redirect_info.cc` / `redirect_util.cc` / `url_loader.cc` 重算跨源或跨 scheme 重定向后的方法相关 body 头、`Origin: null`、`Referer`、`Sec-Fetch-*` 与 `sec-ch-*`；
 - 下载器保持 `Accept-Encoding: identity` 以便续传，且 `browser_headers=False` 不附加 `Accept-Language` / `sec-ch-ua` / `Sec-Fetch-*` 等浏览器伪装头；
 - `Accept-Encoding` 与解码能力一致：普通 `requests` 仅声明 `gzip, deflate`（未安装 `brotli` / `zstandard` 时不会声明 `br/zstd`）；`curl_cffi` / 自编译 `stealth/tls_client.exe` 按内置 libcurl 能力声明并可解压 `br/zstd`；`Range` 请求使用 `identity`；
+- `stealth/tls_client.exe` 的 `chrome` profile 自动附加 `sec-ch-ua` / `sec-ch-ua-mobile` / `sec-ch-ua-platform`（`-H` 可覆盖），并按 Chrome 顺序 `kChromeHeaderOrder` 输出请求头；HTTP/1.1 下 curl 自动生成的 `Host` 位于首位，HTTP/2 下 `:authority` 位于第三个伪头（`:method`、`:scheme` 之后）；
 - 站点差异只通过 `referer` / `origin` / `extra` 传入，模块本身不含站点逻辑。
 
 ## TLS 指纹与反检测（可选）

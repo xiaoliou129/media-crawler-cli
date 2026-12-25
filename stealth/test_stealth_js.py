@@ -71,7 +71,8 @@ console.log(JSON.stringify({
         source = TLS_CLIENT_CPP.read_text(encoding="utf-8")
         self.assertNotIn("const char* accept;", source)
         self.assertNotIn("const char* language;", source)
-        self.assertIn("调用方", source)
+        self.assertIn("const char* sec_ch_ua;", source)
+        self.assertIn("kChromeHeaderOrder", source)
 
 
 if __name__ == "__main__":

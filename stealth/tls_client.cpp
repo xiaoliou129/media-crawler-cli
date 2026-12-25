@@ -77,7 +77,9 @@ struct Profile {
     const char* tls12;
     const char* curves;
     const char* ua;
-    bool chromium;  // 只有 Chromium 系才发 sec-ch-ua*
+    const char* sec_ch_ua;
+    const char* sec_ch_ua_platform;
+    const char* sec_ch_ua_mobile;
 };
 
 const Profile kChrome = {
@@ -91,7 +93,9 @@ const Profile kChrome = {
     "X25519MLKEM768:X25519:P-256:P-384",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
-    true,
+    "\"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\", \"Google Chrome\";v=\"140\"",
+    "\"Windows\"",
+    "?0",
 };
 
 const Profile kFirefox = {
@@ -105,7 +109,9 @@ const Profile kFirefox = {
     "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
     "X25519:P-256:P-384:P-521",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
-    false,
+    nullptr,
+    nullptr,
+    nullptr,
 };
 
 const Profile kSafari = {
@@ -120,7 +126,33 @@ const Profile kSafari = {
     "X25519:P-256:P-384:P-521",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
     "(KHTML, like Gecko) Version/18.5 Safari/605.1.15",
-    false,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+const char* const kChromeHeaderOrder[] = {
+    "Host",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "Upgrade-Insecure-Requests",
+    "User-Agent",
+    "Accept",
+    "Sec-Fetch-Site",
+    "Sec-Fetch-Mode",
+    "Sec-Fetch-User",
+    "Sec-Fetch-Dest",
+    "Referer",
+    "Origin",
+    "Accept-Encoding",
+    "Accept-Language",
+    "Cookie",
+    "Content-Type",
+    "Content-Length",
+    "Cache-Control",
+    "Pragma",
+    "X-Requested-With",
 };
 
 const Profile* profile_by_name(const std::string& name, bool* known) {
@@ -506,8 +538,15 @@ int main(int argc, char** argv) {
         }
         header_list.emplace_back(key, value);
     };
-    // 浏览器导航/子资源头 (Accept-Language / Sec-Fetch-* / sec-ch-ua) 由调用方
-    // 显式传入: 下载等非导航请求不能在这里被统一伪装成 document 导航。
+    if (prof != nullptr) {
+        if (prof->sec_ch_ua != nullptr) set_header("sec-ch-ua", prof->sec_ch_ua);
+        if (prof->sec_ch_ua_platform != nullptr) {
+            set_header("sec-ch-ua-platform", prof->sec_ch_ua_platform);
+        }
+        if (prof->sec_ch_ua_mobile != nullptr) {
+            set_header("sec-ch-ua-mobile", prof->sec_ch_ua_mobile);
+        }
+    }
     if (!opt.referer.empty()) set_header("Referer", opt.referer);
     if (!opt.cookie.empty()) set_header("Cookie", opt.cookie);
     if (!opt.ua.empty()) set_header("User-Agent", opt.ua);
@@ -529,9 +568,21 @@ int main(int argc, char** argv) {
 
     struct curl_slist* hdrs = nullptr;
     bool has_ua = false;
-    for (const auto& item : header_list) {
-        if (iequals(item.first, "User-Agent")) has_ua = true;
-        hdrs = curl_slist_append(hdrs, (item.first + ": " + item.second).c_str());
+    std::vector<bool> emitted(header_list.size(), false);
+    for (const char* ordered_key : kChromeHeaderOrder) {
+        for (std::size_t i = 0; i < header_list.size(); ++i) {
+            if (emitted[i] || !iequals(header_list[i].first, ordered_key)) continue;
+            if (iequals(header_list[i].first, "User-Agent")) has_ua = true;
+            hdrs = curl_slist_append(
+                hdrs, (header_list[i].first + ": " + header_list[i].second).c_str());
+            emitted[i] = true;
+        }
+    }
+    for (std::size_t i = 0; i < header_list.size(); ++i) {
+        if (emitted[i]) continue;
+        if (iequals(header_list[i].first, "User-Agent")) has_ua = true;
+        hdrs = curl_slist_append(
+            hdrs, (header_list[i].first + ": " + header_list[i].second).c_str());
     }
     for (const auto& raw : raw_headers) hdrs = curl_slist_append(hdrs, raw.c_str());
     if (hdrs != nullptr) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);

@@ -191,6 +191,7 @@ exe 已对齐的部分：
 - TLS 1.2 套件顺序与 Chrome 完全一致（`4865-4866-4867-49195-...-53`）
 - 曲线顺序一致（`X25519MLKEM768, X25519, P-256, P-384`）
 - HTTP/2、Chrome 的 `User-Agent`、`sec-ch-ua`、`Sec-Fetch-*` 等请求头
+- `chrome` profile 自动附带 `sec-ch-ua` / `sec-ch-ua-mobile` / `sec-ch-ua-platform`（`-H` 可覆盖），`firefox` / `safari` / `none` 不自动发送；请求头按 `kChromeHeaderOrder` 排序
 
 exe 仍然不一致的部分（OpenSSL 限制）：
 

@@ -4,7 +4,7 @@
 
 ### 修复
 - `stealth/stealth.js`：删除 `navigator.webdriver` 的自有 getter 伪造，仅删除原型属性，确保 `'webdriver' in navigator` 为 `false`；移除现代 Chrome 140 已不存在的 `chrome.csi` / `chrome.loadTimes` 补丁。
-- `stealth/tls_client.cpp`：移除 `Profile` 中未使用的 `accept` / `language` 字段，`Accept-Language` 等浏览器头继续只由调用方显式传入。
+- `stealth/tls_client.cpp`：移除 `Profile` 中未使用的 `accept` / `language` / `chromium` 字段；`Profile` 新增 `sec_ch_ua` / `sec_ch_ua_platform` / `sec_ch_ua_mobile`，`profile` 非空时自动注入并允许 `-H` 覆盖（仅 `chrome` 设置值）；新增 `kChromeHeaderOrder` 按 Chrome 顺序输出请求头，HTTP/1.1 `Host` 由 curl 自动置于首位，HTTP/2 `:authority` 位于第三个伪头。
 
 ## 2026-12-24
 

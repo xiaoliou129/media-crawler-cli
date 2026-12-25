@@ -598,9 +598,15 @@ class TestFinalWireHeaders(unittest.TestCase):
             "sec-fetch-mode",
             "sec-fetch-user",
             "sec-fetch-dest",
-            "sec-ch-ua",
         ):
             self.assertNotIn(name, _WireHandler.seen[-1])
+        headers = _WireHandler.seen[-1]
+        self.assertEqual(
+            headers.get("sec-ch-ua"),
+            '"Chromium";v="140", "Not=A?Brand";v="24", "Google Chrome";v="140"',
+        )
+        self.assertEqual(headers.get("sec-ch-ua-mobile"), "?0")
+        self.assertEqual(headers.get("sec-ch-ua-platform"), '"Windows"')
         # 声明了 br/zstd 就必须能解码
         self.assertEqual(
             tls_fetch.fetch(self.base + "/br", backend="exe", timeout=15).body,
@@ -610,6 +616,81 @@ class TestFinalWireHeaders(unittest.TestCase):
             tls_fetch.fetch(self.base + "/zstd", backend="exe", timeout=15).body,
             b"codec-ok",
         )
+
+    def test_exe_profile_sec_ch_defaults_override_and_profiles(self):
+        if not tls_fetch.available("exe"):
+            self.skipTest("tls_client.exe 不可用")
+        tls_fetch.fetch(self.base + "/echo", backend="exe", profile="chrome", timeout=15)
+        headers = _WireHandler.seen[-1]
+        self.assertEqual(
+            headers.get("sec-ch-ua"),
+            '"Chromium";v="140", "Not=A?Brand";v="24", "Google Chrome";v="140"',
+        )
+        self.assertEqual(headers.get("sec-ch-ua-mobile"), "?0")
+        self.assertEqual(headers.get("sec-ch-ua-platform"), '"Windows"')
+        self.assertNotIn("accept-language", headers)
+
+        tls_fetch.fetch(
+            self.base + "/echo",
+            backend="exe",
+            profile="chrome",
+            headers={"sec-ch-ua": "custom-ua", "sec-ch-ua-platform": '"Linux"'},
+            timeout=15,
+        )
+        headers = _WireHandler.seen[-1]
+        self.assertEqual(headers.get("sec-ch-ua"), "custom-ua")
+        self.assertEqual(headers.get("sec-ch-ua-platform"), '"Linux"')
+        self.assertEqual(headers.get("sec-ch-ua-mobile"), "?0")
+
+        for profile in ("none", "firefox", "safari"):
+            tls_fetch.fetch(
+                self.base + "/echo", backend="exe", profile=profile, timeout=15
+            )
+            headers = _WireHandler.seen[-1]
+            self.assertNotIn("sec-ch-ua", headers)
+            self.assertNotIn("sec-ch-ua-mobile", headers)
+            self.assertNotIn("sec-ch-ua-platform", headers)
+
+    def test_exe_chrome_header_order_and_host(self):
+        if not tls_fetch.available("exe"):
+            self.skipTest("tls_client.exe 不可用")
+        tls_fetch.fetch(
+            self.base + "/echo",
+            backend="exe",
+            profile="chrome",
+            http1=True,
+            headers={
+                "User-Agent": "WireUA/2",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "Accept": "text/html",
+                "Referer": "https://example.com/",
+                "Upgrade-Insecure-Requests": "1",
+                "Sec-Fetch-User": "?1",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "cross-site",
+                "X-Custom": "1",
+            },
+            timeout=15,
+        )
+        names = list(_WireHandler.seen[-1].keys())
+        self.assertEqual(names[0], "host")
+        expected = [
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "upgrade-insecure-requests",
+            "user-agent",
+            "accept",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-user",
+            "sec-fetch-dest",
+            "referer",
+            "accept-language",
+            "x-custom",
+        ]
+        self.assertEqual([name for name in names if name in expected], expected)
 
 
 class TestSessionCookieJar(unittest.TestCase):
