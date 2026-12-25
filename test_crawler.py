@@ -10134,6 +10134,120 @@ class TestGuiMetadata(unittest.TestCase):
                     win.close()
                     app.processEvents()
 
+    def test_video_page_batch_convert_and_stop(self):
+        gui = self.gui
+        app = self.app
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    first = str(Path(tmp) / "a.mp4")
+                    second = str(Path(tmp) / "b.mp4")
+                    win._video_add_path(first)
+                    win._video_add_path(second)
+                    tasks = win.video_cli_tasks()
+                    self.assertEqual(len(tasks), 2)
+                    self.assertEqual(tasks[0][2], first)
+                    self.assertEqual(
+                        tasks[0][4], str(Path(tmp) / "a_processed.mp4")
+                    )
+                    self.assertEqual(tasks[1][2], second)
+                    self.assertEqual(
+                        tasks[1][4], str(Path(tmp) / "b_processed.mp4")
+                    )
+                    workers = []
+
+                    def make_worker(argv, cwd=None):
+                        worker = mock.Mock()
+                        worker.isRunning.return_value = False
+                        worker.argv = argv
+                        workers.append(worker)
+                        return worker
+
+                    with mock.patch.object(
+                        gui, "CrawlWorker", side_effect=make_worker
+                    ), mock.patch.object(
+                        gui,
+                        "worker_command",
+                        side_effect=lambda token, cli: [token, *cli],
+                    ):
+                        win._start_video_process()
+                        self.assertEqual(len(workers), 1)
+                        self.assertIn(first, workers[0].argv)
+                        win._on_video_finished(0, False)
+                        self.assertEqual(len(workers), 2)
+                        self.assertIn(second, workers[1].argv)
+                        win._on_video_output("second done\n")
+                        win._on_video_finished(0, False)
+                    self.assertEqual(
+                        win.video_status_label.text(),
+                        "视频处理完成 (成功 2 个)",
+                    )
+                    self.assertIsNone(win.video_worker)
+                    self.assertTrue(win.video_start_btn.isEnabled())
+                    log_text = win.video_log_view.toPlainText()
+                    self.assertIn("[1/2]", log_text)
+                    self.assertIn("[2/2]", log_text)
+                    self.assertIn("second done", log_text)
+                    with mock.patch.object(
+                        gui, "CrawlWorker", side_effect=make_worker
+                    ), mock.patch.object(
+                        gui,
+                        "worker_command",
+                        side_effect=lambda token, cli: [token, *cli],
+                    ):
+                        workers.clear()
+                        win._start_video_process()
+                        self.assertEqual(len(workers), 1)
+                        win._stop_video_process()
+                        win._on_video_finished(0, True)
+                    self.assertEqual(
+                        win.video_status_label.text(), "视频处理已停止"
+                    )
+                    self.assertIsNone(win.video_worker)
+                    plan = gui.build_video_cli_plan(
+                        "convert",
+                        [first, second],
+                        str(Path(tmp) / "out.webm"),
+                    )
+                    self.assertEqual(
+                        [task[4] for task in plan],
+                        [
+                            str(Path(tmp) / "a_processed.webm"),
+                            str(Path(tmp) / "b_processed.webm"),
+                        ],
+                    )
+                    batch_dir = Path(tmp) / "batch"
+                    batch_dir.mkdir()
+                    dir_plan = gui.build_video_cli_plan(
+                        "convert", [first, second], str(batch_dir)
+                    )
+                    self.assertEqual(
+                        [task[4] for task in dir_plan],
+                        [
+                            str(batch_dir / "a_processed.mp4"),
+                            str(batch_dir / "b_processed.mp4"),
+                        ],
+                    )
+                    source_named_like_output = str(Path(tmp) / "a_processed.mp4")
+                    collision_plan = gui.build_video_cli_plan(
+                        "convert",
+                        [first, source_named_like_output],
+                        str(Path(tmp) / "out.mp4"),
+                    )
+                    self.assertEqual(
+                        [task[4] for task in collision_plan],
+                        [
+                            str(Path(tmp) / "a_processed_2.mp4"),
+                            str(Path(tmp) / "a_processed_processed.mp4"),
+                        ],
+                    )
+                finally:
+                    win.close()
+                    app.processEvents()
+
     def test_crawl_worker_runs_in_thread_and_stops(self):
         gui = self.gui
         app = self.app

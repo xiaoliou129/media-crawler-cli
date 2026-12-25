@@ -499,6 +499,82 @@ def build_video_cli_args(
     return args
 
 
+def _video_batch_outputs(files, output):
+    raw = str(output or "").strip()
+    target = Path(raw)
+    try:
+        is_dir = target.is_dir()
+    except OSError:
+        is_dir = False
+    if not is_dir and target.suffix and not raw.endswith(("/", "\\")):
+        out_dir = target.parent
+        suffix = target.suffix
+    else:
+        out_dir = target
+        suffix = ".mp4"
+    used = set()
+    source_keys = {
+        os.path.normcase(os.path.abspath(str(Path(item)))) for item in files
+    }
+    outputs = []
+    for item in files:
+        source = Path(item)
+        base = source.stem + "_processed"
+        candidate = out_dir / (base + suffix)
+        counter = 2
+        while True:
+            key = os.path.normcase(os.path.abspath(str(candidate)))
+            if key not in used and key not in source_keys:
+                break
+            candidate = out_dir / f"{base}_{counter}{suffix}"
+            counter += 1
+        used.add(key)
+        outputs.append(str(candidate))
+    return outputs
+
+
+def build_video_cli_plan(
+    mode,
+    inputs,
+    output,
+    *,
+    codec="libx264",
+    crf=23,
+    preset="veryfast",
+    width=0,
+    height=0,
+    fps=0,
+    no_audio=False,
+    reencode=False,
+    audio_bitrate="128k",
+):
+    files = [str(item).strip() for item in inputs or [] if str(item).strip()]
+    target = str(output or "").strip()
+    if not files:
+        raise ValueError("请先选择输入视频")
+    if not target:
+        raise ValueError("请设置输出文件")
+    normalized = str(mode or "convert").strip().lower()
+    options = dict(
+        codec=codec,
+        crf=crf,
+        preset=preset,
+        width=width,
+        height=height,
+        fps=fps,
+        no_audio=no_audio,
+        reencode=reencode,
+        audio_bitrate=audio_bitrate,
+    )
+    if normalized == "merge" or len(files) == 1:
+        return [build_video_cli_args(normalized, files, target, **options)]
+    outputs = _video_batch_outputs(files, target)
+    return [
+        build_video_cli_args("convert", [source], dest, **options)
+        for source, dest in zip(files, outputs)
+    ]
+
+
 def worker_command(token: str, cli_args):
     if getattr(sys, "frozen", False):
         return [sys.executable or token, *cli_args]
@@ -970,6 +1046,11 @@ class CrawlerWindow(QMainWindow):
         self._hidden_log_size = 0
         self.search_worker = None
         self.video_worker = None
+        self._video_tasks = []
+        self._video_task_index = 0
+        self._video_success = 0
+        self._video_failed = 0
+        self._video_stopping = False
         self._search_output_chunks = []
         self._search_results = []
         self._preview_cache = {}
@@ -1347,7 +1428,7 @@ class CrawlerWindow(QMainWindow):
         layout.addWidget(_make_label("视频处理", "pageTitle"))
         layout.addWidget(
             _make_label(
-                "使用 C++ 原生处理器转码、转换格式或合并视频：可指定任意视频文件，设置编码、分辨率、帧率与输出格式。",
+                "使用 C++ 原生处理器转码、转换格式或合并视频：可一次选择多个视频，转码时逐个输出到目标目录，合并时按列表顺序拼接。",
                 "hint",
             )
         )
@@ -1383,7 +1464,7 @@ class CrawlerWindow(QMainWindow):
         form.addRow("", self._layout_widget(buttons))
         self.video_output_edit = QLineEdit()
         self.video_output_edit.setPlaceholderText(
-            "输出文件路径（扩展名决定格式，如 .mp4 / .webm / .mkv）"
+            "输出文件路径（扩展名决定格式；批量转码时按该目录与扩展名生成 原名_processed 文件）"
         )
         form.addRow(
             "输出文件",
@@ -1545,8 +1626,8 @@ class CrawlerWindow(QMainWindow):
             for index in range(self.video_source_list.count())
         ]
 
-    def video_cli_args(self):
-        return build_video_cli_args(
+    def video_cli_tasks(self):
+        return build_video_cli_plan(
             self.video_mode_combo.currentData(),
             self._video_collect_inputs(),
             self.video_output_edit.text(),
@@ -1560,6 +1641,9 @@ class CrawlerWindow(QMainWindow):
             reencode=self.video_reencode_check.isChecked(),
             audio_bitrate=self.video_audio_bitrate_combo.currentData(),
         )
+
+    def video_cli_args(self):
+        return self.video_cli_tasks()[0]
 
     def _set_video_busy(self, busy: bool):
         self.video_start_btn.setEnabled(not busy)
@@ -1588,46 +1672,113 @@ class CrawlerWindow(QMainWindow):
             self.video_status_label.setText("视频处理正在进行中…")
             return
         try:
-            cli_args = self.video_cli_args()
+            tasks = self.video_cli_tasks()
         except ValueError as exc:
             self.video_status_label.setText(f"无法开始: {exc}")
             return
-        argv = worker_command(DEFAULT_TOOL, cli_args)
         self.video_log_view.clear()
-        self.video_log_view.appendPlainText("$ " + format_cmd_for_log(argv))
+        self._video_tasks = list(tasks)
+        self._video_task_index = 0
+        self._video_success = 0
+        self._video_failed = 0
+        self._video_stopping = False
         self.video_status_label.setText("视频处理中…")
         self._set_video_busy(True)
+        if len(self._video_tasks) > 1:
+            self.video_log_view.appendPlainText(f"共 {len(self._video_tasks)} 个视频任务")
+        self._start_next_video_task()
+
+    def _start_next_video_task(self):
+        if self._video_task_index >= len(self._video_tasks):
+            self._finish_video_batch()
+            return
+        cli_args = self._video_tasks[self._video_task_index]
+        argv = worker_command(DEFAULT_TOOL, cli_args)
+        if len(self._video_tasks) > 1:
+            self.video_log_view.appendPlainText(
+                f"[{self._video_task_index + 1}/{len(self._video_tasks)}]"
+            )
+        self.video_log_view.appendPlainText("$ " + format_cmd_for_log(argv))
         worker = CrawlWorker(argv, cwd=HERE)
         worker.outputText.connect(self._on_video_output)
         worker.taskFinished.connect(self._on_video_finished)
         self.video_worker = worker
         worker.start()
 
+    def _append_video_log(self, message: str):
+        text = self.video_log_view.toPlainText()
+        if text and not text.endswith("\n"):
+            self.video_log_view.appendPlainText("")
+        self.video_log_view.appendPlainText(message)
+
     def _on_video_output(self, text: str):
+        worker = self.video_worker
+        if worker is None:
+            return
+        sender = self.sender()
+        if sender is not None and sender is not worker:
+            return
         cursor = self.video_log_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText(text)
         self.video_log_view.setTextCursor(cursor)
         self.video_log_view.ensureCursorVisible()
 
-    def _on_video_finished(self, code: int, stopped: bool):
-        if stopped:
-            message = "视频处理已停止"
-        elif code == 0:
-            message = "视频处理完成"
+    def _finish_video_batch(self):
+        total = len(self._video_tasks)
+        last_code = getattr(self, "_video_last_code", 0)
+        if total <= 1:
+            if self._video_failed:
+                message = f"视频处理失败 (退出码 {last_code})"
+            else:
+                message = "视频处理完成"
+        elif self._video_failed == 0:
+            message = f"视频处理完成 (成功 {self._video_success} 个)"
+        elif self._video_success == 0:
+            message = f"视频处理失败 (失败 {self._video_failed} 个)"
         else:
-            message = f"视频处理失败 (退出码 {code})"
-        if self.video_log_view.toPlainText() and not self.video_log_view.toPlainText().endswith("\n"):
-            self.video_log_view.appendPlainText("")
-        self.video_log_view.appendPlainText(message)
+            message = (
+                f"视频处理完成 (成功 {self._video_success} 个，"
+                f"失败 {self._video_failed} 个)"
+            )
+        self._append_video_log(message)
         self.video_status_label.setText(message)
-        self.video_worker = None
         self._set_video_busy(False)
+
+    def _on_video_finished(self, code: int, stopped: bool):
+        worker = self.video_worker
+        if worker is None:
+            return
+        sender = self.sender()
+        if sender is not None and sender is not worker:
+            return
+        self.video_worker = None
+        self._video_last_code = code
+        if stopped or (self._video_stopping and code != 0):
+            self._video_tasks = []
+            self._video_stopping = False
+            message = "视频处理已停止"
+            self._append_video_log(message)
+            self.video_status_label.setText(message)
+            self._set_video_busy(False)
+            return
+        if code == 0:
+            self._video_success += 1
+        else:
+            self._video_failed += 1
+            self._append_video_log(f"任务失败 (退出码 {code})")
+        self._video_task_index += 1
+        if self._video_task_index < len(self._video_tasks):
+            self._start_next_video_task()
+            return
+        self._finish_video_batch()
 
     def _stop_video_process(self):
         worker = self.video_worker
         if worker is None:
             return
+        self._video_stopping = True
+        self._video_tasks = self._video_tasks[: self._video_task_index + 1]
         self.video_stop_btn.setEnabled(False)
         self.video_status_label.setText("正在停止…")
         worker.stop()

@@ -6,6 +6,7 @@
 - 新增 C++ 视频处理引擎 `native/videoproc.cpp`（编译为 `native/videoproc.exe`），调度 ffmpeg 完成视频转码、转换格式与合并：`convert` / `transcode` 支持指定编码、CRF、预设、缩放宽高、帧率、音频码率与去除音轨，`merge` 支持按顺序合并多个视频、`--reencode` 与 `--preset`，并在输出 `.mp4` / `.mov` / `.m4a` 时自动附加 AAC 与 faststart 参数；合并时自动解析绝对路径与 UTF-8 concat 列表，临时目录通过 RAII 清理。
 - 新增 `crawler/videoproc.py` 负责定位 `native/videoproc.exe` 与构造命令；`crawler/media.py` 的 `video convert` / `transcode` / `merge` 优先调用 C++ 引擎，exe 缺失或启动失败时自动回退原有纯 Python ffmpeg 流程。
 - CLI `video` 扩展 `transcode` 子命令，并为 `convert` / `merge` 增加 `--preset` 与 `--audio-bitrate` 选项；图形界面新增「视频」页（导航顺序「爬取 / 搜索 / 视频 / 设置」），支持添加 / 移除视频、选择输出路径、设置处理参数、开始 / 停止与实时日志。
+- 图形界面视频页支持一次选择多个视频进行批量转码 / 转格式：按列表顺序逐个处理，输出文件按输出目录与扩展名生成为 `原名_processed`，自动避免重名与覆盖源文件；单个任务失败后继续处理剩余视频并汇总成功 / 失败数量，停止时终止当前任务并跳过队列。
 - `native/build.bat` 同步编译 `videoproc.exe`，`CrawlerTool.spec` 自动打包已编译的 `videoproc.exe`；补充 C++ 命令构造、媒体层原生优先与回退、CLI 参数、GUI 视频页及真实转码合并回归用例。
 
 ### 修复
