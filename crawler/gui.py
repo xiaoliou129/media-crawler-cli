@@ -1337,9 +1337,12 @@ class CrawlerWindow(QMainWindow):
         return holder
 
     def _build_video_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        content.setObjectName("scrollContent")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 8, 8)
         layout.setSpacing(12)
         layout.addWidget(_make_label("视频处理", "pageTitle"))
         layout.addWidget(
@@ -1471,7 +1474,8 @@ class CrawlerWindow(QMainWindow):
         self.video_log_view.setPlaceholderText("视频处理日志会显示在这里")
         log_layout.addWidget(self.video_log_view)
         layout.addWidget(log_card, 1)
-        return page
+        scroll.setWidget(content)
+        return scroll
 
     def _layout_widget(self, layout):
         holder = QWidget()

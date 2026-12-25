@@ -874,10 +874,12 @@ def video_merge(args: argparse.Namespace) -> None:
             )
         except (OSError, RuntimeError):
             result = None
-        if result is not None:
+        if result is not None and result.returncode == 0:
             log(f"[合并] {len(args.files)} 个文件 -> {output}")
-            log("[完成] 合并成功。" if result.returncode == 0 else "[错误] 合并失败。")
+            log("[完成] 合并成功。")
             return
+        if result is not None:
+            log("[回退] C++ 合并失败，改用 ffmpeg 重试。")
     # mkdtemp 保证并发合并时临时目录不会因秒级时间戳相同而碰撞
     tmp_dir = Path(tempfile.mkdtemp(prefix=".crawlertool_merge_", dir=str(output.parent)))
     try:
@@ -937,11 +939,15 @@ def video_convert(args: argparse.Namespace) -> None:
             )
         except (OSError, RuntimeError):
             result = None
-        if result is not None:
+        if result is not None and result.returncode == 0:
             log(f"[转码] {args.input} -> {output}")
-            log("[完成] 转码成功。" if result.returncode == 0 else "[错误] 转码失败。")
+            log("[完成] 转码成功。")
             return
-    cmd = [ffmpeg, "-y", "-i", args.input, "-c:v", args.codec, "-crf", str(args.crf), "-preset", preset]
+        if result is not None:
+            log("[回退] C++ 转码失败，改用 ffmpeg 重试。")
+    cmd = [ffmpeg, "-y", "-i", args.input, "-c:v", args.codec]
+    if str(args.codec).lower() != "copy":
+        cmd += ["-crf", str(args.crf), "-preset", preset]
     if args.width and args.height:
         cmd += ["-vf", f"scale={args.width}:{args.height}"]
     elif args.width:

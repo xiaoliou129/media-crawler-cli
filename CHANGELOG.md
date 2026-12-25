@@ -9,6 +9,8 @@
 - `native/build.bat` 同步编译 `videoproc.exe`，`CrawlerTool.spec` 自动打包已编译的 `videoproc.exe`；补充 C++ 命令构造、媒体层原生优先与回退、CLI 参数、GUI 视频页及真实转码合并回归用例。
 
 ### 修复
+- 修复图形界面视频页在窗口较矮时表单控件被压缩重叠的问题：视频页改为滚动区域，各控件保持正常高度并可滚动查看。
+- C++ 视频转码 / 合并失败时自动回退到 ffmpeg 重试（`copy` 编码回退时不再附加 `-crf` / `-preset`），并补充失败回退与视频页滚动布局回归用例。
 - `stealth/stealth.js`：删除 `navigator.webdriver` 的自有 getter 伪造，仅删除原型属性，确保 `'webdriver' in navigator` 为 `false`；移除现代 Chrome 140 已不存在的 `chrome.csi` / `chrome.loadTimes` 补丁。
 - `stealth/tls_client.cpp`：移除 `Profile` 中未使用的 `accept` / `language` / `chromium` 字段；`Profile` 新增 `sec_ch_ua` / `sec_ch_ua_platform` / `sec_ch_ua_mobile`，`profile` 非空时自动注入并允许 `-H` 覆盖（仅 `chrome` 设置值）；新增 `kChromeHeaderOrder` 按 Chrome 顺序输出请求头，HTTP/1.1 `Host` 由 curl 自动置于首位，HTTP/2 `:authority` 位于第三个伪头。
 

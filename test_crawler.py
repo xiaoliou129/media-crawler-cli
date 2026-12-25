@@ -6966,6 +6966,49 @@ class TestVideoProcessing(unittest.TestCase):
             self.assertTrue(merge_mock.call_args.kwargs["reencode"])
             fallback_mock.assert_not_called()
 
+    def test_media_video_fallback_when_native_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out.mp4"
+            convert_args = argparse.Namespace(
+                input="in.mp4",
+                output=str(output),
+                codec="libx264",
+                crf=24,
+                preset="fast",
+                width=0,
+                height=0,
+                fps=0,
+                no_audio=False,
+                audio_bitrate="128k",
+            )
+            merge_args = argparse.Namespace(
+                files=["a.mp4", "b.mp4"],
+                output=str(output),
+                reencode=False,
+                crf=23,
+                preset="veryfast",
+            )
+            failed = mock.Mock(returncode=1)
+            ok = mock.Mock(returncode=0)
+            logs = []
+            with mock.patch.object(media_mod, "require_bin", return_value="ffmpeg.exe"), \
+                    mock.patch.object(media_mod.videoproc_mod, "available", return_value=True), \
+                    mock.patch.object(media_mod.videoproc_mod, "run_convert", return_value=failed), \
+                    mock.patch.object(media_mod.videoproc_mod, "run_merge", return_value=failed), \
+                    mock.patch.object(media_mod, "run_command", return_value=ok) as run_mock, \
+                    mock.patch.object(media_mod, "log", logs.append):
+                media_mod.video_convert(convert_args)
+                media_mod.video_merge(merge_args)
+            self.assertEqual(run_mock.call_count, 2)
+            convert_cmd = run_mock.call_args_list[0].args[0]
+            merge_cmd = run_mock.call_args_list[1].args[0]
+            self.assertEqual(convert_cmd[:2], ["ffmpeg.exe", "-y"])
+            self.assertEqual(merge_cmd[:5], ["ffmpeg.exe", "-y", "-f", "concat", "-safe"])
+            self.assertIn("[回退] C++ 转码失败，改用 ffmpeg 重试。", logs)
+            self.assertIn("[回退] C++ 合并失败，改用 ffmpeg 重试。", logs)
+            self.assertIn("[完成] 转码成功。", logs)
+            self.assertIn("[完成] 合并成功。", logs)
+
     def test_media_video_convert_fallback_when_native_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out.webm"
@@ -10024,6 +10067,8 @@ class TestGuiMetadata(unittest.TestCase):
                     win.nav.setCurrentRow(2)
                     app.processEvents()
                     self.assertEqual(win.detail_stack.currentIndex(), 2)
+                    self.assertIsInstance(win.detail_stack.widget(2), gui.QScrollArea)
+                    self.assertEqual(win.detail_stack.widget(2).widget().objectName(), "scrollContent")
                     self.assertEqual(win.video_mode_combo.currentData(), "convert")
                     self.assertEqual(win.video_codec_combo.currentData(), "libx264")
                     first = str(Path(tmp) / "a.mp4")

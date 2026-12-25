@@ -135,7 +135,7 @@ python -m PyInstaller --noconfirm --clean --distpath dist --workpath build\full 
 - **基础版**不内置 `yt-dlp`、`ffmpeg`：需要时把 `yt-dlp.exe`、`ffmpeg.exe`（及 `ffprobe.exe`）放到 exe 同目录，或放在 PATH；
 - **全依赖版**会把 `build_assets\` 下的 `ffmpeg.exe`、`ffprobe.exe`、`yt-dlp.exe` 一起打进 exe，下载后可直接使用；
 - `native/fastmedia.exe` 若已编译会一起打包（提速 HTML 解析）；没有也不影响使用；
-- `native/videoproc.exe` 若已编译会一起打包（C++ 视频转码 / 转格式 / 合并）；没有时自动回退纯 Python ffmpeg 流程；
+- `native/videoproc.exe` 若已编译会一起打包（C++ 视频转码 / 转格式 / 合并）；没有或运行失败时自动回退纯 Python ffmpeg 流程；
 - `native/wasmrun.exe` 若已编译也会一起打包（通用 WASM 执行）；没有时相关功能自动跳过；
 - 配置文件 `crawler_tool_config.json` 生成在 exe 同目录，换电脑拷贝整个 `dist` 目录即可；
 - 双击运行时加 `--wait` 可避免窗口一闪而过，例如 `CrawlerTool-full.exe --help --wait`。
