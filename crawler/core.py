@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import json
 import os
+import platform
 import re
 import shutil
 import ssl
@@ -32,7 +33,12 @@ __all__ = [
     "_bundle_dir",
     "APP_DIR",
     "BUNDLE_DIR",
+    "DATA_DIR_NAME",
+    "DATA_DIR",
+    "LEGACY_CONFIG_FILE",
     "CONFIG_FILE",
+    "VERSION_FILE",
+    "ensure_data_dir",
     "__version__",
     "DEFAULT_CONFIG",
     "DEBUG",
@@ -113,7 +119,11 @@ def _bundle_dir() -> Path:
 
 APP_DIR = _app_dir()
 BUNDLE_DIR = _bundle_dir()
-CONFIG_FILE = APP_DIR / "crawler_tool_config.json"
+DATA_DIR_NAME = "CrawlerTool_Data"
+DATA_DIR = APP_DIR / DATA_DIR_NAME
+LEGACY_CONFIG_FILE = APP_DIR / "crawler_tool_config.json"
+CONFIG_FILE = DATA_DIR / "crawler_tool_config.json"
+VERSION_FILE = DATA_DIR / "version.json"
 __version__ = "1.9.0"
 DEFAULT_CONFIG = {"ffmpeg": "", "ffprobe": "", "ffplay": ""}
 DEBUG = False
@@ -264,7 +274,38 @@ def load_config() -> dict[str, str]:
 
 
 def save_config(cfg: dict[str, str]) -> None:
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def ensure_data_dir() -> Path:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_FILE.exists() and LEGACY_CONFIG_FILE.exists():
+        try:
+            shutil.copy2(LEGACY_CONFIG_FILE, CONFIG_FILE)
+        except Exception:
+            pass
+    if not CONFIG_FILE.exists():
+        try:
+            save_config(dict(DEFAULT_CONFIG))
+        except Exception:
+            pass
+    info = {
+        "name": "CrawlerTool",
+        "version": __version__,
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+    }
+    text = json.dumps(info, ensure_ascii=False, indent=2)
+    try:
+        existing = ""
+        if VERSION_FILE.exists():
+            existing = VERSION_FILE.read_text(encoding="utf-8")
+        if existing != text:
+            VERSION_FILE.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+    return DATA_DIR
 
 
 def resolve_bin(name: str, cfg: dict[str, str] | None = None) -> str | None:

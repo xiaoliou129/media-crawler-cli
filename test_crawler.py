@@ -2858,6 +2858,59 @@ class TestConfig(unittest.TestCase):
             data = json.loads(cfg_file.read_text(encoding="utf-8"))
             self.assertEqual(data["ffprobe"], "C:/auto/ffprobe.exe")
 
+    def test_ensure_data_dir_creates_version_and_migrates_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "CrawlerTool_Data"
+            legacy = root / "crawler_tool_config.json"
+            cfg_file = data_dir / "crawler_tool_config.json"
+            version_file = data_dir / "version.json"
+            legacy.write_text(
+                json.dumps({"ffmpeg": "old/ffmpeg.exe"}), encoding="utf-8"
+            )
+            with mock.patch.object(core_mod, "DATA_DIR", data_dir), \
+                    mock.patch.object(core_mod, "CONFIG_FILE", cfg_file), \
+                    mock.patch.object(core_mod, "LEGACY_CONFIG_FILE", legacy), \
+                    mock.patch.object(core_mod, "VERSION_FILE", version_file):
+                result = core_mod.ensure_data_dir()
+                again = core_mod.ensure_data_dir()
+            self.assertEqual(result, data_dir)
+            self.assertEqual(again, data_dir)
+            self.assertTrue(data_dir.is_dir())
+            self.assertEqual(
+                json.loads(cfg_file.read_text(encoding="utf-8"))["ffmpeg"],
+                "old/ffmpeg.exe",
+            )
+            info = json.loads(version_file.read_text(encoding="utf-8"))
+            self.assertEqual(info["name"], "CrawlerTool")
+            self.assertEqual(info["version"], core_mod.__version__)
+            self.assertIn("python", info)
+            self.assertIn("platform", info)
+
+    def test_ensure_data_dir_creates_default_config_and_save_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "CrawlerTool_Data"
+            legacy = root / "missing.json"
+            cfg_file = data_dir / "crawler_tool_config.json"
+            version_file = data_dir / "version.json"
+            with mock.patch.object(core_mod, "DATA_DIR", data_dir), \
+                    mock.patch.object(core_mod, "CONFIG_FILE", cfg_file), \
+                    mock.patch.object(core_mod, "LEGACY_CONFIG_FILE", legacy), \
+                    mock.patch.object(core_mod, "VERSION_FILE", version_file):
+                core_mod.ensure_data_dir()
+            self.assertEqual(
+                json.loads(cfg_file.read_text(encoding="utf-8")),
+                core_mod.DEFAULT_CONFIG,
+            )
+            nested = root / "nested" / "cfg.json"
+            with mock.patch.object(core_mod, "CONFIG_FILE", nested):
+                core_mod.save_config({"ffmpeg": "ffmpeg.exe"})
+            self.assertEqual(
+                json.loads(nested.read_text(encoding="utf-8"))["ffmpeg"],
+                "ffmpeg.exe",
+            )
+
 
 # ============================ 打包 (PyInstaller) ============================
 class TestPackaging(unittest.TestCase):
@@ -8775,15 +8828,19 @@ class TestGuiMetadata(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_cli_no_args_routes_to_gui_and_args_keep_cli(self):
-        with mock.patch.object(cli_mod, "_launch_gui", return_value=0) as launch, \
+        with mock.patch.object(core_mod, "ensure_data_dir") as ensure, \
+                mock.patch.object(cli_mod, "_launch_gui", return_value=0) as launch, \
                 mock.patch.object(sys, "argv", ["CrawlerTool.py"]):
             cli_mod.main()
+        ensure.assert_called_once_with()
         launch.assert_called_once_with()
-        with mock.patch.object(cli_mod, "_launch_gui") as launch, \
+        with mock.patch.object(core_mod, "ensure_data_dir") as ensure, \
+                mock.patch.object(cli_mod, "_launch_gui") as launch, \
                 mock.patch.object(sys, "argv", ["CrawlerTool.py", "--version"]):
             with self.assertRaises(SystemExit) as caught:
                 cli_mod.main()
         self.assertEqual(caught.exception.code, 0)
+        ensure.assert_called_once_with()
         launch.assert_not_called()
         from types import ModuleType
 
@@ -8816,9 +8873,76 @@ class TestGuiMetadata(unittest.TestCase):
                 self.assertEqual(module.HERE, tmp)
                 self.assertEqual(module.DEFAULT_TOOL, str(exe))
                 self.assertEqual(
-                    module.STATE_FILE, str(Path(tmp) / ".crawler_gui_state_v2.json")
+                    module.STATE_FILE,
+                    str(Path(tmp) / "CrawlerTool_Data" / ".crawler_gui_state_v2.json"),
+                )
+                self.assertEqual(
+                    module.VERSION_FILE,
+                    str(Path(tmp) / "CrawlerTool_Data" / "version.json"),
                 )
                 self.assertEqual(module.CrawlWorker.__module__, "crawler_gui_frozen_probe")
+
+    def test_gui_startup_creates_data_dir_and_migrates_state(self):
+        gui = self.gui
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "CrawlerTool_Data"
+            legacy = root / ".crawler_gui_state_v2.json"
+            state = data_dir / ".crawler_gui_state_v2.json"
+            version = data_dir / "version.json"
+            legacy.write_text(
+                json.dumps({"settings": {"workers": 19}}), encoding="utf-8"
+            )
+            with mock.patch.object(gui, "DATA_DIR", str(data_dir)), \
+                    mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "LEGACY_STATE_FILE", str(legacy)), \
+                    mock.patch.object(gui, "VERSION_FILE", str(version)):
+                result = gui.ensure_data_dir()
+                again = gui.ensure_data_dir()
+            self.assertEqual(result, str(data_dir))
+            self.assertEqual(again, str(data_dir))
+            self.assertTrue(data_dir.is_dir())
+            self.assertEqual(
+                json.loads(state.read_text(encoding="utf-8"))["settings"]["workers"],
+                19,
+            )
+            info = json.loads(version.read_text(encoding="utf-8"))
+            self.assertEqual(info["name"], gui.APP_TITLE)
+            self.assertEqual(info["version"], gui.APP_VERSION)
+            self.assertIn("python", info)
+            self.assertIn("platform", info)
+
+            root2 = root / "second"
+            data_dir2 = root2 / "CrawlerTool_Data"
+            state2 = data_dir2 / ".crawler_gui_state_v2.json"
+            version2 = data_dir2 / "version.json"
+            with mock.patch.object(gui, "DATA_DIR", str(data_dir2)), \
+                    mock.patch.object(gui, "STATE_FILE", str(state2)), \
+                    mock.patch.object(gui, "LEGACY_STATE_FILE", str(root2 / "missing")), \
+                    mock.patch.object(gui, "VERSION_FILE", str(version2)):
+                gui.ensure_data_dir()
+            data = json.loads(state2.read_text(encoding="utf-8"))
+            self.assertEqual(data["settings"]["workers"], gui.DEFAULT_SETTINGS["workers"])
+            self.assertIn("cookie_profiles", data["settings"])
+
+    def test_gui_main_creates_startup_data_before_window(self):
+        gui = self.gui
+
+        class FakeApp:
+            @staticmethod
+            def instance():
+                return FakeApp()
+
+            def exec(self):
+                return 7
+
+        with mock.patch.object(gui, "ensure_data_dir") as ensure, \
+                mock.patch.object(gui, "QApplication", FakeApp), \
+                mock.patch.object(gui, "CrawlerWindow") as window_cls:
+            self.assertEqual(gui.main(), 7)
+        ensure.assert_called_once_with()
+        window_cls.assert_called_once_with()
+        window_cls.return_value.show.assert_called_once_with()
 
     def test_url_input_enter_submits_and_shift_enter_keeps_newline(self):
         from PyQt6.QtCore import Qt

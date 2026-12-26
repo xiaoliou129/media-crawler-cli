@@ -1513,6 +1513,10 @@ def _launch_gui() -> int:
 
 def main() -> None:
     global DEBUG
+    try:
+        core.ensure_data_dir()
+    except Exception:
+        pass
     if not sys.argv[1:]:
         _launch_gui()
         return

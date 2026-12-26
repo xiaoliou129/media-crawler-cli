@@ -1,5 +1,6 @@
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -53,6 +54,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_TITLE = "CrawlerTool"
+APP_VERSION = "1.9.0"
 
 
 def _app_dir():
@@ -63,7 +65,50 @@ def _app_dir():
 
 HERE = _app_dir()
 DEFAULT_TOOL = sys.executable if getattr(sys, "frozen", False) else os.path.join(HERE, "CrawlerTool.py")
-STATE_FILE = os.path.join(HERE, ".crawler_gui_state_v2.json")
+DATA_DIR_NAME = "CrawlerTool_Data"
+DATA_DIR = os.path.join(HERE, DATA_DIR_NAME)
+LEGACY_STATE_FILE = os.path.join(HERE, ".crawler_gui_state_v2.json")
+STATE_FILE = os.path.join(DATA_DIR, ".crawler_gui_state_v2.json")
+VERSION_FILE = os.path.join(DATA_DIR, "version.json")
+
+
+def ensure_data_dir():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not os.path.isfile(STATE_FILE):
+        try:
+            if os.path.isfile(LEGACY_STATE_FILE):
+                with open(LEGACY_STATE_FILE, "r", encoding="utf-8") as fh:
+                    raw = fh.read()
+            else:
+                raw = json.dumps(
+                    {"settings": {**DEFAULT_SETTINGS, "cookie_profiles": {}}},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            with open(STATE_FILE, "w", encoding="utf-8") as fh:
+                fh.write(raw)
+        except Exception:
+            pass
+    info = {
+        "name": APP_TITLE,
+        "version": APP_VERSION,
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+    }
+    text = json.dumps(info, ensure_ascii=False, indent=2)
+    try:
+        existing = ""
+        if os.path.isfile(VERSION_FILE):
+            with open(VERSION_FILE, "r", encoding="utf-8") as fh:
+                existing = fh.read()
+        if existing != text:
+            with open(VERSION_FILE, "w", encoding="utf-8") as fh:
+                fh.write(text)
+    except Exception:
+        pass
+    return DATA_DIR
+
+
 URL_RE = re.compile(
     r'https?://[^\s<>"\'`()\[\]{}（）【】「」『』《》，。；;、]+',
     re.IGNORECASE,
@@ -4205,6 +4250,10 @@ class CrawlerWindow(QMainWindow):
 
 
 def main():
+    try:
+        ensure_data_dir()
+    except Exception:
+        pass
     app = QApplication.instance()
     if app is None:
         app = QApplication(sys.argv)

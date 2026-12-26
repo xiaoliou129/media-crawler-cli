@@ -137,7 +137,7 @@ python -m PyInstaller --noconfirm --clean --distpath dist --workpath build\full 
 - `native/fastmedia.exe` 若已编译会一起打包（提速 HTML 解析）；没有也不影响使用；
 - `native/videoproc.exe` 若已编译会一起打包（C++ 视频转码 / 转格式 / 合并）；没有或运行失败时自动回退纯 Python ffmpeg 流程；
 - `native/wasmrun.exe` 若已编译也会一起打包（通用 WASM 执行）；没有时相关功能自动跳过；
-- 配置文件 `crawler_tool_config.json` 生成在 exe 同目录，换电脑拷贝整个 `dist` 目录即可；
+- 配置文件与版本信息生成在程序目录下的 `CrawlerTool_Data` 文件夹（`crawler_tool_config.json`、`version.json`、`.crawler_gui_state_v2.json`），启动时自动创建并迁移旧的 `crawler_tool_config.json` / GUI 状态文件，换电脑拷贝整个 `dist` 目录即可；
 - 双击运行时加 `--wait` 可避免窗口一闪而过，例如 `CrawlerTool-full.exe --help --wait`。
 
 ## 配置 ffmpeg
