@@ -120,6 +120,7 @@ def _copy_cookie_file(path, target_dir=None):
 def ensure_data_dir():
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(COOKIE_DIR, exist_ok=True)
+    os.makedirs(os.path.join(DATA_DIR, "bin"), exist_ok=True)
     if not os.path.isfile(STATE_FILE):
         try:
             if os.path.isfile(LEGACY_STATE_FILE):
@@ -4377,7 +4378,7 @@ class _UpdateManager(QObject):
         answer = QMessageBox.question(
             self._parent_window,
             "发现新版本",
-            f"{text}\n\n是否下载更新到程序目录？",
+            f"{text}\n\n是否下载更新到 CrawlerTool_Data/bin 目录？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )

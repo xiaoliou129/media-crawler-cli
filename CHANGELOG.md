@@ -8,7 +8,7 @@
 - CLI 公共参数新增 `--cookie-profile SITE=COOKIE`、`--cookie-profile-file SITE=PATH`、`--cookie-profile-browser SITE=BROWSER`（可重复）；`DownloadOptions` 新增 `cookie_profiles` 与 `for_site` / `for_url`，`auto` 按网址域名、`search` 按搜索来源自动选取对应网站的 Cookie，未配置时回退通用 Cookie；B 站搜索同步支持从 Cookie 文件合并 Cookie。
 - 补充多 Cookie 站点映射、自动识别、命令行参数与按网站选择 Cookie 的回归用例。
 - 图形界面导入或选择 Cookie 文件时自动复制到 `CrawlerTool_Data/cookies` 目录（重名文件自动追加序号，内容相同复用已有文件），启动时迁移状态中引用的外部 Cookie 文件。
-- 程序每次启动自动检查 yt-dlp 与 ffprobe 是否有新版：新增 `crawler/updater.py` 解析本地版本并对比 GitHub 最新 Release（yt-dlp 下载 `yt-dlp.exe`，ffprobe 从 `GyanD/codexffmpeg` essentials 压缩包提取 `bin/ffprobe.exe`），发现新版时 GUI 弹窗询问、交互式 CLI 提示输入是否下载；下载以临时文件原子替换到程序目录，自动更新配置中的旧 ffprobe 路径，下载后的工具优先于内置版本生效；离线或失败时静默跳过，可用 `CRAWLER_NO_UPDATE_CHECK=1` 关闭检查。
+- 程序每次启动自动检查 yt-dlp 与 ffprobe 是否有新版：新增 `crawler/updater.py` 解析本地版本并对比 GitHub 最新 Release（yt-dlp 下载 `yt-dlp.exe`，ffprobe 从 `GyanD/codexffmpeg` essentials 压缩包提取 `bin/ffprobe.exe`），发现新版时 GUI 弹窗询问、交互式 CLI 提示输入是否下载；下载以临时文件原子替换到 `CrawlerTool_Data/bin` 文件夹，自动更新配置中的旧 ffprobe 路径，下载后的工具优先于内置版本生效；离线或失败时静默跳过，可用 `CRAWLER_NO_UPDATE_CHECK=1` 关闭检查。
 - 补充版本解析与比较、Release 资产选择、离线跳过、原子下载、ffprobe 解压与配置切换、CLI / GUI 启动检查交互及打包版外部 yt-dlp 优先的回归用例（352 → 367）。
 
 ### 修复

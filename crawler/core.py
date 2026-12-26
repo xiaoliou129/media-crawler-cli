@@ -283,6 +283,7 @@ def save_config(cfg: dict[str, str]) -> None:
 def ensure_data_dir() -> Path:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     COOKIE_DIR.mkdir(parents=True, exist_ok=True)
+    (DATA_DIR / "bin").mkdir(parents=True, exist_ok=True)
     if not CONFIG_FILE.exists() and LEGACY_CONFIG_FILE.exists():
         try:
             shutil.copy2(LEGACY_CONFIG_FILE, CONFIG_FILE)
@@ -312,15 +313,14 @@ def ensure_data_dir() -> Path:
 
 
 def resolve_bin(name: str, cfg: dict[str, str] | None = None) -> str | None:
-    """按 手动配置 -> 程序目录/bin -> 随包目录 -> 桌面 ffmpeg 文件夹 -> PATH 查找。"""
+    """按 手动配置 -> 数据目录/bin -> 程序目录及 bin -> 随包目录及 bin -> 桌面 ffmpeg 文件夹 -> PATH 查找。"""
     if cfg is None:
         cfg = load_config()
     explicit = cfg.get(name, "")
     if explicit and Path(explicit).exists():
         return str(Path(explicit))
     exe = name + (".exe" if os.name == "nt" else "")
-    # 打包后可直接把 ffmpeg.exe 放在 exe 同目录 (或同目录的 bin 里)
-    for base in (APP_DIR, APP_DIR / "bin", BUNDLE_DIR, BUNDLE_DIR / "bin"):
+    for base in (DATA_DIR / "bin", APP_DIR, APP_DIR / "bin", BUNDLE_DIR, BUNDLE_DIR / "bin"):
         candidate = base / exe
         if candidate.is_file():
             return str(candidate)

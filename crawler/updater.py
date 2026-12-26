@@ -39,10 +39,11 @@ class UpdateError(RuntimeError):
 
 def target_path(name: str) -> Path:
     exe = ".exe" if os.name == "nt" else ""
+    folder = core.DATA_DIR / "bin"
     if name == "yt-dlp":
-        return core.APP_DIR / f"yt-dlp{exe}"
+        return folder / f"yt-dlp{exe}"
     if name == "ffprobe":
-        return core.APP_DIR / f"ffprobe{exe}"
+        return folder / f"ffprobe{exe}"
     raise UpdateError(f"未知工具: {name}")
 
 

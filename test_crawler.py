@@ -2883,6 +2883,7 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(again, data_dir)
             self.assertTrue(data_dir.is_dir())
             self.assertTrue(cookie_dir.is_dir())
+            self.assertTrue((data_dir / "bin").is_dir())
             self.assertEqual(
                 json.loads(cfg_file.read_text(encoding="utf-8"))["ffmpeg"],
                 "old/ffmpeg.exe",
@@ -2940,9 +2941,24 @@ class TestPackaging(unittest.TestCase):
             exe = root / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
             exe.write_text("x", encoding="utf-8")
             with mock.patch.object(core_mod, "APP_DIR", root), \
+                    mock.patch.object(core_mod, "DATA_DIR", root / "data"), \
                     mock.patch.object(core_mod, "BUNDLE_DIR", root / "bundle"), \
                     mock.patch.object(ct.shutil, "which", lambda name: None):
                 self.assertEqual(ct.resolve_bin("ffmpeg", {}), str(exe))
+
+    def test_resolve_bin_prefers_data_bin_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_exe = root / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+            data_exe = root / "data" / "bin" / app_exe.name
+            app_exe.write_text("old", encoding="utf-8")
+            data_exe.parent.mkdir(parents=True)
+            data_exe.write_text("new", encoding="utf-8")
+            with mock.patch.object(core_mod, "APP_DIR", root), \
+                    mock.patch.object(core_mod, "DATA_DIR", root / "data"), \
+                    mock.patch.object(core_mod, "BUNDLE_DIR", root / "bundle"), \
+                    mock.patch.object(ct.shutil, "which", lambda name: None):
+                self.assertEqual(ct.resolve_bin("ffmpeg", {}), str(data_exe))
 
     def test_ytdlp_command_frozen_uses_external_exe(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2951,6 +2967,7 @@ class TestPackaging(unittest.TestCase):
             exe.write_text("x", encoding="utf-8")
             with mock.patch.object(media_mod, "APP_DIR", root), \
                     mock.patch.object(media_mod, "BUNDLE_DIR", root), \
+                    mock.patch.object(media_mod, "DATA_DIR", root / "data"), \
                     mock.patch.object(ct.sys, "frozen", True, create=True):
                 self.assertEqual(ct.ytdlp_command(), [str(exe)])
                 # 找不到外部 yt-dlp 时不能回退到 sys.executable (否则会重新启动自身)
@@ -2969,8 +2986,23 @@ class TestPackaging(unittest.TestCase):
             exe.write_text("x", encoding="utf-8")
             with mock.patch.object(media_mod, "APP_DIR", root), \
                     mock.patch.object(media_mod, "BUNDLE_DIR", root), \
+                    mock.patch.object(media_mod, "DATA_DIR", root / "data"), \
                     mock.patch.object(ct.sys, "frozen", False, create=True):
                 self.assertEqual(ct.ytdlp_command(), [str(exe)])
+
+    def test_ytdlp_command_prefers_data_bin_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_exe = root / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+            data_exe = root / "data" / "bin" / app_exe.name
+            app_exe.write_text("old", encoding="utf-8")
+            data_exe.parent.mkdir(parents=True)
+            data_exe.write_text("new", encoding="utf-8")
+            with mock.patch.object(media_mod, "APP_DIR", root), \
+                    mock.patch.object(media_mod, "BUNDLE_DIR", root), \
+                    mock.patch.object(media_mod, "DATA_DIR", root / "data"), \
+                    mock.patch.object(ct.sys, "frozen", False, create=True):
+                self.assertEqual(ct.ytdlp_command(), [str(data_exe)])
 
 
 class TestUpdates(unittest.TestCase):
@@ -3110,12 +3142,12 @@ class TestUpdates(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ytdlp_target = root / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
-            ffprobe_target = root / (
+            ytdlp_target = root / "bin" / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+            ffprobe_target = root / "bin" / (
                 "ffprobe.exe" if os.name == "nt" else "ffprobe"
             )
             session = FakeSession()
-            with mock.patch.object(core_mod, "APP_DIR", root), \
+            with mock.patch.object(core_mod, "DATA_DIR", root), \
                     mock.patch.object(
                         updater_mod, "local_ytdlp_version", return_value="2026.12.06"
                     ), \
@@ -3141,7 +3173,7 @@ class TestUpdates(unittest.TestCase):
             self.assertTrue(ff_latest.called)
             self.assertFalse(session.closed)
 
-            with mock.patch.object(core_mod, "APP_DIR", root), \
+            with mock.patch.object(core_mod, "DATA_DIR", root), \
                     mock.patch.object(
                         updater_mod, "local_ytdlp_version", return_value="2026.12.12"
                     ), \
@@ -3158,7 +3190,7 @@ class TestUpdates(unittest.TestCase):
                     ):
                 self.assertEqual(updater_mod.check_updates(session=session), [])
 
-            with mock.patch.object(core_mod, "APP_DIR", root), \
+            with mock.patch.object(core_mod, "DATA_DIR", root), \
                     mock.patch.object(
                         updater_mod,
                         "local_ytdlp_version",
@@ -3178,7 +3210,7 @@ class TestUpdates(unittest.TestCase):
                 updates = updater_mod.check_updates(session=session)
             self.assertEqual([item["name"] for item in updates], ["ffprobe"])
 
-            with mock.patch.object(core_mod, "APP_DIR", root), \
+            with mock.patch.object(core_mod, "DATA_DIR", root), \
                     mock.patch.object(
                         updater_mod, "local_ytdlp_version", return_value="2026.12.06"
                     ), \
@@ -3253,7 +3285,7 @@ class TestUpdates(unittest.TestCase):
         progress = []
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with mock.patch.object(core_mod, "APP_DIR", root):
+            with mock.patch.object(core_mod, "DATA_DIR", root):
                 result = updater_mod.download_update(
                     {
                         "name": "yt-dlp",
@@ -3265,7 +3297,7 @@ class TestUpdates(unittest.TestCase):
                     timeout=3,
                     progress=lambda done, total: progress.append((done, total)),
                 )
-            target = root / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+            target = root / "bin" / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
             self.assertTrue(result["ok"])
             self.assertEqual(result["path"], str(target))
             self.assertIn("2026.12.12", result["message"])
@@ -3277,7 +3309,7 @@ class TestUpdates(unittest.TestCase):
             )
             self.assertFalse(session.closed)
             self.assertEqual(
-                [path.name for path in root.iterdir() if path.name.endswith(".part")],
+                [path.name for path in target.parent.iterdir() if path.name.endswith(".part")],
                 [],
             )
 
@@ -3305,7 +3337,7 @@ class TestUpdates(unittest.TestCase):
         session = Session()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with mock.patch.object(core_mod, "APP_DIR", root):
+            with mock.patch.object(core_mod, "DATA_DIR", root):
                 result = updater_mod.download_update(
                     {
                         "name": "yt-dlp",
@@ -3317,7 +3349,7 @@ class TestUpdates(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertIn("HTTP 500", result["message"])
             self.assertTrue(session.response.closed)
-            self.assertEqual(list(root.iterdir()), [])
+            self.assertEqual(list((root / "bin").iterdir()), [])
 
     def test_download_update_extracts_ffprobe_zip_and_activates_config(self):
         buffer = io.BytesIO()
@@ -3367,7 +3399,7 @@ class TestUpdates(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with mock.patch.object(core_mod, "APP_DIR", root), \
+            with mock.patch.object(core_mod, "DATA_DIR", root), \
                     mock.patch.object(core_mod, "CONFIG_FILE", config_file):
                 result = updater_mod.download_update(
                     {
@@ -3378,7 +3410,7 @@ class TestUpdates(unittest.TestCase):
                     },
                     session=session,
                 )
-            target = root / ("ffprobe.exe" if os.name == "nt" else "ffprobe")
+            target = root / "bin" / ("ffprobe.exe" if os.name == "nt" else "ffprobe")
             self.assertTrue(result["ok"])
             self.assertEqual(result["path"], str(target))
             self.assertIn("9.1", result["message"])
@@ -3388,7 +3420,7 @@ class TestUpdates(unittest.TestCase):
             self.assertEqual(config["ffmpeg"], "")
             self.assertTrue(session.response.closed)
             self.assertEqual(
-                [path.name for path in root.iterdir() if path.name.endswith(".part")],
+                [path.name for path in target.parent.iterdir() if path.name.endswith(".part")],
                 [],
             )
 
@@ -9468,6 +9500,7 @@ class TestGuiMetadata(unittest.TestCase):
             self.assertEqual(again, str(data_dir))
             self.assertTrue(data_dir.is_dir())
             self.assertTrue(cookie_dir.is_dir())
+            self.assertTrue((data_dir / "bin").is_dir())
             self.assertEqual(
                 json.loads(state.read_text(encoding="utf-8"))["settings"]["workers"],
                 19,
@@ -9649,7 +9682,7 @@ class TestGuiMetadata(unittest.TestCase):
             args = message_box.question.call_args.args
             self.assertIs(args[0], window)
             self.assertEqual(args[1], "发现新版本")
-            self.assertIn("是否下载更新到程序目录", args[2])
+            self.assertIn("是否下载更新到 CrawlerTool_Data/bin", args[2])
             self.assertIn("2026.12.12", args[2])
             self.assertEqual(args[3], 1)
             self.assertEqual(args[4], 0)

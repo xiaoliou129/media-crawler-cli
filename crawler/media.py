@@ -21,6 +21,7 @@ from . import videoproc as videoproc_mod
 from .core import (
     APP_DIR,
     BUNDLE_DIR,
+    DATA_DIR,
     DEFAULT_UA,
     DownloadOptions,
     DownloadResult,
@@ -1117,9 +1118,9 @@ def video_info(args: argparse.Namespace) -> None:
 
 
 def _ytdlp_candidates() -> list[Path]:
-    """yt-dlp 可执行文件的候选位置 (程序目录 / bin / 随包目录)。"""
+    """yt-dlp 可执行文件的候选位置 (数据目录/bin / 程序目录 / bin / 随包目录)。"""
     names = ("yt-dlp.exe", "yt-dlp")
-    dirs = (APP_DIR, APP_DIR / "bin", BUNDLE_DIR, BUNDLE_DIR / "bin")
+    dirs = (DATA_DIR / "bin", APP_DIR, APP_DIR / "bin", BUNDLE_DIR, BUNDLE_DIR / "bin")
     return [base / name for base in dirs for name in names]
 
 
