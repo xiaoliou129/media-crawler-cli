@@ -1134,10 +1134,10 @@ def ytdlp_available() -> bool:
 
 def ytdlp_command() -> list[str]:
     """返回调用 yt-dlp 的命令前缀; 打包成 exe 后只用外部 yt-dlp.exe。"""
+    for candidate in _ytdlp_candidates():
+        if candidate.is_file():
+            return [str(candidate)]
     if getattr(sys, "frozen", False):
-        for candidate in _ytdlp_candidates():
-            if candidate.is_file():
-                return [str(candidate)]
         found = shutil.which("yt-dlp")
         if found:
             return [found]

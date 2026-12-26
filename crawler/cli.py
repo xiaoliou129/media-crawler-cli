@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import replace
@@ -60,6 +61,7 @@ from .web import (
     scrape_page_media,
 )
 from . import wasm as wasm_mod
+from . import updater as updater_mod
 
 
 def log(msg: str) -> None:
@@ -1511,6 +1513,41 @@ def _launch_gui() -> int:
     return int(gui_main() or 0)
 
 
+def _check_startup_updates() -> None:
+    if os.environ.get("CRAWLER_NO_UPDATE_CHECK"):
+        return
+    try:
+        if not sys.stdin.isatty():
+            return
+    except Exception:
+        return
+    try:
+        updates = updater_mod.check_updates()
+    except Exception:
+        return
+    if not updates:
+        return
+    for update in updates:
+        log(updater_mod.format_update_line(update))
+    for update in updates:
+        name = str(update.get("name") or "")
+        latest = str(update.get("latest") or "")
+        try:
+            answer = input(f"是否下载 {name} {latest}? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            log("")
+            return
+        if answer not in ("y", "yes"):
+            continue
+        log(f"[更新] 正在下载 {name} {latest}...")
+        try:
+            result = updater_mod.download_update(update)
+        except Exception as exc:
+            log(f"[更新] 下载 {name} 失败: {exc}")
+            continue
+        log(updater_mod.format_download_result(result))
+
+
 def main() -> None:
     global DEBUG
     try:
@@ -1520,6 +1557,11 @@ def main() -> None:
     if not sys.argv[1:]:
         _launch_gui()
         return
+    if not any(arg in ("-h", "--help", "--version") for arg in sys.argv[1:]):
+        try:
+            _check_startup_updates()
+        except Exception:
+            pass
     argv = sys.argv[1:]
     wait = "--wait" in argv
     argv = [a for a in argv if a != "--wait"]

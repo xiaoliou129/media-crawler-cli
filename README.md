@@ -37,6 +37,7 @@ CrawlerTool-full.exe scan "https://example.com/watch/12345"
 - **music** 通过 yt-dlp 下载音乐，自动提取音频并写入标签和封面
 - **config** 查看 / 设置 ffmpeg、ffprobe、ffplay 路径
 - **deps** 检查第三方依赖是否齐全（只检查，不自动安装）
+- **启动更新检查** 每次启动图形界面或交互式命令行时检查 yt-dlp 与 ffprobe 是否有新版（数据源为 GitHub Releases），发现新版会提示并询问是否下载到程序目录；下载后的 `yt-dlp.exe` / `ffprobe.exe` 优先于内置版本生效，设置环境变量 `CRAWLER_NO_UPDATE_CHECK=1` 可关闭检查
 - **图形界面** 不传参数运行时自动启动 PyQt6 桌面界面：左侧导航切换「爬取 / 搜索 / 视频 / 设置」，右侧详情区带自上而下切换动画；爬取页支持粘贴网址或分享口令、回车或点击确定开始，实时显示下载进度与日志，下载/分析在独立线程运行并可随时停止；输入抖音主页或 B 站合集 / 多 P 链接时先展示可下载作品列表，可全选、取消全选或自由勾选后仅下载所选视频，粘贴 GitHub 仓库或 Release 链接会自动下载当前系统安装包；搜索页可按关键词在 B 站 / 抖音 / 爱奇艺 / 网易云音乐 / QQ 音乐 / 酷狗音乐搜索视频、图片与音乐，也可选择 GitHub Releases / 软件搜索仓库并列出各个 Release 版本（显示版本号、预发布标记与当前系统推荐安装包，可勾选要下载的版本后直接下载）；支持停止搜索、搜索中禁止清空；右侧内置封面 / 图片预览面板（异步加载并缓存，选择结果即显示，图片结果优先展示原图并支持 WebP 兜底解码与上一张/下一张切换），支持全选/取消全选、在浏览器打开、双击预览、结果列表右键菜单（打开 / 复制链接 / 单条下载）以及将勾选结果直接加入并发下载；视频页可一次选择多个视频：转码 / 转格式时逐个批量处理并按输出目录与扩展名生成 `原名_processed` 文件，也可在「输出名称」中自定义文件名或使用 `{name}` / `{index}` 模板；合并时按列表顺序拼接；支持编码、CRF、预设、缩放宽高、帧率、去音轨、音频码率与合并前重新编码等选项；日志自动过滤 ffmpeg 进度与横幅避免刷屏，提前停止或失败会删除未完成的输出，并禁止输出覆盖输入视频；设置页可按网站管理 Cookie（一次导入多个 Cookie 文件并按域名自动识别网站，支持通用 / 抖音 / 哔哩哔哩 / 爱奇艺 / 网易云音乐 / QQ 音乐 / 酷狗音乐，可在网站下拉框或已配置列表中切换对应 Cookie）、下载线程数、分块连接数、输出目录、限速、超时、重试、视频/图片/音频格式、代理、UA、TLS 与设备指纹、自定义请求头及调试开关，配置自动保存；支持蓝白 / 纯白 / 深色主题即时切换与自定义无边框标题栏
 
 ## 环境要求
@@ -78,6 +79,7 @@ crawler/
 ├── downloader.py  文件下载引擎（分块、续传、限速）与 file 子命令
 ├── images.py      网页图片提取、并发下载与 images 子命令
 ├── media.py       视频/音频（ffmpeg、yt-dlp）与 video / music 子命令
+├── updater.py     启动时检查 yt-dlp / ffprobe 更新并下载安装
 ├── videoproc.py   C++ 视频处理引擎 (native/videoproc.exe) 的调用与命令构造
 ├── cookies.py     Cookie 文件转换与解析
 ├── headers.py     统一浏览器身份与请求头 (UA / Referer / sec-ch-ua)
@@ -139,6 +141,10 @@ python -m PyInstaller --noconfirm --clean --distpath dist --workpath build\full 
 - `native/wasmrun.exe` 若已编译也会一起打包（通用 WASM 执行）；没有时相关功能自动跳过；
 - 配置文件与版本信息生成在程序目录下的 `CrawlerTool_Data` 文件夹（`crawler_tool_config.json`、`version.json`、`.crawler_gui_state_v2.json`，Cookie 文件自动复制到其 `cookies` 子文件夹），启动时自动创建并迁移旧的 `crawler_tool_config.json` / GUI 状态文件与外部 Cookie 文件，换电脑拷贝整个 `dist` 目录即可；
 - 双击运行时加 `--wait` 可避免窗口一闪而过，例如 `CrawlerTool-full.exe --help --wait`。
+
+## 自动检查工具更新
+
+程序每次启动都会在后台检查 yt-dlp 与 ffprobe 是否有新版：yt-dlp 从 `yt-dlp/yt-dlp` 获取最新 `yt-dlp.exe`，ffprobe 从 `GyanD/codexffmpeg` 获取最新 essentials 压缩包并提取 `bin/ffprobe.exe`。图形界面会在窗口打开后弹窗询问是否下载，交互式命令行会在启动后提示输入 `y` / `N`；下载采用临时文件原子替换，保存到程序目录（`CrawlerTool_Data` 同级），并自动让配置中的旧 ffprobe 路径指向新文件。离线、超时或检查失败时静默跳过，不影响正常使用；设置环境变量 `CRAWLER_NO_UPDATE_CHECK=1` 可关闭启动检查。
 
 ## 配置 ffmpeg
 

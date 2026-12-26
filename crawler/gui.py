@@ -15,12 +15,15 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
+from PyQt6 import QtWidgets
 from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
+    QObject,
     QParallelAnimationGroup,
     QPropertyAnimation,
     QThread,
+    QTimer,
     Qt,
     pyqtSignal,
 )
@@ -4330,6 +4333,107 @@ class CrawlerWindow(QMainWindow):
         event.accept()
 
 
+def _load_updater():
+    from crawler import updater
+
+    return updater
+
+
+class _UpdateManager(QObject):
+    checkFinished = pyqtSignal(object)
+    downloadFinished = pyqtSignal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._parent_window = parent
+        self._started = False
+        self.checkFinished.connect(self._on_check_finished)
+        self.downloadFinished.connect(self._on_download_finished)
+
+    def start(self):
+        if self._started:
+            return
+        self._started = True
+        threading.Thread(target=self._check_worker, daemon=True).start()
+
+    def _check_worker(self):
+        updates = []
+        try:
+            updates = _load_updater().check_updates()
+        except Exception:
+            updates = []
+        try:
+            self.checkFinished.emit(updates)
+        except Exception:
+            pass
+
+    def _on_check_finished(self, updates):
+        if not updates:
+            return
+        try:
+            text = _load_updater().format_update_prompt(updates)
+        except Exception:
+            return
+        answer = QMessageBox.question(
+            self._parent_window,
+            "发现新版本",
+            f"{text}\n\n是否下载更新到程序目录？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        status = getattr(self._parent_window, "status_label", None)
+        if status is not None:
+            try:
+                status.setText("正在下载更新…")
+            except Exception:
+                pass
+        threading.Thread(
+            target=self._download_worker, args=(list(updates),), daemon=True
+        ).start()
+
+    def _download_worker(self, updates):
+        results = []
+        try:
+            updater = _load_updater()
+            for update in updates:
+                results.append(updater.download_update(update))
+        except Exception as exc:
+            results.append(
+                {"ok": False, "name": "更新", "path": "", "message": str(exc)}
+            )
+        try:
+            self.downloadFinished.emit(results)
+        except Exception:
+            pass
+
+    def _on_download_finished(self, results):
+        try:
+            updater = _load_updater()
+            lines = [updater.format_download_result(item) for item in results]
+        except Exception:
+            lines = []
+        text = "\n".join(lines) or "更新未完成"
+        ok = any(bool(item.get("ok")) for item in results if isinstance(item, dict))
+        status = getattr(self._parent_window, "status_label", None)
+        if status is not None:
+            try:
+                status.setText("更新完成" if ok else "更新失败")
+            except Exception:
+                pass
+        QMessageBox.information(self._parent_window, "更新提示", text)
+
+
+def _start_gui_update_check(window):
+    if os.environ.get("CRAWLER_NO_UPDATE_CHECK"):
+        return None
+    manager = _UpdateManager(window)
+    setattr(window, "_update_manager", manager)
+    manager.start()
+    return manager
+
+
 def main():
     try:
         ensure_data_dir()
@@ -4340,6 +4444,8 @@ def main():
         app = QApplication(sys.argv)
     window = CrawlerWindow()
     window.show()
+    if isinstance(app, QtWidgets.QApplication):
+        QTimer.singleShot(0, lambda: _start_gui_update_check(window))
     return app.exec()
 
 

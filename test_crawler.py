@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -44,6 +45,7 @@ import crawler.recipes as recipes_mod  # noqa: E402
 import crawler.scanner as scanner_mod  # noqa: E402
 import crawler.search as search_mod  # noqa: E402
 import crawler.stealth as stealth_mod  # noqa: E402
+import crawler.updater as updater_mod
 import crawler.wasm as wasm_mod  # noqa: E402
 import crawler.web as web_mod  # noqa: E402
 import crawler.videoproc as videoproc_mod  # noqa: E402
@@ -51,6 +53,7 @@ from stealth import browser as browser_mod  # noqa: E402
 
 # 测试默认不启用 stealth, 避免意外联网; 相关用例会显式 patch。
 os.environ.setdefault("CRAWLER_STEALTH", "off")
+os.environ.setdefault("CRAWLER_NO_UPDATE_CHECK", "1")
 
 
 # ============================ 测试替身 ============================
@@ -2958,6 +2961,556 @@ class TestPackaging(unittest.TestCase):
     def test_ytdlp_command_unfrozen_uses_module(self):
         with mock.patch.object(ct.sys, "frozen", False, create=True):
             self.assertEqual(ct.ytdlp_command(), [ct.sys.executable, "-m", "yt_dlp"])
+
+    def test_ytdlp_command_unfrozen_prefers_program_dir_exe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+            exe.write_text("x", encoding="utf-8")
+            with mock.patch.object(media_mod, "APP_DIR", root), \
+                    mock.patch.object(media_mod, "BUNDLE_DIR", root), \
+                    mock.patch.object(ct.sys, "frozen", False, create=True):
+                self.assertEqual(ct.ytdlp_command(), [str(exe)])
+
+
+class TestUpdates(unittest.TestCase):
+    def test_version_parsing_and_ordering(self):
+        self.assertEqual(updater_mod.parse_ytdlp_version("2026.12.12"), "2026.12.12")
+        self.assertEqual(
+            updater_mod.parse_ytdlp_version("yt-dlp 2026.12.06"), "2026.12.06"
+        )
+        self.assertEqual(updater_mod.parse_ytdlp_version("no version"), "")
+        self.assertEqual(
+            updater_mod.parse_ffprobe_version("ffprobe version 9.0.2 Copyright"),
+            "9.0.2",
+        )
+        self.assertEqual(
+            updater_mod.parse_ffprobe_version(
+                "ffprobe version N-129876-gaf226e2171-20261211 Copyright"
+            ),
+            "N-129876-gaf226e2171-20261211",
+        )
+        self.assertEqual(
+            updater_mod.parse_ffprobe_version("ffprobe version 9.1-full_build"),
+            "9.1",
+        )
+        self.assertEqual(updater_mod.parse_ffprobe_version("no version"), "")
+        self.assertLess(
+            updater_mod.version_key("9.0.2"), updater_mod.version_key("9.1")
+        )
+        self.assertEqual(
+            updater_mod.version_key("9.1.0"), updater_mod.version_key("9.1")
+        )
+        self.assertEqual(updater_mod.version_key(""), ())
+
+    def test_latest_release_selection(self):
+        session = object()
+        calls = []
+
+        def fake_fetch(owner, repo, **kwargs):
+            calls.append((owner, repo, kwargs))
+            if repo == "yt-dlp":
+                return {
+                    "tag_name": "v2026.12.12",
+                    "published_at": "2026-12-13T00:00:00Z",
+                    "assets": [
+                        {
+                            "name": "yt-dlp",
+                            "browser_download_url": "https://x/yt-dlp",
+                            "size": 5,
+                        },
+                        {
+                            "name": "yt-dlp.exe",
+                            "browser_download_url": "https://x/yt-dlp.exe",
+                            "size": 10,
+                        },
+                    ],
+                }
+            return {
+                "tag_name": "9.1",
+                "published_at": "2026-11-20T06:57:57Z",
+                "assets": [
+                    {
+                        "name": "ffmpeg-9.1-full_build.zip",
+                        "browser_download_url": "https://x/full.zip",
+                        "size": 100,
+                    },
+                    {
+                        "name": "ffmpeg-9.1-essentials_build.zip",
+                        "browser_download_url": "https://x/essentials.zip",
+                        "size": 50,
+                    },
+                    {
+                        "name": "ffmpeg-9.1-essentials_build.7z",
+                        "browser_download_url": "https://x/essentials.7z",
+                        "size": 40,
+                    },
+                ],
+            }
+
+        with mock.patch.object(
+            updater_mod.github_mod, "fetch_release", side_effect=fake_fetch
+        ):
+            yt = updater_mod.latest_ytdlp_release(session=session, timeout=5)
+            ff = updater_mod.latest_ffprobe_release(session=session, timeout=5)
+        expected_yt = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
+        self.assertEqual(yt["name"], "yt-dlp")
+        self.assertEqual(yt["latest"], "2026.12.12")
+        self.assertEqual(yt["asset_name"], expected_yt)
+        self.assertEqual(yt["url"], f"https://x/{expected_yt}")
+        self.assertEqual(yt["size"], 10 if os.name == "nt" else 5)
+        self.assertEqual(ff["name"], "ffprobe")
+        self.assertEqual(ff["latest"], "9.1")
+        self.assertEqual(
+            ff["asset_name"], "ffmpeg-9.1-essentials_build.zip"
+        )
+        self.assertEqual(ff["url"], "https://x/essentials.zip")
+        self.assertEqual(calls[0][0:2], ("yt-dlp", "yt-dlp"))
+        self.assertEqual(calls[1][0:2], ("GyanD", "codexffmpeg"))
+        self.assertEqual(calls[0][2], {"session": session, "timeout": 5})
+        self.assertEqual(calls[1][2], {"session": session, "timeout": 5})
+        with mock.patch.object(
+            updater_mod.github_mod,
+            "fetch_release",
+            return_value={"tag_name": "1.0", "assets": []},
+        ):
+            with self.assertRaises(updater_mod.UpdateError):
+                updater_mod.latest_ytdlp_release(session=session)
+        with mock.patch.object(
+            updater_mod.github_mod,
+            "fetch_release",
+            return_value={"tag_name": "9.1", "assets": []},
+        ):
+            with self.assertRaises(updater_mod.UpdateError):
+                updater_mod.latest_ffprobe_release(session=session)
+
+    def test_check_updates_reports_and_handles_failures(self):
+        class FakeSession:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        yt_info = {
+            "name": "yt-dlp",
+            "latest": "2026.12.12",
+            "asset_name": "yt-dlp.exe",
+            "url": "https://x/yt",
+            "size": 10,
+            "published_at": "2026-12-13T00:00:00Z",
+        }
+        ff_info = {
+            "name": "ffprobe",
+            "latest": "9.1",
+            "asset_name": "ffmpeg-9.1-essentials_build.zip",
+            "url": "https://x/ff",
+            "size": 20,
+            "published_at": "2026-11-20T06:57:57Z",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ytdlp_target = root / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+            ffprobe_target = root / (
+                "ffprobe.exe" if os.name == "nt" else "ffprobe"
+            )
+            session = FakeSession()
+            with mock.patch.object(core_mod, "APP_DIR", root), \
+                    mock.patch.object(
+                        updater_mod, "local_ytdlp_version", return_value="2026.12.06"
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "local_ffprobe_version", return_value="9.0.2"
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "latest_ytdlp_release", return_value=yt_info
+                    ) as yt_latest, \
+                    mock.patch.object(
+                        updater_mod, "latest_ffprobe_release", return_value=ff_info
+                    ) as ff_latest:
+                updates = updater_mod.check_updates(session=session, timeout=2)
+            self.assertEqual([item["name"] for item in updates], ["yt-dlp", "ffprobe"])
+            self.assertEqual(updates[0]["current"], "2026.12.06")
+            self.assertEqual(updates[0]["latest"], "2026.12.12")
+            self.assertEqual(updates[0]["target"], str(ytdlp_target))
+            self.assertEqual(updates[1]["current"], "9.0.2")
+            self.assertEqual(updates[1]["latest"], "9.1")
+            self.assertEqual(updates[1]["target"], str(ffprobe_target))
+            self.assertEqual(updates[1]["url"], "https://x/ff")
+            self.assertTrue(yt_latest.called)
+            self.assertTrue(ff_latest.called)
+            self.assertFalse(session.closed)
+
+            with mock.patch.object(core_mod, "APP_DIR", root), \
+                    mock.patch.object(
+                        updater_mod, "local_ytdlp_version", return_value="2026.12.12"
+                    ), \
+                    mock.patch.object(
+                        updater_mod,
+                        "local_ffprobe_version",
+                        return_value="N-129876-gaf226e2171-20261211",
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "latest_ytdlp_release", return_value=yt_info
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "latest_ffprobe_release", return_value=ff_info
+                    ):
+                self.assertEqual(updater_mod.check_updates(session=session), [])
+
+            with mock.patch.object(core_mod, "APP_DIR", root), \
+                    mock.patch.object(
+                        updater_mod,
+                        "local_ytdlp_version",
+                        return_value="2026.12.12",
+                    ), \
+                    mock.patch.object(
+                        updater_mod,
+                        "local_ffprobe_version",
+                        return_value="N-129876-gaf226e2171-20260101",
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "latest_ytdlp_release", return_value=yt_info
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "latest_ffprobe_release", return_value=ff_info
+                    ):
+                updates = updater_mod.check_updates(session=session)
+            self.assertEqual([item["name"] for item in updates], ["ffprobe"])
+
+            with mock.patch.object(core_mod, "APP_DIR", root), \
+                    mock.patch.object(
+                        updater_mod, "local_ytdlp_version", return_value="2026.12.06"
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "local_ffprobe_version", return_value="9.0.2"
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "latest_ytdlp_release", return_value=yt_info
+                    ), \
+                    mock.patch.object(
+                        updater_mod,
+                        "latest_ffprobe_release",
+                        side_effect=updater_mod.UpdateError("offline"),
+                    ):
+                updates = updater_mod.check_updates(session=session)
+            self.assertEqual([item["name"] for item in updates], ["yt-dlp"])
+
+            owned = FakeSession()
+            with mock.patch.object(
+                core_mod, "make_session", return_value=owned
+            ) as make_session, \
+                    mock.patch.object(
+                        updater_mod, "local_ytdlp_version", return_value="2026.12.06"
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "local_ffprobe_version", return_value="9.0.2"
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "latest_ytdlp_release", return_value=yt_info
+                    ), \
+                    mock.patch.object(
+                        updater_mod, "latest_ffprobe_release", return_value=ff_info
+                    ):
+                updater_mod.check_updates(timeout=4)
+            make_session.assert_called_once_with(retries=0, timeout=4)
+            self.assertTrue(owned.closed)
+
+        with mock.patch.object(
+            core_mod, "make_session", side_effect=RuntimeError("no net")
+        ):
+            self.assertEqual(updater_mod.check_updates(), [])
+
+    def test_download_update_downloads_ytdlp_atomically(self):
+        class Response:
+            status_code = 200
+            headers = {"Content-Length": "10"}
+
+            def __init__(self):
+                self.closed = False
+
+            def iter_content(self, size):
+                yield b"hello"
+                yield b"world"
+
+            def close(self):
+                self.closed = True
+
+        class Session:
+            def __init__(self):
+                self.response = Response()
+                self.calls = []
+                self.closed = False
+
+            def get(self, url, stream=True, timeout=None):
+                self.calls.append((url, stream, timeout))
+                return self.response
+
+            def close(self):
+                self.closed = True
+
+        session = Session()
+        progress = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(core_mod, "APP_DIR", root):
+                result = updater_mod.download_update(
+                    {
+                        "name": "yt-dlp",
+                        "latest": "2026.12.12",
+                        "url": "https://x/yt-dlp.exe",
+                        "size": 10,
+                    },
+                    session=session,
+                    timeout=3,
+                    progress=lambda done, total: progress.append((done, total)),
+                )
+            target = root / ("yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["path"], str(target))
+            self.assertIn("2026.12.12", result["message"])
+            self.assertEqual(target.read_bytes(), b"helloworld")
+            self.assertEqual(progress, [(5, 10), (10, 10)])
+            self.assertTrue(session.response.closed)
+            self.assertEqual(
+                session.calls, [("https://x/yt-dlp.exe", True, 3)]
+            )
+            self.assertFalse(session.closed)
+            self.assertEqual(
+                [path.name for path in root.iterdir() if path.name.endswith(".part")],
+                [],
+            )
+
+    def test_download_update_reports_http_error_and_cleans_temp(self):
+        class Response:
+            status_code = 500
+            headers = {}
+
+            def __init__(self):
+                self.closed = False
+
+            def iter_content(self, size):
+                yield from ()
+
+            def close(self):
+                self.closed = True
+
+        class Session:
+            def __init__(self):
+                self.response = Response()
+
+            def get(self, url, stream=True, timeout=None):
+                return self.response
+
+        session = Session()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(core_mod, "APP_DIR", root):
+                result = updater_mod.download_update(
+                    {
+                        "name": "yt-dlp",
+                        "latest": "2026.12.12",
+                        "url": "https://x/yt-dlp.exe",
+                    },
+                    session=session,
+                )
+            self.assertFalse(result["ok"])
+            self.assertIn("HTTP 500", result["message"])
+            self.assertTrue(session.response.closed)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_download_update_extracts_ffprobe_zip_and_activates_config(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr(
+                "ffmpeg-9.1-essentials_build/bin/ffprobe.exe", b"new-probe"
+            )
+            archive.writestr(
+                "ffmpeg-9.1-essentials_build/README.txt", b"documentation"
+            )
+        payload = buffer.getvalue()
+
+        class Response:
+            status_code = 200
+            headers = {"Content-Length": str(len(payload))}
+
+            def __init__(self):
+                self.closed = False
+
+            def iter_content(self, size):
+                yield payload[:7]
+                yield payload[7:]
+
+            def close(self):
+                self.closed = True
+
+        class Session:
+            def __init__(self):
+                self.response = Response()
+
+            def get(self, url, stream=True, timeout=None):
+                return self.response
+
+        session = Session()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_file = root / "CrawlerTool_Data" / "crawler_tool_config.json"
+            config_file.parent.mkdir(parents=True)
+            old_probe = str(root / "old-ffprobe.exe")
+            config_file.write_text(
+                json.dumps(
+                    {
+                        "ffmpeg": "",
+                        "ffprobe": old_probe,
+                        "ffplay": "",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(core_mod, "APP_DIR", root), \
+                    mock.patch.object(core_mod, "CONFIG_FILE", config_file):
+                result = updater_mod.download_update(
+                    {
+                        "name": "ffprobe",
+                        "latest": "9.1",
+                        "url": "https://x/ffmpeg.zip",
+                        "size": len(payload),
+                    },
+                    session=session,
+                )
+            target = root / ("ffprobe.exe" if os.name == "nt" else "ffprobe")
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["path"], str(target))
+            self.assertIn("9.1", result["message"])
+            self.assertEqual(target.read_bytes(), b"new-probe")
+            config = json.loads(config_file.read_text(encoding="utf-8"))
+            self.assertEqual(config["ffprobe"], str(target))
+            self.assertEqual(config["ffmpeg"], "")
+            self.assertTrue(session.response.closed)
+            self.assertEqual(
+                [path.name for path in root.iterdir() if path.name.endswith(".part")],
+                [],
+            )
+
+    def test_startup_check_helpers_format_text(self):
+        update = {
+            "name": "yt-dlp",
+            "current": "",
+            "latest": "2026.12.12",
+        }
+        self.assertIn("未安装", updater_mod.format_update_line(update))
+        prompt = updater_mod.format_update_prompt([update])
+        self.assertIn("发现新版本", prompt)
+        self.assertIn("2026.12.12", prompt)
+        self.assertEqual(
+            updater_mod.format_download_result({"ok": False, "message": "失败"}),
+            "[更新] 失败",
+        )
+
+    def test_cli_startup_update_check_prompts_and_downloads(self):
+        updates = [
+            {
+                "name": "yt-dlp",
+                "current": "2026.12.06",
+                "latest": "2026.12.12",
+                "url": "https://x/y",
+            },
+            {
+                "name": "ffprobe",
+                "current": "9.0.2",
+                "latest": "9.1",
+                "url": "https://x/f",
+            },
+        ]
+        logs = []
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = True
+        download_result = {
+            "ok": True,
+            "name": "yt-dlp",
+            "path": "C:/yt-dlp.exe",
+            "message": "已更新 yt-dlp 到 2026.12.12: C:/yt-dlp.exe",
+        }
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CRAWLER_NO_UPDATE_CHECK", None)
+            with mock.patch.object(sys, "stdin", fake_stdin), \
+                    mock.patch.object(
+                        updater_mod, "check_updates", return_value=updates
+                    ), \
+                    mock.patch.object(
+                        updater_mod,
+                        "download_update",
+                        return_value=download_result,
+                    ) as download, \
+                    mock.patch("builtins.input", side_effect=["y", "n"]), \
+                    mock.patch.object(cli_mod, "log", side_effect=logs.append):
+                cli_mod._check_startup_updates()
+        download.assert_called_once_with(updates[0])
+        self.assertTrue(
+            any("当前 2026.12.06 -> 最新 2026.12.12" in line for line in logs)
+        )
+        self.assertTrue(
+            any("正在下载 yt-dlp 2026.12.12" in line for line in logs)
+        )
+        self.assertTrue(any("已更新 yt-dlp" in line for line in logs))
+        self.assertFalse(any("正在下载 ffprobe" in line for line in logs))
+
+    def test_cli_startup_update_check_skips_env_non_tty_and_errors(self):
+        with mock.patch.dict(
+            os.environ, {"CRAWLER_NO_UPDATE_CHECK": "1"}
+        ), mock.patch.object(updater_mod, "check_updates") as check:
+            cli_mod._check_startup_updates()
+        check.assert_not_called()
+
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = False
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CRAWLER_NO_UPDATE_CHECK", None)
+            with mock.patch.object(sys, "stdin", fake_stdin), \
+                    mock.patch.object(updater_mod, "check_updates") as check:
+                cli_mod._check_startup_updates()
+        check.assert_not_called()
+
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = True
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CRAWLER_NO_UPDATE_CHECK", None)
+            with mock.patch.object(sys, "stdin", fake_stdin), \
+                    mock.patch.object(
+                        updater_mod,
+                        "check_updates",
+                        side_effect=RuntimeError("offline"),
+                    ):
+                cli_mod._check_startup_updates()
+
+    def test_cli_main_runs_startup_check_for_commands_only(self):
+        parser = mock.Mock()
+        parser.parse_args.return_value = argparse.Namespace(
+            func=lambda args: 0, debug=False
+        )
+        with mock.patch.object(core_mod, "ensure_data_dir"), \
+                mock.patch.object(cli_mod, "build_parser", return_value=parser), \
+                mock.patch.object(cli_mod, "_check_startup_updates") as check, \
+                mock.patch.object(cli_mod, "_launch_gui") as launch, \
+                mock.patch.object(sys, "argv", ["CrawlerTool.py", "deps"]):
+            self.assertEqual(cli_mod.main(), 0)
+        check.assert_called_once_with()
+        launch.assert_not_called()
+
+        with mock.patch.object(core_mod, "ensure_data_dir"), \
+                mock.patch.object(cli_mod, "build_parser", return_value=parser), \
+                mock.patch.object(cli_mod, "_check_startup_updates") as check, \
+                mock.patch.object(sys, "argv", ["CrawlerTool.py", "--version"]):
+            self.assertEqual(cli_mod.main(), 0)
+        check.assert_not_called()
+
+        with mock.patch.object(core_mod, "ensure_data_dir"), \
+                mock.patch.object(cli_mod, "_check_startup_updates") as check, \
+                mock.patch.object(cli_mod, "_launch_gui", return_value=3) as launch, \
+                mock.patch.object(sys, "argv", ["CrawlerTool.py"]):
+            self.assertIsNone(cli_mod.main())
+        check.assert_not_called()
+        launch.assert_called_once_with()
 
 
 # ============================ 命令行解析 ============================
@@ -9017,6 +9570,162 @@ class TestGuiMetadata(unittest.TestCase):
         ensure.assert_called_once_with()
         window_cls.assert_called_once_with()
         window_cls.return_value.show.assert_called_once_with()
+
+    def test_gui_main_schedules_update_check_for_real_qapplication(self):
+        gui = self.gui
+
+        class FakeApplication:
+            @staticmethod
+            def instance():
+                return FakeApplication()
+
+            def exec(self):
+                return 5
+
+        with mock.patch.object(gui, "ensure_data_dir"), \
+                mock.patch.object(
+                    gui.QtWidgets, "QApplication", FakeApplication
+                ), \
+                mock.patch.object(gui, "QApplication", FakeApplication), \
+                mock.patch.object(gui, "CrawlerWindow") as window_cls, \
+                mock.patch.object(gui, "QTimer") as timer, \
+                mock.patch.object(gui, "_start_gui_update_check") as start:
+            self.assertEqual(gui.main(), 5)
+            window_cls.assert_called_once_with()
+            window_cls.return_value.show.assert_called_once_with()
+            timer.singleShot.assert_called_once()
+            delay, callback = timer.singleShot.call_args.args
+            self.assertEqual(delay, 0)
+            callback()
+            start.assert_called_once_with(window_cls.return_value)
+
+    def test_gui_startup_update_check_respects_env_and_starts(self):
+        gui = self.gui
+        window = mock.Mock()
+        with mock.patch.dict(
+            os.environ, {"CRAWLER_NO_UPDATE_CHECK": "1"}
+        ), mock.patch.object(gui, "_UpdateManager") as manager_cls:
+            self.assertIsNone(gui._start_gui_update_check(window))
+        manager_cls.assert_not_called()
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CRAWLER_NO_UPDATE_CHECK", None)
+            manager = mock.Mock()
+            with mock.patch.object(
+                gui, "_UpdateManager", return_value=manager
+            ) as manager_cls:
+                result = gui._start_gui_update_check(window)
+        self.assertIs(result, manager)
+        manager_cls.assert_called_once_with(window)
+        manager.start.assert_called_once_with()
+        self.assertIs(window._update_manager, manager)
+
+    def test_gui_update_manager_prompts_and_downloads_on_confirmation(self):
+        gui = self.gui
+        updates = [
+            {
+                "name": "yt-dlp",
+                "current": "2026.12.06",
+                "latest": "2026.12.12",
+            }
+        ]
+        fake = mock.Mock()
+        fake.format_update_prompt.return_value = (
+            "发现新版本：\n  yt-dlp: 2026.12.06 → 2026.12.12"
+        )
+        window = mock.Mock()
+        window.status_label = mock.Mock()
+        manager = gui._UpdateManager()
+        manager._parent_window = window
+        message_box = mock.Mock()
+        message_box.StandardButton.Yes = 1
+        message_box.StandardButton.No = 0
+        message_box.question.return_value = 0
+        with mock.patch.object(gui, "_load_updater", return_value=fake), \
+                mock.patch.object(gui, "QMessageBox", message_box), \
+                mock.patch.object(gui.threading, "Thread") as thread_cls:
+            manager._on_check_finished(updates)
+            message_box.question.assert_called_once()
+            args = message_box.question.call_args.args
+            self.assertIs(args[0], window)
+            self.assertEqual(args[1], "发现新版本")
+            self.assertIn("是否下载更新到程序目录", args[2])
+            self.assertIn("2026.12.12", args[2])
+            self.assertEqual(args[3], 1)
+            self.assertEqual(args[4], 0)
+            thread_cls.assert_not_called()
+            message_box.question.return_value = 1
+            manager._on_check_finished(updates)
+            thread_cls.assert_called_once()
+            kwargs = thread_cls.call_args.kwargs
+            self.assertEqual(kwargs["target"], manager._download_worker)
+            self.assertEqual(kwargs["args"], (updates,))
+            self.assertTrue(kwargs["daemon"])
+            thread_cls.return_value.start.assert_called_once_with()
+        window.status_label.setText.assert_called_once_with("正在下载更新…")
+        message_box.question.reset_mock()
+        with mock.patch.object(gui, "_load_updater", return_value=fake), \
+                mock.patch.object(gui, "QMessageBox", message_box), \
+                mock.patch.object(gui.threading, "Thread") as thread_cls:
+            manager._on_check_finished([])
+            message_box.question.assert_not_called()
+            thread_cls.assert_not_called()
+
+    def test_gui_update_manager_downloads_and_reports(self):
+        gui = self.gui
+        updates = [
+            {"name": "yt-dlp", "latest": "2026.12.12"},
+            {"name": "ffprobe", "latest": "9.1"},
+        ]
+        results = [
+            {
+                "ok": True,
+                "name": "yt-dlp",
+                "path": "x",
+                "message": "已更新 yt-dlp",
+            },
+            {
+                "ok": False,
+                "name": "ffprobe",
+                "path": "y",
+                "message": "下载失败",
+            },
+        ]
+        fake = mock.Mock()
+        fake.download_update.side_effect = results
+        fake.format_download_result.side_effect = (
+            lambda result: f"[更新] {result['message']}"
+        )
+        window = mock.Mock()
+        window.status_label = mock.Mock()
+        manager = gui._UpdateManager()
+        manager._parent_window = window
+        seen = []
+        manager.downloadFinished.connect(seen.append)
+        message_box = mock.Mock()
+        with mock.patch.object(gui, "_load_updater", return_value=fake), \
+                mock.patch.object(gui, "QMessageBox", message_box):
+            manager._download_worker(updates)
+            self.assertEqual(seen, [results])
+            self.assertEqual(
+                fake.download_update.call_args_list,
+                [mock.call(updates[0]), mock.call(updates[1])],
+            )
+            message_box.information.assert_called_once()
+            args = message_box.information.call_args.args
+            self.assertIs(args[0], window)
+            self.assertEqual(args[1], "更新提示")
+            self.assertIn("[更新] 已更新 yt-dlp", args[2])
+            self.assertIn("[更新] 下载失败", args[2])
+            window.status_label.setText.assert_called_once_with("更新完成")
+            message_box.information.reset_mock()
+            window.status_label.setText.reset_mock()
+            manager._on_download_finished(
+                [{"ok": False, "name": "ffprobe", "message": "again"}]
+            )
+            message_box.information.assert_called_once()
+            self.assertEqual(message_box.information.call_args.args[2], "[更新] again")
+            window.status_label.setText.assert_called_once_with("更新失败")
 
     def test_url_input_enter_submits_and_shift_enter_keeps_newline(self):
         from PyQt6.QtCore import Qt
