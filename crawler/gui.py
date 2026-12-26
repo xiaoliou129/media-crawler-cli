@@ -84,6 +84,8 @@ DEFAULT_SETTINGS = {
     "cookie": "",
     "cookie_file": "",
     "cookies_from_browser": "",
+    "cookie_site": "general",
+    "cookie_profiles": {},
     "proxy": "",
     "ua": "",
     "stealth": "auto",
@@ -94,6 +96,220 @@ DEFAULT_SETTINGS = {
     "theme": "blue",
     "debug": False,
 }
+COOKIE_SITE_LABELS = {
+    "general": "通用",
+    "douyin": "抖音",
+    "bilibili": "哔哩哔哩",
+    "iqiyi": "爱奇艺",
+    "netease": "网易云音乐",
+    "qq": "QQ 音乐",
+    "kugou": "酷狗音乐",
+}
+COOKIE_SITE_DOMAINS = {
+    "douyin": ("douyin.com", "iesdouyin.com", "snssdk.com", "bytedance.com", "amemv.com"),
+    "bilibili": ("bilibili.com", "b23.tv", "bilivideo.com", "hdslb.com", "bili2233.cn"),
+    "iqiyi": ("iqiyi.com", "qy.net", "71.am"),
+    "netease": ("music.163.com", "163.com", "126.com", "127.net"),
+    "qq": ("qq.com", "y.qq.com", "music.qq.com"),
+    "kugou": ("kugou.com",),
+}
+_COOKIE_SITE_ALIASES = {
+    "general": "general",
+    "common": "general",
+    "通用": "general",
+    "默认": "general",
+    "douyin": "douyin",
+    "dy": "douyin",
+    "抖音": "douyin",
+    "bilibili": "bilibili",
+    "bili": "bilibili",
+    "b站": "bilibili",
+    "哔哩哔哩": "bilibili",
+    "iqiyi": "iqiyi",
+    "爱奇艺": "iqiyi",
+    "netease": "netease",
+    "music163": "netease",
+    "163": "netease",
+    "网易云": "netease",
+    "网易云音乐": "netease",
+    "qq": "qq",
+    "qqmusic": "qq",
+    "qq音乐": "qq",
+    "kugou": "kugou",
+    "酷狗": "kugou",
+    "酷狗音乐": "kugou",
+}
+
+
+def cookie_site_options():
+    return [(label, key) for key, label in COOKIE_SITE_LABELS.items()]
+
+
+def normalize_cookie_site(site):
+    text = str(site or "").strip().lower()
+    if not text:
+        return "general"
+    if text in _COOKIE_SITE_ALIASES:
+        return _COOKIE_SITE_ALIASES[text]
+    for key, label in COOKIE_SITE_LABELS.items():
+        if text == label.lower():
+            return key
+    return "general"
+
+
+def cookie_site_label(site):
+    return COOKIE_SITE_LABELS.get(normalize_cookie_site(site), COOKIE_SITE_LABELS["general"])
+
+
+def cookie_site_for_url(url):
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    host = urlparse(text).hostname
+    if not host and "://" not in text:
+        host = urlparse("https://" + text).hostname
+    host = str(host or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    for site, domains in COOKIE_SITE_DOMAINS.items():
+        for domain in domains:
+            if host == domain or host.endswith("." + domain):
+                return site
+    return ""
+
+
+def cookie_site_for_source(source):
+    text = str(source or "").strip().lower()
+    if not text or text in ("all", "github"):
+        return ""
+    site = normalize_cookie_site(text)
+    if site != "general" or text in ("general", "common", "通用"):
+        return site
+    return ""
+
+
+def _cookie_file_domains(path):
+    if not path:
+        return []
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return []
+    try:
+        raw = p.read_text(encoding="utf-8-sig", errors="ignore")
+    except Exception:
+        return []
+    domains = set()
+    if raw.lstrip()[:1] in ("[", "{"):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return []
+        if isinstance(data, dict):
+            data = data.get("cookies", data)
+        if not isinstance(data, list):
+            return []
+        for item in data:
+            if isinstance(item, dict) and str(item.get("name", "")).strip():
+                host = str(item.get("domain", "") or "").strip().lower().lstrip(".")
+                if host:
+                    domains.add(host)
+        return sorted(domains)
+    for line in raw.splitlines():
+        line = line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7 and parts[5].strip():
+            host = parts[0].strip().lower().lstrip(".")
+            if host:
+                domains.add(host)
+    return sorted(domains)
+
+
+def detect_cookie_site(path=None):
+    scores = {key: 0 for key in COOKIE_SITE_DOMAINS}
+    p = Path(str(path)) if path else None
+    names = []
+    domains = []
+    if p is not None:
+        names.extend([p.name.lower(), p.stem.lower()])
+        domains = _cookie_file_domains(str(p))
+    for domain in domains:
+        host = str(domain).lower().lstrip(".")
+        for site, site_domains in COOKIE_SITE_DOMAINS.items():
+            for pattern in site_domains:
+                if host == pattern or host.endswith("." + pattern):
+                    scores[site] += 3
+    hints = {
+        "douyin": ("douyin", "抖音", "snssdk"),
+        "bilibili": ("bilibili", "bili", "b站", "哔哩"),
+        "iqiyi": ("iqiyi", "爱奇艺", "qiyi"),
+        "netease": ("netease", "网易云", "music.163", "163music"),
+        "qq": ("qqmusic", "qq音乐", "cookies_qq", "cookie_qq", "y.qq"),
+        "kugou": ("kugou", "酷狗"),
+    }
+    for name in names:
+        if not name:
+            continue
+        candidates = (name, name.replace("_", "").replace("-", "").replace(" ", ""))
+        for site, words in hints.items():
+            for candidate in candidates:
+                for word in words:
+                    if word in candidate:
+                        scores[site] += 2
+                        break
+                else:
+                    continue
+                break
+    best = ""
+    best_score = 0
+    for site in COOKIE_SITE_DOMAINS:
+        score = scores.get(site, 0)
+        if score > best_score:
+            best = site
+            best_score = score
+    return best or "general"
+
+
+def _cookie_text_count(cookie):
+    count = 0
+    for part in str(cookie or "").split(";"):
+        if "=" in part and part.split("=", 1)[0].strip():
+            count += 1
+    return count
+
+
+def _cookie_file_count(path):
+    if not path:
+        return 0
+    p = Path(str(path)).expanduser()
+    if not p.is_file():
+        return 0
+    try:
+        raw = p.read_text(encoding="utf-8-sig", errors="ignore")
+        stripped = raw.lstrip()
+        if stripped[:1] in ("[", "{"):
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                data = data.get("cookies", data)
+            if isinstance(data, list):
+                return sum(
+                    1
+                    for item in data
+                    if isinstance(item, dict) and item.get("name")
+                )
+            return 0
+        return sum(
+            1
+            for line in raw.splitlines()
+            if line.strip()
+            and not line.lstrip().startswith("#")
+            and len(line.split("\t")) >= 7
+        )
+    except Exception:
+        return 0
 
 
 def extract_urls(text: str):
@@ -1137,7 +1353,7 @@ class UrlInput(QPlainTextEdit):
         self.setTabChangesFocus(True)
         self.setMinimumHeight(130)
         self.setPlaceholderText(
-            "输入网址或分享口令，可粘贴整段文本；按回车立即开始，Shift+Enter 换行"
+            "输入网址或分享口令；按回车立即开始，Shift+Enter 换行"
         )
 
     def insertFromMimeData(self, source):
@@ -1190,7 +1406,10 @@ class CrawlerWindow(QMainWindow):
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.resize(1180, 800)
         self.setMinimumSize(940, 620)
-        self.settings = dict(DEFAULT_SETTINGS)
+        self.settings = {**DEFAULT_SETTINGS, "cookie_profiles": {}}
+        self._cookie_profiles = {}
+        self._cookie_site = "general"
+        self._cookie_loading = False
         self.worker = None
         self._tasks = {}
         self._next_task_id = 1
@@ -1304,7 +1523,7 @@ class CrawlerWindow(QMainWindow):
         layout.addWidget(_make_label("爬取", "pageTitle"))
         layout.addWidget(
             _make_label(
-                "粘贴网址或分享口令，按回车或点击确定开始分析并下载；输入抖音主页或 B 站合集链接可先选择要下载的视频，粘贴 GitHub 仓库或 Release 链接会自动下载当前系统安装包。",
+                "粘贴网址或分享口令，按回车或点击确定开始分析并下载",
                 "hint",
             )
         )
@@ -1407,7 +1626,7 @@ class CrawlerWindow(QMainWindow):
         layout.addWidget(_make_label("搜索", "pageTitle"))
         layout.addWidget(
             _make_label(
-                "通过 B 站、抖音、爱奇艺、网易云音乐、QQ 音乐、酷狗音乐与 GitHub Releases 搜索视频、图片、音乐与软件版本，可勾选版本直接下载或在线预览。",
+                "通过 B 站、QQ 音乐 GitHub Releases等 搜索视频、图片、音乐与软件版本",
                 "hint",
             )
         )
@@ -1590,7 +1809,7 @@ class CrawlerWindow(QMainWindow):
         layout.addWidget(_make_label("视频处理", "pageTitle"))
         layout.addWidget(
             _make_label(
-                "使用 C++ 原生处理器转码、转换格式或合并视频：可一次选择多个视频，转码时逐个输出到目标目录，合并时按列表顺序拼接。",
+                "转码、转换格式或合并视频",
                 "hint",
             )
         )
@@ -2089,6 +2308,17 @@ class CrawlerWindow(QMainWindow):
 
         cookie_card, cookie_layout = self._card("Cookie 管理")
         cookie_form = self._form()
+        self.cookie_site_combo = _make_combo(cookie_site_options(), "general")
+        self.cookie_site_combo.currentIndexChanged.connect(self._on_cookie_site_changed)
+        cookie_form.addRow("Cookie 网站", self.cookie_site_combo)
+        self.cookie_profile_list = QListWidget()
+        self.cookie_profile_list.setObjectName("cookieProfileList")
+        self.cookie_profile_list.setMinimumHeight(92)
+        self.cookie_profile_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.cookie_profile_list.itemClicked.connect(self._on_cookie_profile_clicked)
+        cookie_form.addRow("已配置网站", self.cookie_profile_list)
         self.cookie_edit = QPlainTextEdit()
         self.cookie_edit.setFixedHeight(78)
         self.cookie_edit.setPlaceholderText("name=value; name2=value2")
@@ -2119,10 +2349,13 @@ class CrawlerWindow(QMainWindow):
         self.cookie_status_label = _make_label("未设置 Cookie", "statusLabel")
         cookie_footer.addWidget(self.cookie_status_label)
         cookie_footer.addStretch()
+        self.cookie_import_btn = QPushButton("导入多个 Cookie…")
+        self.cookie_import_btn.clicked.connect(self._import_cookie_files)
         self.cookie_validate_btn = QPushButton("校验 Cookie")
         self.cookie_validate_btn.clicked.connect(self._validate_cookie)
         self.cookie_clear_btn = QPushButton("清除 Cookie")
         self.cookie_clear_btn.clicked.connect(self._clear_cookie)
+        cookie_footer.addWidget(self.cookie_import_btn)
         cookie_footer.addWidget(self.cookie_validate_btn)
         cookie_footer.addWidget(self.cookie_clear_btn)
         cookie_layout.addLayout(cookie_footer)
@@ -2192,8 +2425,164 @@ class CrawlerWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(
             self, "选择 Cookie 文件", "", "Cookie 文件(*.txt *.json);;全部文件(*)"
         )
-        if path:
-            self.cookie_file_edit.setText(path)
+        if not path:
+            return
+        self._save_current_cookie_profile()
+        current = normalize_cookie_site(self._cookie_site)
+        detected = detect_cookie_site(path)
+        target = detected if current == "general" and detected != "general" else current
+        if target != current:
+            self._select_cookie_site(target, save_current=False)
+        self.cookie_file_edit.setText(path)
+        self._save_current_cookie_profile()
+        self._refresh_cookie_profile_list()
+        self._update_cookie_status()
+
+    def _save_current_cookie_profile(self, site=None):
+        if getattr(self, "_cookie_loading", False):
+            return
+        if not hasattr(self, "cookie_edit"):
+            return
+        key = normalize_cookie_site(site or self._cookie_site)
+        profile = {
+            "cookie": self.cookie_edit.toPlainText().strip(),
+            "cookie_file": self.cookie_file_edit.text().strip(),
+            "cookies_from_browser": self.cookie_browser_combo.currentData() or "",
+        }
+        if any(profile.values()):
+            self._cookie_profiles[key] = profile
+        else:
+            self._cookie_profiles.pop(key, None)
+
+    def _load_cookie_profile_into_widgets(self, site):
+        key = normalize_cookie_site(site)
+        profile = self._cookie_profiles.get(key) or {}
+        previous = self._cookie_loading
+        self._cookie_loading = True
+        try:
+            self.cookie_edit.setPlainText(str(profile.get("cookie", "")))
+            self.cookie_file_edit.setText(str(profile.get("cookie_file", "")))
+            browser = str(profile.get("cookies_from_browser", ""))
+            index = self.cookie_browser_combo.findData(browser)
+            self.cookie_browser_combo.blockSignals(True)
+            self.cookie_browser_combo.setCurrentIndex(index if index >= 0 else 0)
+            self.cookie_browser_combo.blockSignals(False)
+        finally:
+            self._cookie_loading = previous
+
+    def _select_cookie_site(self, site, save_current=True):
+        key = normalize_cookie_site(site)
+        if save_current:
+            self._save_current_cookie_profile()
+        self._cookie_site = key
+        index = self.cookie_site_combo.findData(key)
+        if index < 0:
+            index = 0
+            self._cookie_site = "general"
+        self._cookie_loading = True
+        self.cookie_site_combo.blockSignals(True)
+        self.cookie_site_combo.setCurrentIndex(index)
+        self.cookie_site_combo.blockSignals(False)
+        self._cookie_loading = False
+        self._load_cookie_profile_into_widgets(self._cookie_site)
+        self._refresh_cookie_profile_list()
+        self._update_cookie_status()
+
+    def _on_cookie_site_changed(self, _index=0):
+        if self._cookie_loading:
+            return
+        site = normalize_cookie_site(self.cookie_site_combo.currentData())
+        if site == self._cookie_site:
+            return
+        self._save_current_cookie_profile()
+        self._cookie_site = site
+        self._load_cookie_profile_into_widgets(site)
+        self._refresh_cookie_profile_list()
+        self._update_cookie_status()
+
+    def _on_cookie_profile_clicked(self, item):
+        if item is None:
+            return
+        site = item.data(Qt.ItemDataRole.UserRole)
+        if site:
+            self._select_cookie_site(str(site))
+
+    def _refresh_cookie_profile_list(self):
+        if not hasattr(self, "cookie_profile_list"):
+            return
+        self.cookie_profile_list.clear()
+        active_item = None
+        for label, key in cookie_site_options():
+            profile = self._cookie_profiles.get(key)
+            if not isinstance(profile, dict):
+                continue
+            if not any(
+                str(profile.get(field, "") or "").strip()
+                for field in ("cookie", "cookie_file", "cookies_from_browser")
+            ):
+                continue
+            cookie_count = _cookie_text_count(profile.get("cookie"))
+            file_count = _cookie_file_count(profile.get("cookie_file"))
+            details = []
+            if profile.get("cookie_file"):
+                details.append(Path(str(profile["cookie_file"])).name)
+            if profile.get("cookies_from_browser"):
+                browser = str(profile.get("cookies_from_browser"))
+                details.append("浏览器:" + browser)
+            if cookie_count:
+                details.append(f"字符串 {cookie_count} 条")
+            if file_count:
+                details.append(f"文件 {file_count} 条")
+            text = f"{label} · " + (" / ".join(details) if details else "已配置")
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            self.cookie_profile_list.addItem(item)
+            if key == self._cookie_site:
+                active_item = item
+        if active_item is not None:
+            self.cookie_profile_list.setCurrentItem(active_item)
+
+    def _import_cookie_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "导入多个 Cookie 文件",
+            "",
+            "Cookie 文件(*.txt *.json);;全部文件(*)",
+        )
+        if not paths:
+            return
+        self._save_current_cookie_profile()
+        current = normalize_cookie_site(self._cookie_site)
+        imported_sites = []
+        for raw in paths:
+            path = str(raw or "").strip()
+            if not path:
+                continue
+            site = detect_cookie_site(path)
+            if site == "general" and current != "general":
+                site = current
+            profile = self._cookie_profiles.setdefault(
+                site,
+                {"cookie": "", "cookie_file": "", "cookies_from_browser": ""},
+            )
+            profile["cookie_file"] = path
+            imported_sites.append(site)
+        if not imported_sites:
+            return
+        if (
+            current == "general"
+            and imported_sites[0] != "general"
+            and not self._cookie_profiles.get("general")
+        ):
+            target = imported_sites[0]
+        elif self._cookie_profiles.get(current):
+            target = current
+        else:
+            target = imported_sites[0]
+        self._select_cookie_site(target, save_current=False)
+        self.settings_status_label.setText(
+            f"已导入 {len(imported_sites)} 个 Cookie 文件"
+        )
 
     def _on_nav_changed(self, row: int):
         if row >= 0:
@@ -2256,6 +2645,22 @@ class CrawlerWindow(QMainWindow):
 
 
     def collect_settings(self):
+        self._save_current_cookie_profile()
+        profiles = {}
+        for site, values in self._cookie_profiles.items():
+            if not isinstance(values, dict):
+                continue
+            key = normalize_cookie_site(site)
+            item = {
+                "cookie": str(values.get("cookie", "") or "").strip(),
+                "cookie_file": str(values.get("cookie_file", "") or "").strip(),
+                "cookies_from_browser": str(
+                    values.get("cookies_from_browser", "") or ""
+                ).strip(),
+            }
+            if any(item.values()):
+                profiles[key] = item
+        active = profiles.get(self._cookie_site, {})
         data = {
             "output": self.output_edit.text().strip(),
             "workers": int(self.workers_spin.value()),
@@ -2268,9 +2673,11 @@ class CrawlerWindow(QMainWindow):
             "audio_format": self.audio_format_combo.currentData(),
             "audio_only": bool(self.audio_only_check.isChecked()),
             "dry_run": bool(self.dry_run_check.isChecked()),
-            "cookie": self.cookie_edit.toPlainText().strip(),
-            "cookie_file": self.cookie_file_edit.text().strip(),
-            "cookies_from_browser": self.cookie_browser_combo.currentData() or "",
+            "cookie": active.get("cookie", ""),
+            "cookie_file": active.get("cookie_file", ""),
+            "cookies_from_browser": active.get("cookies_from_browser", ""),
+            "cookie_site": self._cookie_site,
+            "cookie_profiles": profiles,
             "proxy": self.proxy_edit.text().strip(),
             "ua": self.ua_edit.text().strip(),
             "stealth": self.stealth_combo.currentData() or "auto",
@@ -2284,7 +2691,7 @@ class CrawlerWindow(QMainWindow):
         return data
 
     def _apply_settings_to_widgets(self):
-        settings = dict(DEFAULT_SETTINGS)
+        settings = {**DEFAULT_SETTINGS, "cookie_profiles": {}}
         settings.update(self.settings)
         self.output_edit.setText(str(settings["output"]))
         self.workers_spin.setValue(int(settings["workers"]))
@@ -2296,7 +2703,6 @@ class CrawlerWindow(QMainWindow):
             (self.video_format_combo, "video_format"),
             (self.image_format_combo, "image_format"),
             (self.audio_format_combo, "audio_format"),
-            (self.cookie_browser_combo, "cookies_from_browser"),
             (self.stealth_combo, "stealth"),
             (self.fingerprint_combo, "fingerprint"),
             (self.theme_combo, "theme"),
@@ -2307,8 +2713,47 @@ class CrawlerWindow(QMainWindow):
             combo.blockSignals(False)
         self.audio_only_check.setChecked(bool(settings["audio_only"]))
         self.dry_run_check.setChecked(bool(settings["dry_run"]))
-        self.cookie_edit.setPlainText(str(settings["cookie"]))
-        self.cookie_file_edit.setText(str(settings["cookie_file"]))
+        profiles = {}
+        raw_profiles = settings.get("cookie_profiles")
+        if isinstance(raw_profiles, dict):
+            for site, values in raw_profiles.items():
+                if not isinstance(values, dict):
+                    continue
+                key = normalize_cookie_site(site)
+                item = {
+                    "cookie": str(values.get("cookie", "") or "").strip(),
+                    "cookie_file": str(values.get("cookie_file", "") or "").strip(),
+                    "cookies_from_browser": str(
+                        values.get("cookies_from_browser", "") or ""
+                    ).strip(),
+                }
+                if any(item.values()):
+                    profiles[key] = item
+        legacy = {
+            "cookie": str(settings.get("cookie", "") or "").strip(),
+            "cookie_file": str(settings.get("cookie_file", "") or "").strip(),
+            "cookies_from_browser": str(
+                settings.get("cookies_from_browser", "") or ""
+            ).strip(),
+        }
+        if not profiles and any(legacy.values()):
+            profiles["general"] = legacy
+        active_site = normalize_cookie_site(settings.get("cookie_site"))
+        if active_site not in profiles and active_site != "general":
+            active_site = "general"
+        self._cookie_profiles = profiles
+        self._cookie_site = active_site
+        previous = self._cookie_loading
+        self._cookie_loading = True
+        try:
+            self.cookie_site_combo.blockSignals(True)
+            index = self.cookie_site_combo.findData(active_site)
+            self.cookie_site_combo.setCurrentIndex(index if index >= 0 else 0)
+            self.cookie_site_combo.blockSignals(False)
+            self._load_cookie_profile_into_widgets(active_site)
+        finally:
+            self._cookie_loading = previous
+        self._refresh_cookie_profile_list()
         self.proxy_edit.setText(str(settings["proxy"]))
         self.ua_edit.setText(str(settings["ua"]))
         self.stealth_js_check.setChecked(bool(settings["stealth_js"]))
@@ -2353,10 +2798,17 @@ class CrawlerWindow(QMainWindow):
                 ):
                     if auto.get(key) not in (None, ""):
                         payload[key] = auto[key]
-        merged = dict(DEFAULT_SETTINGS)
+        merged = {**DEFAULT_SETTINGS, "cookie_profiles": {}}
         for key, value in payload.items():
             if key in merged and value is not None:
-                merged[key] = value
+                if key == "cookie_profiles" and isinstance(value, dict):
+                    merged[key] = {
+                        site: dict(profile)
+                        for site, profile in value.items()
+                        if isinstance(profile, dict)
+                    }
+                else:
+                    merged[key] = value
         self.settings = merged
         self._apply_settings_to_widgets()
 
@@ -2379,43 +2831,14 @@ class CrawlerWindow(QMainWindow):
         self._update_cookie_status()
 
     def _reset_settings(self):
-        self.settings = dict(DEFAULT_SETTINGS)
+        self.settings = {**DEFAULT_SETTINGS, "cookie_profiles": {}}
         self._apply_settings_to_widgets()
         self.apply_theme(self.settings["theme"])
         self.settings_status_label.setText("已恢复默认设置")
 
     def _cookie_counts(self):
-        cookie = self.cookie_edit.toPlainText().strip()
-        count = 0
-        for part in cookie.split(";"):
-            if "=" in part and part.split("=", 1)[0].strip():
-                count += 1
-        file_count = 0
-        path = self.cookie_file_edit.text().strip()
-        if path and os.path.isfile(path):
-            try:
-                raw = Path(path).read_text(encoding="utf-8-sig", errors="ignore")
-                stripped = raw.lstrip()
-                if stripped[:1] in ("[", "{"):
-                    data = json.loads(raw)
-                    if isinstance(data, dict):
-                        data = data.get("cookies", data)
-                    if isinstance(data, list):
-                        file_count = sum(
-                            1
-                            for item in data
-                            if isinstance(item, dict) and item.get("name")
-                        )
-                else:
-                    file_count = sum(
-                        1
-                        for line in raw.splitlines()
-                        if line.strip()
-                        and not line.lstrip().startswith("#")
-                        and len(line.split("\t")) >= 7
-                    )
-            except Exception:
-                file_count = 0
+        count = _cookie_text_count(self.cookie_edit.toPlainText())
+        file_count = _cookie_file_count(self.cookie_file_edit.text().strip())
         return count, file_count
 
     def _update_cookie_status(self):
@@ -2428,7 +2851,20 @@ class CrawlerWindow(QMainWindow):
             parts.append(f"Cookie 文件 {file_count} 条")
         if browser:
             parts.append(f"浏览器来源 {self.cookie_browser_combo.currentText()}")
-        self.cookie_status_label.setText("；".join(parts) if parts else "未设置 Cookie")
+        label = cookie_site_label(self._cookie_site)
+        configured = []
+        for site, profile in self._cookie_profiles.items():
+            if isinstance(profile, dict) and any(
+                str(profile.get(field, "") or "").strip()
+                for field in ("cookie", "cookie_file", "cookies_from_browser")
+            ):
+                configured.append(cookie_site_label(site))
+        text = "；".join(parts) if parts else "未设置 Cookie"
+        if parts and (self._cookie_site != "general" or len(configured) > 1):
+            text = f"{label}：{text}"
+        if len(configured) > 1:
+            text += f"（已配置 {len(configured)} 个网站）"
+        self.cookie_status_label.setText(text)
 
     def _validate_cookie(self):
         count, file_count = self._cookie_counts()
@@ -2441,11 +2877,43 @@ class CrawlerWindow(QMainWindow):
             self.settings_status_label.setText("Cookie 校验：未发现有效条目")
 
     def _clear_cookie(self):
-        self.cookie_edit.clear()
-        self.cookie_file_edit.clear()
-        self.cookie_browser_combo.setCurrentIndex(0)
+        self._cookie_profiles.pop(self._cookie_site, None)
+        self._cookie_loading = True
+        try:
+            self.cookie_edit.clear()
+            self.cookie_file_edit.clear()
+            self.cookie_browser_combo.setCurrentIndex(0)
+        finally:
+            self._cookie_loading = False
+        self._refresh_cookie_profile_list()
         self._update_cookie_status()
         self.settings_status_label.setText("Cookie 已清除")
+
+    def _append_cookie_cli_args(self, args, settings):
+        profiles = settings.get("cookie_profiles") or {}
+        if not isinstance(profiles, dict):
+            profiles = {}
+        for _label, site in cookie_site_options():
+            profile = profiles.get(site)
+            if not isinstance(profile, dict):
+                continue
+            cookie = str(profile.get("cookie", "") or "").strip()
+            cookie_file = str(profile.get("cookie_file", "") or "").strip()
+            browser = str(profile.get("cookies_from_browser", "") or "").strip()
+            if site == "general":
+                if cookie:
+                    args.extend(["--cookie", cookie])
+                if cookie_file:
+                    args.extend(["--cookies-file", cookie_file])
+                if browser:
+                    args.extend(["--cookies-from-browser", browser])
+                continue
+            if cookie:
+                args.extend(["--cookie-profile", f"{site}={cookie}"])
+            if cookie_file:
+                args.extend(["--cookie-profile-file", f"{site}={cookie_file}"])
+            if browser:
+                args.extend(["--cookie-profile-browser", f"{site}={browser}"])
 
     def build_cli_args(
         self,
@@ -2491,12 +2959,7 @@ class CrawlerWindow(QMainWindow):
             args.extend(["--timeout", str(settings["timeout"])])
         if settings["retries"] != DEFAULT_SETTINGS["retries"]:
             args.extend(["--retries", str(settings["retries"])])
-        if settings["cookie"]:
-            args.extend(["--cookie", settings["cookie"]])
-        if settings["cookie_file"]:
-            args.extend(["--cookies-file", settings["cookie_file"]])
-        if settings["cookies_from_browser"]:
-            args.extend(["--cookies-from-browser", settings["cookies_from_browser"]])
+        self._append_cookie_cli_args(args, settings)
         if settings["proxy"]:
             args.extend(["--proxy", settings["proxy"]])
         if settings["ua"]:
@@ -2575,14 +3038,7 @@ class CrawlerWindow(QMainWindow):
             args.extend(["--timeout", str(settings["timeout"])])
         if settings["retries"] != DEFAULT_SETTINGS["retries"]:
             args.extend(["--retries", str(settings["retries"])])
-        if settings["cookie"]:
-            args.extend(["--cookie", settings["cookie"]])
-        if settings["cookie_file"]:
-            args.extend(["--cookies-file", settings["cookie_file"]])
-        if settings["cookies_from_browser"]:
-            args.extend(
-                ["--cookies-from-browser", settings["cookies_from_browser"]]
-            )
+        self._append_cookie_cli_args(args, settings)
         if settings["proxy"]:
             args.extend(["--proxy", settings["proxy"]])
         if settings["ua"]:

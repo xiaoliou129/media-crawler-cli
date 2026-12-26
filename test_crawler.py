@@ -650,6 +650,35 @@ class TestVideoDownloadUrls(unittest.TestCase):
         ok = self._run(["https://x/a.mp4", "https://x/b.mp4"], [0, 0], method="ffmpeg")
         self.assertTrue(ok)
 
+    def test_per_url_cookie_profiles(self):
+        opts = ct.DownloadOptions(
+            out_dir=self.out,
+            cookie_profiles={
+                "douyin": {"cookie": "dy=1"},
+                "qq": {"cookie": "qq=1"},
+            },
+        )
+        with mock.patch.object(
+                    media_mod,
+                    "run_command",
+                    lambda cmd, capture=False: (
+                        self.cmds.append(list(cmd))
+                        or subprocess.CompletedProcess(cmd, 0)
+                    ),
+                ), \
+                mock.patch.object(media_mod, "require_bin", lambda name: "ffmpeg"), \
+                mock.patch.object(media_mod, "_fetch_media_to_temp", lambda *a, **k: None), \
+                mock.patch.object(core_mod, "log", lambda msg: None):
+            ok = ct.video_download_urls(
+                ["https://www.douyin.com/video/1", "https://y.qq.com/a"],
+                opts,
+                method="ffmpeg",
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(self.cmds), 2)
+        self.assertIn("Cookie: dy=1", self.cmds[0][self.cmds[0].index("-headers") + 1])
+        self.assertIn("Cookie: qq=1", self.cmds[1][self.cmds[1].index("-headers") + 1])
+
     def test_missing_ffmpeg_does_not_abort_batch(self):
         calls: list[list[str]] = []
         attempts = {"n": 0}
@@ -2301,6 +2330,29 @@ class TestMusicDownload(unittest.TestCase):
             first[:-2] + ["--cookies-from-browser", "edge", "https://x/a", "https://x/b"],
         )
 
+    def test_per_url_cookie_profiles_split_downloads(self):
+        netease = self.out / "netease.txt"
+        qq = self.out / "qq.txt"
+        netease.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        qq.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        opts = ct.DownloadOptions(
+            out_dir=self.out,
+            cookie_profiles={
+                "netease": {"cookie_file": str(netease)},
+                "qq": {"cookie_file": str(qq)},
+            },
+        )
+        urls = [
+            "https://music.163.com/song?id=1",
+            "https://y.qq.com/n/ryqq/songDetail/000IiOz230VY2Z",
+        ]
+        self.assertTrue(self._run(urls=urls, opts=opts, ffprobe=False))
+        self.assertEqual(len(self.cmds), 2)
+        self.assertEqual(self.cmds[0][-1], urls[0])
+        self.assertEqual(self.cmds[1][-1], urls[1])
+        self.assertEqual(self.cmds[0][self.cmds[0].index("--cookies") + 1], str(netease))
+        self.assertEqual(self.cmds[1][self.cmds[1].index("--cookies") + 1], str(qq))
+
     def test_qq_music_missing_cookie_domain_retries_browser(self):
         cookie = self.out / "cookies.txt"
         cookie.write_text(
@@ -2534,6 +2586,89 @@ class TestCookieFile(unittest.TestCase):
             self.assertEqual(
                 ct.cookie_domains(str(Path(tmp) / "missing.txt")), []
             )
+
+    def test_cookie_site_mapping_and_detection(self):
+        self.assertEqual(ct.cookie_site_options()[0], ("通用", "general"))
+        self.assertIn(("抖音", "douyin"), ct.cookie_site_options())
+        self.assertEqual(ct.normalize_cookie_site("b站"), "bilibili")
+        self.assertEqual(ct.normalize_cookie_site("unknown"), "general")
+        self.assertEqual(ct.cookie_site_label("qq"), "QQ 音乐")
+        self.assertEqual(
+            ct.cookie_site_for_url("https://www.douyin.com/video/1"), "douyin"
+        )
+        self.assertEqual(
+            ct.cookie_site_for_url("https://y.qq.com/n/ryqq/songDetail/1"), "qq"
+        )
+        self.assertEqual(ct.cookie_site_for_url("https://example.com/x"), "")
+        self.assertEqual(ct.cookie_site_for_source("bilibili"), "bilibili")
+        self.assertEqual(ct.cookie_site_for_source("all"), "")
+        self.assertEqual(ct.cookie_site_for_source("github"), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dy = root / "cookies_douyin.json"
+            dy.write_text(
+                json.dumps([{"name": "sid", "value": "1", "domain": ".douyin.com"}]),
+                encoding="utf-8",
+            )
+            bili = root / "cookies.txt"
+            bili.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\tabc\n",
+                encoding="utf-8",
+            )
+            by_name = root / "qq_music.json"
+            by_name.write_text("[]", encoding="utf-8")
+            self.assertEqual(ct.detect_cookie_site(str(dy)), "douyin")
+            self.assertEqual(ct.detect_cookie_site(str(bili)), "bilibili")
+            self.assertEqual(ct.detect_cookie_site(str(by_name)), "qq")
+            self.assertEqual(ct.detect_cookie_site(text="kugou"), "kugou")
+            self.assertEqual(
+                ct.detect_cookie_site(str(root / "unknown.txt")), "general"
+            )
+
+    def test_merge_cookie_profiles_and_download_options_site_resolution(self):
+        profiles = ct.merge_cookie_profiles(
+            ["douyin=a=1; b=2"],
+            ["bilibili=c:\\bili.txt"],
+            ["qq=edge"],
+            base={"netease": {"cookie": "MUSIC_U=x"}, "empty": {"cookie": ""}},
+        )
+        self.assertEqual(profiles["douyin"]["cookie"], "a=1; b=2")
+        self.assertEqual(profiles["bilibili"]["cookie_file"], "c:\\bili.txt")
+        self.assertEqual(profiles["qq"]["cookies_from_browser"], "edge")
+        self.assertEqual(profiles["netease"]["cookie"], "MUSIC_U=x")
+        self.assertNotIn("empty", profiles)
+        parser = cli_mod.build_parser()
+        args = parser.parse_args([
+            "auto",
+            "https://www.douyin.com/video/1",
+            "--cookie-profile",
+            "douyin=sid=1",
+            "--cookie-profile-file",
+            "bilibili=C:/bili.txt",
+            "--cookie-profile-browser",
+            "qq=edge",
+        ])
+        opts = core_mod.DownloadOptions.from_args(args)
+        self.assertEqual(opts.cookie_profiles["douyin"]["cookie"], "sid=1")
+        dy = opts.for_url("https://www.douyin.com/video/1")
+        self.assertEqual(dy.cookie, "sid=1")
+        self.assertEqual(dy.cookie_profiles, {})
+        bili = opts.for_site("bilibili")
+        self.assertEqual(bili.cookie_file, "C:/bili.txt")
+        self.assertIsNone(bili.cookie)
+        unknown = opts.for_url("https://example.com/a")
+        self.assertIs(unknown, opts)
+        general_opts = core_mod.DownloadOptions.from_args(parser.parse_args([
+            "auto", "https://example.com/a", "--cookie-profile", "general=g=1",
+        ]))
+        self.assertEqual(general_opts.for_url("https://example.com/a").cookie, "g=1")
+        fallback = core_mod.DownloadOptions(
+            cookie="legacy=1",
+            cookie_profiles={"netease": {"cookie": "MUSIC_U=x"}},
+        )
+        self.assertEqual(fallback.for_url("https://y.qq.com/").cookie, "legacy=1")
+        self.assertEqual(fallback.for_site("netease").cookie, "MUSIC_U=x")
 
     def test_missing_file(self):
         missing = str(Path(tempfile.gettempdir()) / "definitely-not-here-cookies.json")
@@ -8576,6 +8711,55 @@ class TestSearch(unittest.TestCase):
         self.assertTrue(any("[GitHub Releases·软件]" in line for line in logs), logs)
         self.assertTrue(any("acme/tool v1.2.3" in line for line in logs), logs)
 
+    def test_search_uses_per_site_cookie_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bili = Path(tmp) / "bili.txt"
+            bili.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\tabc\n",
+                encoding="utf-8",
+            )
+            opts = core_mod.DownloadOptions(
+                stealth="off",
+                cookie_profiles={
+                    "bilibili": {"cookie_file": str(bili), "cookie": ""},
+                    "douyin": {"cookie": "sessionid=dy"},
+                },
+            )
+            captured = {}
+
+            def fake_get_json(url, session, timeout, stealth, **kwargs):
+                captured["bili_cookie"] = kwargs.get("cookie")
+                return {"result": []}
+
+            with mock.patch.object(
+                search_mod.bili_mod, "_get_json", side_effect=fake_get_json
+            ):
+                search_mod.search_bilibili(
+                    "测试",
+                    opts=opts.for_site("bilibili"),
+                    session=self._Session(),
+                )
+            self.assertEqual(captured["bili_cookie"], "SESSDATA=abc")
+            seen = {}
+
+            def fake_douyin(keyword, page=1, limit=20, *, kind="all", opts=None):
+                seen["douyin_cookie"] = opts.cookie if opts else ""
+                return []
+
+            def fake_bili(keyword, page=1, limit=20, *, kind="all", opts=None):
+                seen["bili_cookie_file"] = opts.cookie_file if opts else ""
+                return []
+
+            with mock.patch.object(search_mod, "search_douyin", fake_douyin), \
+                    mock.patch.object(search_mod, "search_bilibili", fake_bili):
+                outcome = search_mod.search_all(
+                    "测试", sources=["douyin", "bilibili"], opts=opts
+                )
+            self.assertEqual(outcome["errors"], [])
+            self.assertEqual(seen["douyin_cookie"], "sessionid=dy")
+            self.assertEqual(seen["bili_cookie_file"], str(bili))
+
 
 class TestGuiMetadata(unittest.TestCase):
     @classmethod
@@ -8753,6 +8937,100 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertEqual(
                         win2.output_edit.text(), str(Path(tmp) / "out")
                     )
+                finally:
+                    win2.close()
+                    app.processEvents()
+
+    def test_cookie_multi_import_site_selection_and_cli_profiles(self):
+        gui = self.gui
+        app = self.app
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state.json"
+            dy = root / "cookies_douyin.json"
+            dy.write_text(
+                json.dumps([{"name": "sid", "value": "1", "domain": ".douyin.com"}]),
+                encoding="utf-8",
+            )
+            bili = root / "bilibili_cookies.txt"
+            bili.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\tabc\n",
+                encoding="utf-8",
+            )
+            qq = root / "qq_music.json"
+            qq.write_text(
+                json.dumps([{"name": "uin", "value": "1", "domain": ".y.qq.com"}]),
+                encoding="utf-8",
+            )
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    self.assertEqual(win.cookie_site_combo.count(), 7)
+                    self.assertEqual(win.cookie_site_combo.currentData(), "general")
+                    with mock.patch.object(
+                        gui.QFileDialog,
+                        "getOpenFileNames",
+                        return_value=([str(dy), str(bili), str(qq)], ""),
+                    ):
+                        win._import_cookie_files()
+                    self.assertEqual(win.cookie_profile_list.count(), 3)
+                    self.assertEqual(win._cookie_site, "douyin")
+                    self.assertEqual(win.cookie_file_edit.text(), str(dy))
+                    self.assertIn(
+                        "douyin.json",
+                        win.cookie_profile_list.item(0).text(),
+                    )
+                    self.assertIn("抖音", win.cookie_status_label.text())
+                    win._select_cookie_site("bilibili")
+                    self.assertEqual(win.cookie_file_edit.text(), str(bili))
+                    self.assertIn("哔哩哔哩", win.cookie_status_label.text())
+                    win.cookie_edit.setPlainText("SESSDATA=typed")
+                    win._select_cookie_site("qq")
+                    self.assertEqual(win.cookie_file_edit.text(), str(qq))
+                    self.assertIn("QQ 音乐", win.cookie_status_label.text())
+                    win._select_cookie_site("bilibili")
+                    self.assertEqual(win.cookie_edit.toPlainText(), "SESSDATA=typed")
+                    self.assertEqual(win.cookie_file_edit.text(), str(bili))
+                    args = win.build_cli_args(["https://www.douyin.com/video/1"])
+                    for token in (
+                        "--cookie-profile-file",
+                        f"douyin={dy}",
+                        "--cookie-profile",
+                        "bilibili=SESSDATA=typed",
+                        "--cookie-profile-file",
+                        f"bilibili={bili}",
+                        "--cookie-profile-file",
+                        f"qq={qq}",
+                    ):
+                        self.assertIn(token, args)
+                    search_args = win.build_search_cli_args("猫", "all", "all")
+                    self.assertIn(f"bilibili={bili}", search_args)
+                    self.assertIn(f"qq={qq}", search_args)
+                    win._save_settings()
+                    saved = json.loads(state.read_text(encoding="utf-8"))["settings"]
+                    self.assertEqual(saved["cookie_site"], "bilibili")
+                    self.assertEqual(
+                        saved["cookie_profiles"]["bilibili"]["cookie"],
+                        "SESSDATA=typed",
+                    )
+                    self.assertEqual(
+                        saved["cookie_profiles"]["douyin"]["cookie_file"], str(dy)
+                    )
+                finally:
+                    win.close()
+                    app.processEvents()
+                win2 = gui.CrawlerWindow()
+                try:
+                    self.assertEqual(win2._cookie_site, "bilibili")
+                    self.assertEqual(win2.cookie_edit.toPlainText(), "SESSDATA=typed")
+                    self.assertEqual(win2.cookie_profile_list.count(), 3)
+                    win2._select_cookie_site("qq")
+                    win2._clear_cookie()
+                    self.assertNotIn("qq", win2._cookie_profiles)
+                    self.assertIn("bilibili", win2._cookie_profiles)
+                    self.assertEqual(win2.cookie_profile_list.count(), 2)
                 finally:
                     win2.close()
                     app.processEvents()

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
@@ -433,10 +434,11 @@ def video_download_urls(
     """
     out_dir = Path(opts.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
-    hdr_str = opts.ffmpeg_headers()
 
     succeeded = failed = 0
     for url in urls:
+        url_opts = opts.for_url(url)
+        hdr_str = url_opts.ffmpeg_headers()
         temp_playlist: Path | None = None
         effective_url = url
         effective_method = method
@@ -450,15 +452,15 @@ def video_download_urls(
                 except Exception:  # noqa: BLE001
                     recipe_match = None
             if recipe_match:
-                session = opts.session()
+                session = url_opts.session()
                 try:
                     resolved = recipes_mod.resolve_recipe(
                         url,
                         session,
                         recipe=recipe_match,
-                        timeout=opts.timeout,
-                        user_agent=opts.ua,
-                        headers=opts.headers,
+                        timeout=url_opts.timeout,
+                        user_agent=url_opts.ua,
+                        headers=url_opts.headers,
                     )
                 except Exception as exc:  # noqa: BLE001
                     log(f"[配方] 解析失败: {exc}; 尝试原有下载方式 ...")
@@ -491,13 +493,13 @@ def video_download_urls(
                             f"({resolved.get('kind')})"
                         )
             elif iqiyi_mod.is_iqiyi_url(url):
-                session = opts.session()
+                session = url_opts.session()
                 try:
                     resolved = iqiyi_mod.resolve_iqiyi(
                         url,
                         session,
-                        timeout=opts.timeout,
-                        user_agent=opts.ua,
+                        timeout=url_opts.timeout,
+                        user_agent=url_opts.ua,
                     )
                 except Exception as exc:  # noqa: BLE001
                     log(f"[爱奇艺] 播放接口解析失败: {exc}; 尝试原有下载方式 ...")
@@ -552,21 +554,21 @@ def video_download_urls(
                 ffmpeg_bin = resolve_bin("ffmpeg")
                 if ffmpeg_bin:
                     base_cmd += ["--ffmpeg-location", str(Path(ffmpeg_bin).parent)]
-                if opts.cookies_from_browser:
-                    base_cmd += ["--cookies-from-browser", opts.cookies_from_browser]
-                if opts.cookie_file:
-                    base_cmd += ["--cookies", normalize_cookie_file(opts.cookie_file)]
-                if opts.proxy:
-                    base_cmd += ["--proxy", opts.proxy]
-                base_cmd += _ytdlp_header_args(opts)
-                if opts.timeout:
-                    base_cmd += ["--socket-timeout", str(opts.timeout)]
-                if opts.retries:
-                    base_cmd += ["--retries", str(opts.retries), "--fragment-retries", str(opts.retries)]
-                if opts.ua and opts.ua != DEFAULT_UA:
-                    base_cmd += ["--user-agent", opts.ua]
-                if opts.speed_limit:
-                    base_cmd += ["--limit-rate", _rate_text(opts.speed_limit)]
+                if url_opts.cookies_from_browser:
+                    base_cmd += ["--cookies-from-browser", url_opts.cookies_from_browser]
+                if url_opts.cookie_file:
+                    base_cmd += ["--cookies", normalize_cookie_file(url_opts.cookie_file)]
+                if url_opts.proxy:
+                    base_cmd += ["--proxy", url_opts.proxy]
+                base_cmd += _ytdlp_header_args(url_opts)
+                if url_opts.timeout:
+                    base_cmd += ["--socket-timeout", str(url_opts.timeout)]
+                if url_opts.retries:
+                    base_cmd += ["--retries", str(url_opts.retries), "--fragment-retries", str(url_opts.retries)]
+                if url_opts.ua and url_opts.ua != DEFAULT_UA:
+                    base_cmd += ["--user-agent", url_opts.ua]
+                if url_opts.speed_limit:
+                    base_cmd += ["--limit-rate", _rate_text(url_opts.speed_limit)]
                 if fmt:
                     base_cmd += ["-f", fmt]
                 if audio_only:
@@ -610,7 +612,7 @@ def video_download_urls(
                     ) and not lower_input.startswith(("http://", "https://"))
                     return _ffmpeg_media_command(
                         ffmpeg,
-                        opts,
+                        url_opts,
                         hdr_str,
                         input_arg,
                         output,
@@ -629,7 +631,7 @@ def video_download_urls(
             log(f"\n[下载视频] {url}")
 
             def run_ffmpeg(command: list[str]) -> subprocess.CompletedProcess:
-                progress = getattr(opts, "progress", None)
+                progress = getattr(url_opts, "progress", None)
                 if progress is not None:
                     return _run_ffmpeg_with_progress(command, progress)
                 return run_command(command)
@@ -640,7 +642,7 @@ def video_download_urls(
             # 直连失败时改用 requests 下载到临时文件, 再让 ffmpeg 处理本地文件。
             if result.returncode != 0 and effective_method != "yt-dlp" and _is_direct_http_media(effective_url):
                 log("[提示] ffmpeg 直连失败, 改用 HTTP 客户端 (DoH 解析) 下载后转码 ...")
-                temp_file = _fetch_media_to_temp(effective_url, out_dir, opts)
+                temp_file = _fetch_media_to_temp(effective_url, out_dir, url_opts)
                 if temp_file is not None:
                     try:
                         result = run_ffmpeg(build(str(temp_file), with_headers=False))
@@ -648,7 +650,7 @@ def video_download_urls(
                         temp_file.unlink(missing_ok=True)
 
             # 站点要求 Cookie 时 (如抖音), 自动尝试从本机浏览器读取
-            if result.returncode != 0 and effective_method == "yt-dlp" and not opts.cookies_from_browser and not opts.cookie_file:
+            if result.returncode != 0 and effective_method == "yt-dlp" and not url_opts.cookies_from_browser and not url_opts.cookie_file:
                 for browser in ("edge", "chrome", "firefox"):
                     if not _browser_available(browser):
                         continue
@@ -700,6 +702,41 @@ def music_download(
     detect_preview: bool = True,
 ) -> DownloadResult:
     """用 yt-dlp 下载音乐, 提取音频并写入标签/封面。"""
+    if getattr(opts, "cookie_profiles", None) and urls:
+        groups = {}
+        for url in urls:
+            resolved = opts.for_url(url)
+            if resolved is opts:
+                resolved = replace(opts, cookie_profiles={})
+            key = (
+                resolved.cookie,
+                resolved.cookie_file,
+                resolved.cookies_from_browser,
+            )
+            groups.setdefault(key, [resolved, []])[1].append(url)
+        if len(groups) > 1:
+            ok = True
+            succeeded = failed = 0
+            for resolved, group_urls in groups.values():
+                result = music_download(
+                    group_urls,
+                    resolved,
+                    audio_format=audio_format,
+                    audio_quality=audio_quality,
+                    playlist=playlist,
+                    name=name,
+                    source_format=source_format,
+                    embed_metadata=embed_metadata,
+                    embed_thumbnail=embed_thumbnail,
+                    write_thumbnail=write_thumbnail,
+                    archive=archive,
+                    detect_preview=detect_preview,
+                )
+                succeeded += result.succeeded
+                failed += result.failed
+                ok = ok and result.ok
+            return DownloadResult(ok, succeeded, failed)
+        opts = next(iter(groups.values()))[0]
     if not ensure_ytdlp():
         return DownloadResult(False)
     ffmpeg_bin = resolve_bin("ffmpeg")

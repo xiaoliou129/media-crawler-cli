@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026-12-26
+
+### 新增
+- Cookie 管理支持按网站保存多份配置：新增 `crawler/cookies.py` 站点定义与辅助函数（`COOKIE_SITE_LABELS` / `COOKIE_SITE_DOMAINS`、`cookie_site_for_url`、`cookie_site_for_source`、`detect_cookie_site`、`merge_cookie_profiles`），支持通用 / 抖音 / 哔哩哔哩 / 爱奇艺 / 网易云音乐 / QQ 音乐 / 酷狗音乐。
+- 图形界面设置页新增 Cookie 网站下拉框、「已配置网站」列表与「导入多个 Cookie…」按钮：一次选择多个 Netscape / JSON Cookie 文件后按域名与文件名自动识别网站，切换网站即可分别编辑 Cookie 字符串、文件或浏览器来源，配置随设置持久化。
+- CLI 公共参数新增 `--cookie-profile SITE=COOKIE`、`--cookie-profile-file SITE=PATH`、`--cookie-profile-browser SITE=BROWSER`（可重复）；`DownloadOptions` 新增 `cookie_profiles` 与 `for_site` / `for_url`，`auto` 按网址域名、`search` 按搜索来源自动选取对应网站的 Cookie，未配置时回退通用 Cookie；B 站搜索同步支持从 Cookie 文件合并 Cookie。
+- 补充多 Cookie 站点映射、自动识别、命令行参数与按网站选择 Cookie 的回归用例。
+
 ## 2026-12-25
 
 ### 新增

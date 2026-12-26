@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import core
 
@@ -18,6 +19,15 @@ __all__ = [
     "cookie_domains",
     "_parse_cookie_string",
     "load_cookie_dict",
+    "COOKIE_SITE_LABELS",
+    "COOKIE_SITE_DOMAINS",
+    "cookie_site_options",
+    "normalize_cookie_site",
+    "cookie_site_label",
+    "cookie_site_for_url",
+    "cookie_site_for_source",
+    "detect_cookie_site",
+    "merge_cookie_profiles",
 ]
 
 
@@ -229,3 +239,186 @@ def load_cookie_dict(
     return result
 
 
+COOKIE_SITE_LABELS = {
+    "general": "通用",
+    "douyin": "抖音",
+    "bilibili": "哔哩哔哩",
+    "iqiyi": "爱奇艺",
+    "netease": "网易云音乐",
+    "qq": "QQ 音乐",
+    "kugou": "酷狗音乐",
+}
+
+COOKIE_SITE_DOMAINS = {
+    "douyin": ("douyin.com", "iesdouyin.com", "snssdk.com", "bytedance.com", "amemv.com"),
+    "bilibili": ("bilibili.com", "b23.tv", "bilivideo.com", "hdslb.com", "bili2233.cn"),
+    "iqiyi": ("iqiyi.com", "qy.net", "71.am"),
+    "netease": ("music.163.com", "163.com", "126.com", "127.net"),
+    "qq": ("qq.com", "y.qq.com", "music.qq.com"),
+    "kugou": ("kugou.com",),
+}
+
+_COOKIE_SITE_ALIASES = {
+    "general": "general",
+    "common": "general",
+    "通用": "general",
+    "默认": "general",
+    "douyin": "douyin",
+    "dy": "douyin",
+    "抖音": "douyin",
+    "bilibili": "bilibili",
+    "bili": "bilibili",
+    "b站": "bilibili",
+    "哔哩哔哩": "bilibili",
+    "iqiyi": "iqiyi",
+    "爱奇艺": "iqiyi",
+    "netease": "netease",
+    "music163": "netease",
+    "163": "netease",
+    "网易云": "netease",
+    "网易云音乐": "netease",
+    "qq": "qq",
+    "qqmusic": "qq",
+    "qq音乐": "qq",
+    "kugou": "kugou",
+    "酷狗": "kugou",
+    "酷狗音乐": "kugou",
+}
+
+
+def cookie_site_options():
+    return [(label, key) for key, label in COOKIE_SITE_LABELS.items()]
+
+
+def normalize_cookie_site(site) -> str:
+    text = str(site or "").strip().lower()
+    if not text:
+        return "general"
+    if text in _COOKIE_SITE_ALIASES:
+        return _COOKIE_SITE_ALIASES[text]
+    for key, label in COOKIE_SITE_LABELS.items():
+        if text == label.lower():
+            return key
+    return "general"
+
+
+def cookie_site_label(site) -> str:
+    return COOKIE_SITE_LABELS.get(normalize_cookie_site(site), COOKIE_SITE_LABELS["general"])
+
+
+def cookie_site_for_url(url) -> str:
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    host = urlparse(text).hostname
+    if not host and "://" not in text:
+        host = urlparse("https://" + text).hostname
+    host = str(host or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    for site, domains in COOKIE_SITE_DOMAINS.items():
+        for domain in domains:
+            if host == domain or host.endswith("." + domain):
+                return site
+    return ""
+
+
+def cookie_site_for_source(source) -> str:
+    text = str(source or "").strip().lower()
+    if not text or text in ("all", "github"):
+        return ""
+    site = normalize_cookie_site(text)
+    if site != "general" or text in ("general", "common", "通用"):
+        return site
+    return ""
+
+
+def detect_cookie_site(path=None, text=None) -> str:
+    scores = {key: 0 for key in COOKIE_SITE_DOMAINS}
+    filenames = []
+    if path:
+        p = Path(str(path))
+        filenames.append(p.name.lower())
+        filenames.append(p.stem.lower())
+        domains = cookie_domains(str(path))
+    else:
+        domains = []
+    if text:
+        filenames.append(str(text).lower())
+    for domain in domains:
+        host = str(domain).lower().lstrip(".")
+        for site, site_domains in COOKIE_SITE_DOMAINS.items():
+            for pattern in site_domains:
+                if host == pattern or host.endswith("." + pattern):
+                    scores[site] += 3
+    hints = {
+        "douyin": ("douyin", "抖音", "snssdk"),
+        "bilibili": ("bilibili", "bili", "b站", "哔哩"),
+        "iqiyi": ("iqiyi", "爱奇艺", "qiyi"),
+        "netease": ("netease", "网易云", "music.163", "163music"),
+        "qq": ("qqmusic", "qq音乐", "cookies_qq", "cookie_qq", "y.qq"),
+        "kugou": ("kugou", "酷狗"),
+    }
+    for name in filenames:
+        if not name:
+            continue
+        candidates = (name, name.replace("_", "").replace("-", "").replace(" ", ""))
+        for site, words in hints.items():
+            for candidate in candidates:
+                for word in words:
+                    if word in candidate:
+                        scores[site] += 2
+                        break
+                else:
+                    continue
+                break
+    best = ""
+    best_score = 0
+    for site in COOKIE_SITE_DOMAINS:
+        score = scores.get(site, 0)
+        if score > best_score:
+            best = site
+            best_score = score
+    return best or "general"
+
+
+def merge_cookie_profiles(
+    cookie_profiles=None,
+    profile_files=None,
+    profile_browsers=None,
+    base=None,
+):
+    profiles: dict[str, dict[str, str]] = {}
+    for site, values in (base or {}).items():
+        key = normalize_cookie_site(site)
+        if not isinstance(values, dict):
+            continue
+        item = {
+            "cookie": str(values.get("cookie", "") or "").strip(),
+            "cookie_file": str(values.get("cookie_file", "") or "").strip(),
+            "cookies_from_browser": str(values.get("cookies_from_browser", "") or "").strip(),
+        }
+        if any(item.values()):
+            profiles[key] = item
+    specs = (
+        (cookie_profiles, "cookie"),
+        (profile_files, "cookie_file"),
+        (profile_browsers, "cookies_from_browser"),
+    )
+    for values, field in specs:
+        for spec in values or []:
+            text = str(spec or "")
+            if "=" not in text:
+                continue
+            raw_site, value = text.split("=", 1)
+            key = normalize_cookie_site(raw_site)
+            item = profiles.setdefault(
+                key,
+                {"cookie": "", "cookie_file": "", "cookies_from_browser": ""},
+            )
+            item[field] = value.strip()
+    return {
+        key: values
+        for key, values in profiles.items()
+        if any(values.values())
+    }

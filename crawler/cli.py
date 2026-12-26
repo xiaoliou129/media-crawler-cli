@@ -340,6 +340,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
     video_format = (getattr(args, "video_format", "mp4") or "mp4").strip().lower().lstrip(".")
     douyin_image_format = image_format or "jpg"
     failed = False
+    extra_sessions = []
 
     for raw in args.urls:
         # 支持直接粘贴抖音分享口令: 自动取出其中的短链
@@ -350,14 +351,17 @@ def cmd_auto(args: argparse.Namespace) -> int:
             if not _handle_github_target(github_target, args, opts, session):
                 failed = True
             continue
+        url_opts = opts.for_url(url)
+        url_session = session
+        if url_opts is not opts:
+            url_session = url_opts.session()
+            extra_sessions.append(url_session)
         try:
-            info = analyze_url(url, session, args.timeout)
+            info = analyze_url(url, url_session, args.timeout)
         except Exception as exc:  # noqa: BLE001
             log(f"[错误] 无法访问网址: {exc}")
             failed = True
             continue
-
-        url_opts = opts
 
         kind = info["kind"]
         size_text = human_size(info["size"]) if info["size"] else "未知"
@@ -390,7 +394,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
             try:
                 collection = bilibili.expand(
                     info["final_url"],
-                    session,
+                    url_session,
                     args.timeout,
                     stealth=getattr(args, "stealth", "auto"),
                     limit=expand_limit,
@@ -494,7 +498,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
                 elif has_cookie:
                     videos = douyin_user_videos(
                         sec_uid,
-                        session,
+                        url_session,
                         cookie_file=url_opts.cookie_file,
                         cookie=url_opts.cookie,
                         timeout=args.timeout,
@@ -558,7 +562,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
                     continue
                 done, skipped = douyin_download_batch(
                     videos,
-                    session,
+                    url_session,
                     url_opts,
                     workers=getattr(args, "douyin_workers", 4),
                     cookie_file=url_opts.cookie_file,
@@ -585,7 +589,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
                 log("       [抖音] 未提供 Cookie, 先尝试匿名解析分享页 ...")
             douyin_info = douyin_extract(
                 info["final_url"],
-                session,
+                url_session,
                 cookie_file=url_opts.cookie_file,
                 cookie=url_opts.cookie,
                 timeout=args.timeout,
@@ -791,7 +795,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
                     if _result_failed(result):
                         failed = True
                 else:
-                    result = scrape_page_media(info["final_url"], session, url_opts, args)
+                    result = scrape_page_media(info["final_url"], url_session, url_opts, args)
                     if _result_failed(result):
                         failed = True
             else:
@@ -806,6 +810,10 @@ def cmd_auto(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001
             log(f"[错误] 处理失败: {exc}")
             failed = True
+    for extra in extra_sessions:
+        close = getattr(extra, "close", None)
+        if callable(close):
+            close()
     return 1 if failed else 0
 
 
@@ -1102,6 +1110,9 @@ def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-H", "--header", action="append", default=[], help="自定义 HTTP 头, 可多次, 如 -H 'Referer: https://x.com'")
     common.add_argument("--cookie", default=None, help="Cookie 字符串")
+    common.add_argument("--cookie-profile", action="append", default=[], metavar="SITE=COOKIE", help="按网站设置 Cookie 字符串, 可多次, 如 douyin=a=1; b=2")
+    common.add_argument("--cookie-profile-file", action="append", default=[], metavar="SITE=PATH", help="按网站指定 Cookie 文件, 可多次, 如 bilibili=cookies.txt")
+    common.add_argument("--cookie-profile-browser", action="append", default=[], metavar="SITE=BROWSER", help="按网站指定浏览器 Cookie 来源, 可多次, 如 douyin=edge")
     common.add_argument("--proxy", default=None, help="代理, 如 http://127.0.0.1:7890")
     common.add_argument("--timeout", type=float, default=30, help="超时秒数 (默认 30)")
     common.add_argument("--retries", type=int, default=3, help="失败重试次数 (默认 3)")

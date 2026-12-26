@@ -193,6 +193,20 @@ def _all_requested(sources) -> bool:
     return any(_normalize_source(token) == "all" for token in raw)
 
 
+def _bilibili_cookie_header(opts: DownloadOptions) -> str:
+    cookies = {}
+    if opts.cookie_file:
+        cookies.update(
+            load_cookie_dict(
+                opts.cookie_file,
+                domains=("bilibili.com", "b23.tv", "bilivideo.com", "hdslb.com", "bili2233.cn"),
+            )
+        )
+    if opts.cookie:
+        cookies.update(_parse_cookie_string(opts.cookie))
+    return "; ".join(f"{key}={value}" for key, value in cookies.items() if key)
+
+
 def search_bilibili(
     keyword: str,
     page: int = 1,
@@ -218,6 +232,7 @@ def search_bilibili(
     except Exception:
         pass
     results = []
+    cookie_header = _bilibili_cookie_header(opts) or None
     if kind in ("all", "video"):
         params = {
             "search_type": "video",
@@ -236,7 +251,7 @@ def search_bilibili(
                 opts.timeout,
                 opts.stealth,
                 params=params,
-                cookie=opts.cookie or None,
+                cookie=cookie_header,
                 proxy=opts.proxy or None,
             )
         except Exception as exc:
@@ -281,7 +296,7 @@ def search_bilibili(
                 opts.timeout,
                 opts.stealth,
                 params=params,
-                cookie=opts.cookie or None,
+                cookie=cookie_header,
                 proxy=opts.proxy or None,
             )
         except Exception as exc:
@@ -1217,7 +1232,11 @@ def search_all(
                 )
             else:
                 found = handlers[source](
-                    keyword, page=page, limit=limit, kind=kind, opts=opts
+                    keyword,
+                    page=page,
+                    limit=limit,
+                    kind=kind,
+                    opts=opts.for_site(source),
                 )
             results.extend(found)
         except Exception as exc:

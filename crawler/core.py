@@ -355,6 +355,7 @@ class DownloadOptions:
     min_kb: int = 0
     cookies_from_browser: str | None = None
     cookie_file: str | None = None
+    cookie_profiles: dict[str, dict[str, str]] = field(default_factory=dict)
     # 并行下载多个视频时关闭 ffmpeg 的滚动进度, 避免多路输出互相覆盖
     ffmpeg_quiet: bool = False
     # stealth 后端: auto / curl_cffi / exe / off
@@ -366,9 +367,16 @@ class DownloadOptions:
         cls, args: argparse.Namespace, *, out_dir: str | Path | None = None
     ) -> "DownloadOptions":
         """从命令行参数生成统一选项; 缺失的字段用默认值。"""
+        from .cookies import merge_cookie_profiles
+
         if out_dir is None:
             out_dir = getattr(args, "output", None)
         target = Path(out_dir).expanduser() if out_dir else Path.cwd()
+        profiles = merge_cookie_profiles(
+            getattr(args, "cookie_profile", None),
+            getattr(args, "cookie_profile_file", None),
+            getattr(args, "cookie_profile_browser", None),
+        )
         return cls(
             out_dir=target,
             headers=parse_headers(getattr(args, "header", None) or []),
@@ -384,9 +392,49 @@ class DownloadOptions:
             min_kb=int(getattr(args, "min_kb", 0) or 0),
             cookies_from_browser=getattr(args, "cookies_from_browser", None),
             cookie_file=getattr(args, "cookie_file", None),
+            cookie_profiles=profiles,
             stealth=getattr(args, "stealth", "auto") or "auto",
             progress=_progress_logger() if getattr(args, "progress", False) else None,
         )
+
+    def for_site(self, site: str) -> "DownloadOptions":
+        from .cookies import normalize_cookie_site
+
+        key = normalize_cookie_site(site)
+        profiles = self.cookie_profiles or {}
+
+        def resolve(name: str):
+            profile = profiles.get(name)
+            if not isinstance(profile, dict):
+                return None
+            values = (
+                str(profile.get("cookie", "") or "").strip(),
+                str(profile.get("cookie_file", "") or "").strip(),
+                str(profile.get("cookies_from_browser", "") or "").strip(),
+            )
+            if not any(values):
+                return None
+            return values
+
+        values = resolve(key) if key != "general" else resolve("general")
+        if values is None and key != "general":
+            values = resolve("general")
+        if values is None:
+            return self
+        cookie, cookie_file, browser = values
+        return replace(
+            self,
+            cookie=cookie or None,
+            cookie_file=cookie_file or None,
+            cookies_from_browser=browser or None,
+            cookie_profiles={},
+        )
+
+    def for_url(self, url: str) -> "DownloadOptions":
+        from .cookies import cookie_site_for_url
+
+        site = cookie_site_for_url(url)
+        return self.for_site(site or "general")
 
     def session(self, *, browser_headers: bool = True) -> requests.Session:
         return make_session(
