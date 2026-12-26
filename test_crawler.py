@@ -9035,6 +9035,31 @@ class TestGuiMetadata(unittest.TestCase):
                     win2.close()
                     app.processEvents()
 
+    def test_crawl_output_path_and_theme_matched_list_style(self):
+        gui = self.gui
+        app = self.app
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    crawl_page = win.detail_stack.widget(0)
+                    settings_page = win.detail_stack.widget(3)
+                    self.assertTrue(crawl_page.isAncestorOf(win.output_edit))
+                    self.assertFalse(settings_page.isAncestorOf(win.output_edit))
+                    self.assertTrue(crawl_page.isAncestorOf(win.open_out_btn))
+                    dark = gui.build_stylesheet("dark")
+                    self.assertIn(
+                        "QListWidget#videoList, QListWidget#cookieProfileList {",
+                        dark,
+                    )
+                    self.assertIn("QListWidget#cookieProfileList::item", dark)
+                    self.assertNotIn("@@", dark)
+                finally:
+                    win.close()
+                    app.processEvents()
+
     def test_douyin_homepage_picker_selects_and_downloads_checked_videos(self):
         from PyQt6.QtCore import Qt
 

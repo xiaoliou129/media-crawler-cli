@@ -8,6 +8,10 @@
 - CLI 公共参数新增 `--cookie-profile SITE=COOKIE`、`--cookie-profile-file SITE=PATH`、`--cookie-profile-browser SITE=BROWSER`（可重复）；`DownloadOptions` 新增 `cookie_profiles` 与 `for_site` / `for_url`，`auto` 按网址域名、`search` 按搜索来源自动选取对应网站的 Cookie，未配置时回退通用 Cookie；B 站搜索同步支持从 Cookie 文件合并 Cookie。
 - 补充多 Cookie 站点映射、自动识别、命令行参数与按网站选择 Cookie 的回归用例。
 
+### 修复
+- 修复 Cookie 管理中的「已配置网站」列表在深色等主题下仍显示默认白底的问题，统一复用视频列表的输入框样式。
+- 将下载输出目录选项从设置页移到爬取页，便于配置下载路径。
+
 ## 2026-12-25
 
 ### 新增

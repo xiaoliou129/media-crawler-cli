@@ -1112,12 +1112,12 @@ QPushButton#dangerBtn:disabled { background: @@buttonDisabled@@; border-color: @
 QProgressBar { background: @@progressBg@@; border: none; border-radius: 7px; min-height: 14px; max-height: 14px; text-align: center; color: @@text@@; font-size: 11px; }
 QProgressBar::chunk { background: @@accent@@; border-radius: 7px; }
 QPlainTextEdit#logView { background: @@logBg@@; color: @@logText@@; border: 1px solid @@border@@; font-family: Consolas, 'Courier New', monospace; font-size: 12px; }
-QListWidget#videoList { background: @@inputBg@@; color: @@inputText@@; border: 1px solid @@inputBorder@@; border-radius: 8px; padding: 6px; outline: 0; }
+QListWidget#videoList, QListWidget#cookieProfileList { background: @@inputBg@@; color: @@inputText@@; border: 1px solid @@inputBorder@@; border-radius: 8px; padding: 6px; outline: 0; }
 QFrame#previewPanel { background: @@inputBg@@; border: 1px solid @@border@@; border-radius: 10px; }
 QLabel#previewImage { background: @@card@@; color: @@muted@@; border: 1px solid @@inputBorder@@; border-radius: 8px; padding: 6px; }
-QListWidget#videoList::item { padding: 6px 4px; border-radius: 4px; }
-QListWidget#videoList::item:hover { background: @@buttonHover@@; }
-QListWidget#videoList::item:selected { background: @@progressBg@@; color: @@inputText@@; }
+QListWidget#videoList::item, QListWidget#cookieProfileList::item { padding: 6px 4px; border-radius: 4px; }
+QListWidget#videoList::item:hover, QListWidget#cookieProfileList::item:hover { background: @@buttonHover@@; }
+QListWidget#videoList::item:selected, QListWidget#cookieProfileList::item:selected { background: @@progressBg@@; color: @@inputText@@; }
 QCheckBox { color: @@text@@; spacing: 8px; }
 QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }
 QScrollBar::handle:vertical { background: @@scrollbar@@; border-radius: 4px; min-height: 30px; }
@@ -1537,6 +1537,18 @@ class CrawlerWindow(QMainWindow):
         self.url_input.submitRequested.connect(self._start_crawl)
         self.url_input.textChanged.connect(self._on_url_text_changed)
         card_layout.addWidget(self.url_input)
+        output_form = self._form()
+        self.output_edit = QLineEdit()
+        self.output_edit.setPlaceholderText("留空使用当前目录")
+        output_form.addRow(
+            "输出目录",
+            self._row_widget(
+                self.output_edit,
+                "选择…",
+                lambda: self._pick_dir(self.output_edit),
+            ),
+        )
+        card_layout.addLayout(output_form)
 
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
@@ -2247,16 +2259,6 @@ class CrawlerWindow(QMainWindow):
 
         download_card, card_layout = self._card("下载设置")
         form = self._form()
-        self.output_edit = QLineEdit()
-        self.output_edit.setPlaceholderText("留空使用当前目录")
-        form.addRow(
-            "输出目录",
-            self._row_widget(
-                self.output_edit,
-                "选择…",
-                lambda: self._pick_dir(self.output_edit),
-            ),
-        )
         self.workers_spin = QSpinBox()
         self.workers_spin.setRange(1, 64)
         self.workers_spin.setValue(12)
