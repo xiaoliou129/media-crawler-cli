@@ -70,10 +70,53 @@ DATA_DIR = os.path.join(HERE, DATA_DIR_NAME)
 LEGACY_STATE_FILE = os.path.join(HERE, ".crawler_gui_state_v2.json")
 STATE_FILE = os.path.join(DATA_DIR, ".crawler_gui_state_v2.json")
 VERSION_FILE = os.path.join(DATA_DIR, "version.json")
+COOKIE_DIR = os.path.join(DATA_DIR, "cookies")
+
+
+def _copy_cookie_file(path, target_dir=None):
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    src = Path(raw)
+    dest_dir = Path(target_dir if target_dir is not None else COOKIE_DIR)
+    try:
+        if not src.is_file():
+            return raw
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if src.resolve().parent == dest_dir.resolve():
+                return raw
+        except Exception:
+            pass
+        dest = dest_dir / src.name
+        if dest.exists():
+            try:
+                if dest.read_bytes() == src.read_bytes():
+                    return str(dest)
+            except Exception:
+                pass
+            index = 1
+            while True:
+                candidate = dest_dir / f"{src.stem}_{index}{src.suffix}"
+                if not candidate.exists():
+                    dest = candidate
+                    break
+                try:
+                    if candidate.read_bytes() == src.read_bytes():
+                        dest = candidate
+                        break
+                except Exception:
+                    pass
+                index += 1
+        shutil.copy2(src, dest)
+        return str(dest)
+    except Exception:
+        return raw
 
 
 def ensure_data_dir():
     os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(COOKIE_DIR, exist_ok=True)
     if not os.path.isfile(STATE_FILE):
         try:
             if os.path.isfile(LEGACY_STATE_FILE):
@@ -89,6 +132,40 @@ def ensure_data_dir():
                 fh.write(raw)
         except Exception:
             pass
+    try:
+        state = json.loads(Path(STATE_FILE).read_text(encoding="utf-8"))
+    except Exception:
+        state = None
+    if isinstance(state, dict):
+        settings = state.get("settings")
+        changed = False
+        if isinstance(settings, dict):
+            file_path = str(settings.get("cookie_file", "") or "").strip()
+            if file_path:
+                copied = _copy_cookie_file(file_path)
+                if copied != file_path:
+                    settings["cookie_file"] = copied
+                    changed = True
+            profiles = settings.get("cookie_profiles")
+            if isinstance(profiles, dict):
+                for profile in profiles.values():
+                    if not isinstance(profile, dict):
+                        continue
+                    raw = str(profile.get("cookie_file", "") or "").strip()
+                    if not raw:
+                        continue
+                    copied = _copy_cookie_file(raw)
+                    if copied != raw:
+                        profile["cookie_file"] = copied
+                        changed = True
+        if changed:
+            try:
+                Path(STATE_FILE).write_text(
+                    json.dumps(state, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
     info = {
         "name": APP_TITLE,
         "version": APP_VERSION,
@@ -2480,7 +2557,7 @@ class CrawlerWindow(QMainWindow):
         target = detected if current == "general" and detected != "general" else current
         if target != current:
             self._select_cookie_site(target, save_current=False)
-        self.cookie_file_edit.setText(path)
+        self.cookie_file_edit.setText(_copy_cookie_file(path))
         self._save_current_cookie_profile()
         self._refresh_cookie_profile_list()
         self._update_cookie_status()
@@ -2491,9 +2568,13 @@ class CrawlerWindow(QMainWindow):
         if not hasattr(self, "cookie_edit"):
             return
         key = normalize_cookie_site(site or self._cookie_site)
+        raw_file = self.cookie_file_edit.text().strip()
+        stored_file = _copy_cookie_file(raw_file) if raw_file else ""
+        if stored_file != raw_file:
+            self.cookie_file_edit.setText(stored_file)
         profile = {
             "cookie": self.cookie_edit.toPlainText().strip(),
-            "cookie_file": self.cookie_file_edit.text().strip(),
+            "cookie_file": stored_file,
             "cookies_from_browser": self.cookie_browser_combo.currentData() or "",
         }
         if any(profile.values()):
@@ -2612,7 +2693,7 @@ class CrawlerWindow(QMainWindow):
                 site,
                 {"cookie": "", "cookie_file": "", "cookies_from_browser": ""},
             )
-            profile["cookie_file"] = path
+            profile["cookie_file"] = _copy_cookie_file(path)
             imported_sites.append(site)
         if not imported_sites:
             return

@@ -2865,10 +2865,12 @@ class TestConfig(unittest.TestCase):
             legacy = root / "crawler_tool_config.json"
             cfg_file = data_dir / "crawler_tool_config.json"
             version_file = data_dir / "version.json"
+            cookie_dir = data_dir / "cookies"
             legacy.write_text(
                 json.dumps({"ffmpeg": "old/ffmpeg.exe"}), encoding="utf-8"
             )
             with mock.patch.object(core_mod, "DATA_DIR", data_dir), \
+                    mock.patch.object(core_mod, "COOKIE_DIR", cookie_dir), \
                     mock.patch.object(core_mod, "CONFIG_FILE", cfg_file), \
                     mock.patch.object(core_mod, "LEGACY_CONFIG_FILE", legacy), \
                     mock.patch.object(core_mod, "VERSION_FILE", version_file):
@@ -2877,6 +2879,7 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(result, data_dir)
             self.assertEqual(again, data_dir)
             self.assertTrue(data_dir.is_dir())
+            self.assertTrue(cookie_dir.is_dir())
             self.assertEqual(
                 json.loads(cfg_file.read_text(encoding="utf-8"))["ffmpeg"],
                 "old/ffmpeg.exe",
@@ -2894,11 +2897,14 @@ class TestConfig(unittest.TestCase):
             legacy = root / "missing.json"
             cfg_file = data_dir / "crawler_tool_config.json"
             version_file = data_dir / "version.json"
+            cookie_dir = data_dir / "cookies"
             with mock.patch.object(core_mod, "DATA_DIR", data_dir), \
+                    mock.patch.object(core_mod, "COOKIE_DIR", cookie_dir), \
                     mock.patch.object(core_mod, "CONFIG_FILE", cfg_file), \
                     mock.patch.object(core_mod, "LEGACY_CONFIG_FILE", legacy), \
                     mock.patch.object(core_mod, "VERSION_FILE", version_file):
                 core_mod.ensure_data_dir()
+            self.assertTrue(cookie_dir.is_dir())
             self.assertEqual(
                 json.loads(cfg_file.read_text(encoding="utf-8")),
                 core_mod.DEFAULT_CONFIG,
@@ -8880,6 +8886,10 @@ class TestGuiMetadata(unittest.TestCase):
                     module.VERSION_FILE,
                     str(Path(tmp) / "CrawlerTool_Data" / "version.json"),
                 )
+                self.assertEqual(
+                    module.COOKIE_DIR,
+                    str(Path(tmp) / "CrawlerTool_Data" / "cookies"),
+                )
                 self.assertEqual(module.CrawlWorker.__module__, "crawler_gui_frozen_probe")
 
     def test_gui_startup_creates_data_dir_and_migrates_state(self):
@@ -8890,10 +8900,12 @@ class TestGuiMetadata(unittest.TestCase):
             legacy = root / ".crawler_gui_state_v2.json"
             state = data_dir / ".crawler_gui_state_v2.json"
             version = data_dir / "version.json"
+            cookie_dir = data_dir / "cookies"
             legacy.write_text(
                 json.dumps({"settings": {"workers": 19}}), encoding="utf-8"
             )
             with mock.patch.object(gui, "DATA_DIR", str(data_dir)), \
+                    mock.patch.object(gui, "COOKIE_DIR", str(cookie_dir)), \
                     mock.patch.object(gui, "STATE_FILE", str(state)), \
                     mock.patch.object(gui, "LEGACY_STATE_FILE", str(legacy)), \
                     mock.patch.object(gui, "VERSION_FILE", str(version)):
@@ -8902,6 +8914,7 @@ class TestGuiMetadata(unittest.TestCase):
             self.assertEqual(result, str(data_dir))
             self.assertEqual(again, str(data_dir))
             self.assertTrue(data_dir.is_dir())
+            self.assertTrue(cookie_dir.is_dir())
             self.assertEqual(
                 json.loads(state.read_text(encoding="utf-8"))["settings"]["workers"],
                 19,
@@ -8916,14 +8929,75 @@ class TestGuiMetadata(unittest.TestCase):
             data_dir2 = root2 / "CrawlerTool_Data"
             state2 = data_dir2 / ".crawler_gui_state_v2.json"
             version2 = data_dir2 / "version.json"
+            cookie_dir2 = data_dir2 / "cookies"
             with mock.patch.object(gui, "DATA_DIR", str(data_dir2)), \
+                    mock.patch.object(gui, "COOKIE_DIR", str(cookie_dir2)), \
                     mock.patch.object(gui, "STATE_FILE", str(state2)), \
                     mock.patch.object(gui, "LEGACY_STATE_FILE", str(root2 / "missing")), \
                     mock.patch.object(gui, "VERSION_FILE", str(version2)):
                 gui.ensure_data_dir()
+            self.assertTrue(cookie_dir2.is_dir())
             data = json.loads(state2.read_text(encoding="utf-8"))
             self.assertEqual(data["settings"]["workers"], gui.DEFAULT_SETTINGS["workers"])
             self.assertIn("cookie_profiles", data["settings"])
+
+    def test_gui_startup_migrates_cookie_files_into_cookies_folder(self):
+        gui = self.gui
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "CrawlerTool_Data"
+            cookie_dir = data_dir / "cookies"
+            legacy = root / ".crawler_gui_state_v2.json"
+            state = data_dir / ".crawler_gui_state_v2.json"
+            version = data_dir / "version.json"
+            external_dir = root / "external"
+            external_dir.mkdir()
+            external = external_dir / "douyin_cookies.json"
+            external.write_text(
+                json.dumps([{"name": "sid", "value": "1", "domain": ".douyin.com"}]),
+                encoding="utf-8",
+            )
+            legacy.write_text(
+                json.dumps(
+                    {
+                        "settings": {
+                            "cookie": "a=1",
+                            "cookie_file": str(external),
+                            "cookie_profiles": {
+                                "general": {
+                                    "cookie": "a=1",
+                                    "cookie_file": "",
+                                    "cookies_from_browser": "",
+                                },
+                                "douyin": {
+                                    "cookie": "",
+                                    "cookie_file": str(external),
+                                    "cookies_from_browser": "",
+                                },
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(gui, "DATA_DIR", str(data_dir)), \
+                    mock.patch.object(gui, "COOKIE_DIR", str(cookie_dir)), \
+                    mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "LEGACY_STATE_FILE", str(legacy)), \
+                    mock.patch.object(gui, "VERSION_FILE", str(version)):
+                gui.ensure_data_dir()
+                gui.ensure_data_dir()
+            copied = cookie_dir / external.name
+            self.assertTrue(copied.is_file())
+            self.assertEqual(copied.read_bytes(), external.read_bytes())
+            self.assertEqual(list(cookie_dir.iterdir()), [copied])
+            saved = json.loads(state.read_text(encoding="utf-8"))["settings"]
+            self.assertEqual(saved["cookie_file"], str(copied))
+            self.assertEqual(saved["cookie"], "a=1")
+            self.assertEqual(
+                saved["cookie_profiles"]["douyin"]["cookie_file"], str(copied)
+            )
+            self.assertEqual(saved["cookie_profiles"]["general"]["cookie"], "a=1")
 
     def test_gui_main_creates_startup_data_before_window(self):
         gui = self.gui
@@ -9070,7 +9144,9 @@ class TestGuiMetadata(unittest.TestCase):
         app = self.app
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            state = root / "state.json"
+            data_dir = root / "CrawlerTool_Data"
+            cookie_dir = data_dir / "cookies"
+            state = data_dir / ".crawler_gui_state_v2.json"
             dy = root / "cookies_douyin.json"
             dy.write_text(
                 json.dumps([{"name": "sid", "value": "1", "domain": ".douyin.com"}]),
@@ -9087,7 +9163,12 @@ class TestGuiMetadata(unittest.TestCase):
                 json.dumps([{"name": "uin", "value": "1", "domain": ".y.qq.com"}]),
                 encoding="utf-8",
             )
-            with mock.patch.object(gui, "STATE_FILE", str(state)), \
+            dy_saved = cookie_dir / dy.name
+            bili_saved = cookie_dir / bili.name
+            qq_saved = cookie_dir / qq.name
+            with mock.patch.object(gui, "DATA_DIR", str(data_dir)), \
+                    mock.patch.object(gui, "COOKIE_DIR", str(cookie_dir)), \
+                    mock.patch.object(gui, "STATE_FILE", str(state)), \
                     mock.patch.object(gui, "HERE", tmp):
                 win = gui.CrawlerWindow()
                 try:
@@ -9101,37 +9182,41 @@ class TestGuiMetadata(unittest.TestCase):
                         win._import_cookie_files()
                     self.assertEqual(win.cookie_profile_list.count(), 3)
                     self.assertEqual(win._cookie_site, "douyin")
-                    self.assertEqual(win.cookie_file_edit.text(), str(dy))
+                    self.assertEqual(win.cookie_file_edit.text(), str(dy_saved))
+                    self.assertEqual(dy_saved.read_bytes(), dy.read_bytes())
+                    self.assertEqual(bili_saved.read_bytes(), bili.read_bytes())
+                    self.assertEqual(qq_saved.read_bytes(), qq.read_bytes())
+                    self.assertTrue(dy.exists() and bili.exists() and qq.exists())
                     self.assertIn(
                         "douyin.json",
                         win.cookie_profile_list.item(0).text(),
                     )
                     self.assertIn("抖音", win.cookie_status_label.text())
                     win._select_cookie_site("bilibili")
-                    self.assertEqual(win.cookie_file_edit.text(), str(bili))
+                    self.assertEqual(win.cookie_file_edit.text(), str(bili_saved))
                     self.assertIn("哔哩哔哩", win.cookie_status_label.text())
                     win.cookie_edit.setPlainText("SESSDATA=typed")
                     win._select_cookie_site("qq")
-                    self.assertEqual(win.cookie_file_edit.text(), str(qq))
+                    self.assertEqual(win.cookie_file_edit.text(), str(qq_saved))
                     self.assertIn("QQ 音乐", win.cookie_status_label.text())
                     win._select_cookie_site("bilibili")
                     self.assertEqual(win.cookie_edit.toPlainText(), "SESSDATA=typed")
-                    self.assertEqual(win.cookie_file_edit.text(), str(bili))
+                    self.assertEqual(win.cookie_file_edit.text(), str(bili_saved))
                     args = win.build_cli_args(["https://www.douyin.com/video/1"])
                     for token in (
                         "--cookie-profile-file",
-                        f"douyin={dy}",
+                        f"douyin={dy_saved}",
                         "--cookie-profile",
                         "bilibili=SESSDATA=typed",
                         "--cookie-profile-file",
-                        f"bilibili={bili}",
+                        f"bilibili={bili_saved}",
                         "--cookie-profile-file",
-                        f"qq={qq}",
+                        f"qq={qq_saved}",
                     ):
                         self.assertIn(token, args)
                     search_args = win.build_search_cli_args("猫", "all", "all")
-                    self.assertIn(f"bilibili={bili}", search_args)
-                    self.assertIn(f"qq={qq}", search_args)
+                    self.assertIn(f"bilibili={bili_saved}", search_args)
+                    self.assertIn(f"qq={qq_saved}", search_args)
                     win._save_settings()
                     saved = json.loads(state.read_text(encoding="utf-8"))["settings"]
                     self.assertEqual(saved["cookie_site"], "bilibili")
@@ -9140,7 +9225,8 @@ class TestGuiMetadata(unittest.TestCase):
                         "SESSDATA=typed",
                     )
                     self.assertEqual(
-                        saved["cookie_profiles"]["douyin"]["cookie_file"], str(dy)
+                        saved["cookie_profiles"]["douyin"]["cookie_file"],
+                        str(dy_saved),
                     )
                 finally:
                     win.close()
@@ -9157,6 +9243,85 @@ class TestGuiMetadata(unittest.TestCase):
                     self.assertEqual(win2.cookie_profile_list.count(), 2)
                 finally:
                     win2.close()
+                    app.processEvents()
+
+    def test_cookie_files_copy_to_data_cookies_with_unique_names(self):
+        gui = self.gui
+        app = self.app
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "CrawlerTool_Data"
+            cookie_dir = data_dir / "cookies"
+            state = data_dir / ".crawler_gui_state_v2.json"
+            src_a = root / "a" / "cookies.txt"
+            src_b = root / "b" / "cookies.txt"
+            src_q = root / "manual" / "qq_music.json"
+            src_a.parent.mkdir()
+            src_b.parent.mkdir()
+            src_q.parent.mkdir()
+            raw_a = (
+                "# Netscape HTTP Cookie File\n"
+                ".douyin.com\tTRUE\t/\tFALSE\t0\tsid\t1\n"
+            )
+            raw_b = (
+                "# Netscape HTTP Cookie File\n"
+                ".bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\t2\n"
+            )
+            src_a.write_text(raw_a, encoding="utf-8")
+            src_b.write_text(raw_b, encoding="utf-8")
+            src_q.write_text(
+                json.dumps([{"name": "uin", "value": "9", "domain": ".y.qq.com"}]),
+                encoding="utf-8",
+            )
+            with mock.patch.object(gui, "DATA_DIR", str(data_dir)), \
+                    mock.patch.object(gui, "COOKIE_DIR", str(cookie_dir)), \
+                    mock.patch.object(gui, "STATE_FILE", str(state)), \
+                    mock.patch.object(gui, "HERE", tmp):
+                win = gui.CrawlerWindow()
+                try:
+                    with mock.patch.object(
+                        gui.QFileDialog,
+                        "getOpenFileName",
+                        return_value=(str(src_a), ""),
+                    ):
+                        win._pick_cookie_file()
+                    first = cookie_dir / src_a.name
+                    self.assertEqual(win._cookie_site, "douyin")
+                    self.assertEqual(win.cookie_file_edit.text(), str(first))
+                    self.assertEqual(first.read_text(encoding="utf-8"), raw_a)
+                    win._select_cookie_site("general")
+                    with mock.patch.object(
+                        gui.QFileDialog,
+                        "getOpenFileName",
+                        return_value=(str(src_b), ""),
+                    ):
+                        win._pick_cookie_file()
+                    second = cookie_dir / f"{src_b.stem}_1{src_b.suffix}"
+                    self.assertEqual(win._cookie_site, "bilibili")
+                    self.assertEqual(win.cookie_file_edit.text(), str(second))
+                    self.assertEqual(second.read_text(encoding="utf-8"), raw_b)
+                    dup_dir = root / "dup"
+                    dup_dir.mkdir()
+                    dup = dup_dir / src_a.name
+                    dup.write_text(raw_a, encoding="utf-8")
+                    self.assertEqual(gui._copy_cookie_file(str(dup)), str(first))
+                    win._select_cookie_site("qq")
+                    win.cookie_file_edit.setText(str(src_q))
+                    win._save_settings()
+                    manual = cookie_dir / src_q.name
+                    self.assertEqual(win.cookie_file_edit.text(), str(manual))
+                    self.assertEqual(manual.read_bytes(), src_q.read_bytes())
+                    saved = json.loads(state.read_text(encoding="utf-8"))["settings"]
+                    self.assertEqual(
+                        saved["cookie_profiles"]["qq"]["cookie_file"], str(manual)
+                    )
+                    self.assertEqual(saved["cookie_file"], str(manual))
+                    self.assertEqual(
+                        sorted(p.name for p in cookie_dir.iterdir()),
+                        sorted(["cookies.txt", "cookies_1.txt", "qq_music.json"]),
+                    )
+                finally:
+                    win.close()
                     app.processEvents()
 
     def test_crawl_output_path_and_theme_matched_list_style(self):

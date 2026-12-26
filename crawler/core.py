@@ -38,6 +38,7 @@ __all__ = [
     "LEGACY_CONFIG_FILE",
     "CONFIG_FILE",
     "VERSION_FILE",
+    "COOKIE_DIR",
     "ensure_data_dir",
     "__version__",
     "DEFAULT_CONFIG",
@@ -124,6 +125,7 @@ DATA_DIR = APP_DIR / DATA_DIR_NAME
 LEGACY_CONFIG_FILE = APP_DIR / "crawler_tool_config.json"
 CONFIG_FILE = DATA_DIR / "crawler_tool_config.json"
 VERSION_FILE = DATA_DIR / "version.json"
+COOKIE_DIR = DATA_DIR / "cookies"
 __version__ = "1.9.0"
 DEFAULT_CONFIG = {"ffmpeg": "", "ffprobe": "", "ffplay": ""}
 DEBUG = False
@@ -280,6 +282,7 @@ def save_config(cfg: dict[str, str]) -> None:
 
 def ensure_data_dir() -> Path:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    COOKIE_DIR.mkdir(parents=True, exist_ok=True)
     if not CONFIG_FILE.exists() and LEGACY_CONFIG_FILE.exists():
         try:
             shutil.copy2(LEGACY_CONFIG_FILE, CONFIG_FILE)
